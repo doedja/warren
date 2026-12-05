@@ -130,6 +130,13 @@ pub struct HubArgs {
     /// Bearer token required by the admin API.
     #[arg(long, env = "WARREN_ADMIN_TOKEN")]
     pub admin_token: Option<String>,
+    /// Disable the dashboard (which is on by default on :9000).
+    #[arg(long, default_value_t = false)]
+    pub no_dashboard: bool,
+    /// Print hub info (addresses, tokens, join command) from the database and exit.
+    /// Useful to recover setup details after the initial startup.
+    #[arg(long, default_value_t = false)]
+    pub info: bool,
     /// Public address nodes dial, shown in the dashboard (e.g. 1.2.3.4:7000).
     #[arg(long, env = "WARREN_PUBLIC_NODE_ADDR")]
     pub public_node_addr: Option<String>,
@@ -282,6 +289,9 @@ struct Hub {
     public_node_addr: Option<String>,
     public_proxy_addr: Option<String>,
     fingerprint: Option<String>,
+    /// Actual ports bound by the hub for introspection/API.
+    node_port: u16,
+    proxy_port: u16,
     /// Shared UDP relay socket (SOCKS5 UDP ASSOCIATE) + live associations keyed
     /// by client IP. The relay is reachable at the proxy address on UDP.
     udp_relay: Option<Arc<UdpSocket>>,
@@ -863,38 +873,213 @@ fn db_parent_dir(db: &str) -> String {
         .unwrap_or_else(|| ".".to_string())
 }
 
-/// Print the secrets and a ready-to-paste join command once at startup, so a
-/// fresh hub is usable without digging through flags or the dashboard.
+/// Attempt to detect the hub's public IP address via HTTP. Times out after 3s
+/// and returns None on any error. Never panics or blocks startup.
+async fn detect_public_ip() -> Option<String> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    // Use a 3-second timeout to avoid blocking startup
+    let result = tokio::time::timeout(Duration::from_secs(3), async {
+        // Connect to icanhazip.com (supports plain HTTP)
+        let mut stream = tokio::net::TcpStream::connect("icanhazip.com:80")
+            .await
+            .ok()?;
+
+        // Send HTTP GET request
+        stream
+            .write_all(b"GET / HTTP/1.1\r\nHost: icanhazip.com\r\nConnection: close\r\n\r\n")
+            .await
+            .ok()?;
+
+        // Read response with a 4 KiB cap
+        let mut buf = vec![0u8; 4096];
+        let n = stream.read(&mut buf).await.ok()?;
+        let response = String::from_utf8_lossy(&buf[..n]);
+
+        // Extract IP from response body (after \r\n\r\n)
+        let body = response.split("\r\n\r\n").nth(1)?;
+        let ip = body.trim();
+
+        // Validate it's an IP address
+        if ip.parse::<std::net::IpAddr>().is_ok() {
+            Some(ip.to_string())
+        } else {
+            None
+        }
+    })
+    .await;
+
+    match result {
+        Ok(Some(ip)) => {
+            tracing::debug!(ip = %ip, "detected public IP");
+            Some(ip)
+        }
+        Ok(None) => {
+            tracing::debug!("failed to parse public IP from response");
+            None
+        }
+        Err(_) => {
+            tracing::debug!("public IP detection timed out");
+            None
+        }
+    }
+}
+
+/// Print startup information: what do I do now? Shows proxy endpoint, dashboard,
+/// join command, and next steps in a clean aligned block.
+#[allow(clippy::too_many_arguments)]
 fn print_startup(
+    proxy_addr: Option<&str>,
+    proxy_login: Option<(&str, &str)>,
+    node_addr: Option<&str>,
     token: &str,
     tls_on: bool,
     fingerprint: Option<&str>,
-    public_node_addr: Option<&str>,
-    login: Option<(String, String)>,
+    admin_addr: Option<&str>,
+    admin_token: Option<&str>,
+    addr_inferred: bool,
+    db_path: &str,
 ) {
-    println!("\n  warren hub is up.");
-    if let Some((u, p)) = &login {
-        println!("  proxy login:   {u} / {p}");
-    }
-    println!("  enroll token:  {token}");
-    if tls_on {
-        if let Some(fp) = fingerprint {
-            println!("  fingerprint:   {fp}");
+    println!();
+    println!("  warren hub is ready");
+    println!();
+
+    // Proxy endpoint
+    if let Some(addr) = proxy_addr {
+        if let Some((u, p)) = proxy_login {
+            println!("  proxy       http://{u}:{p}@{addr}");
+        } else {
+            println!("  proxy       http://{addr}  (open: no login required)");
         }
     }
-    match public_node_addr {
-        Some(addr) => {
-            let code = crate::joincode::encode(addr, tls_on, fingerprint, Some(token));
-            println!("  join a device: warren node run --join {code}");
+
+    // Dashboard
+    if let Some(addr) = admin_addr {
+        // Show public host if admin is bound to 0.0.0.0/[::] and we have a public address
+        let display_addr = if addr.starts_with("0.0.0.0:") || addr.starts_with("[::]:") {
+            if let Some(proxy_addr) = proxy_addr {
+                // Extract port from admin_addr and use public IP
+                if let Some(port) = addr.rsplit(':').next() {
+                    if let Some(host) = proxy_addr.split(':').next() {
+                        format!("{host}:{port}")
+                    } else {
+                        addr.to_string()
+                    }
+                } else {
+                    addr.to_string()
+                }
+            } else {
+                addr.to_string()
+            }
+        } else {
+            addr.to_string()
+        };
+        if let Some(tok) = admin_token {
+            println!("  dashboard   http://{display_addr}   (login: any user / {tok})");
+        } else {
+            println!("  dashboard   http://{display_addr}");
         }
-        None => println!(
-            "  (set --public-node-addr to print a one-paste join code, or copy it from the dashboard)"
-        ),
     }
+
+    // Add a device
+    if let Some(addr) = node_addr {
+        let code = crate::joincode::encode(addr, tls_on, fingerprint, Some(token));
+        println!("  add device  warren node run --join {code}");
+    } else {
+        println!("  add device  set --public-node-addr to get a join command");
+    }
+
+    // Add external proxies
+    println!("  add proxies warren proxy import proxies.txt, or paste them in the dashboard");
+    println!();
+
+    // Enroll token and fingerprint on their own line for copy-paste
+    println!(
+        "  enroll token  {token}      fingerprint  {}",
+        fingerprint.unwrap_or("(no TLS)")
+    );
+
+    // Auto-detection note
+    if addr_inferred {
+        if let Some(addr) = proxy_addr {
+            if let Some(host) = addr.split(':').next() {
+                println!("  {host} was auto-detected; pass --public-node-addr/--public-proxy-addr if that is wrong.");
+            }
+        }
+    }
+
+    // Canonicalize DB path for display if possible
+    let display_db = std::fs::canonicalize(db_path)
+        .ok()
+        .and_then(|p| p.to_str().map(|s| s.to_string()))
+        .unwrap_or_else(|| db_path.to_string());
+    println!("  show this again: warren hub --info --db {display_db}");
     println!();
 }
 
 pub async fn run(mut args: HubArgs) -> Result<()> {
+    // Handle --info flag: print banner from DB and exit
+    if args.info {
+        let store = Store::open(&args.db)?;
+
+        // Retrieve stored values
+        let public_node_addr = args
+            .public_node_addr
+            .or_else(|| store.get_setting("public_node_addr").ok().flatten());
+        let public_proxy_addr = args
+            .public_proxy_addr
+            .or_else(|| store.get_setting("public_proxy_addr").ok().flatten());
+        let enroll_token = store
+            .list_tokens()
+            .ok()
+            .and_then(|t| t.first().map(|(tok, _, _)| tok.clone()))
+            .unwrap_or_else(|| "(none)".to_string());
+        let admin_token = args
+            .admin_token
+            .or_else(|| store.get_setting("admin_token").ok().flatten());
+        let proxy_creds = store.first_user().ok().flatten();
+        let addr_inferred = store
+            .get_setting("addr_inferred")
+            .ok()
+            .flatten()
+            .map(|s| s == "true")
+            .unwrap_or(false);
+
+        // Check if TLS is enabled (default is on)
+        let tls_on = !args.no_tls;
+        let fingerprint = if tls_on {
+            let cert_dir = args.tls_cert_dir.unwrap_or_else(|| db_parent_dir(&args.db));
+            tls::load_fingerprint_from_dir(&cert_dir).ok()
+        } else {
+            None
+        };
+
+        // Dashboard address
+        let admin_addr = args.admin_listen.or_else(|| {
+            if !args.no_dashboard {
+                Some("0.0.0.0:9000".to_string())
+            } else {
+                None
+            }
+        });
+
+        // Print the banner
+        let proxy_login_tuple = proxy_creds.as_ref().map(|(u, p)| (u.as_str(), p.as_str()));
+        print_startup(
+            public_proxy_addr.as_deref(),
+            proxy_login_tuple,
+            public_node_addr.as_deref(),
+            &enroll_token,
+            tls_on,
+            fingerprint.as_deref(),
+            admin_addr.as_deref(),
+            admin_token.as_deref(),
+            addr_inferred,
+            &args.db,
+        );
+        return Ok(());
+    }
+
     // Compose passes unset optional variables as empty strings (`${VAR:-}`), and
     // values read from files often end in a newline, so blank means unset.
     // Credentials are kept verbatim; everything else is trimmed.
@@ -909,12 +1094,26 @@ pub async fn run(mut args: HubArgs) -> Result<()> {
     args.proxy_pass = non_blank(args.proxy_pass);
     args.admin_token = non_blank(args.admin_token);
 
-    let node_listener = TcpListener::bind(&args.listen)
-        .await
-        .with_context(|| format!("bind node listener {}", args.listen))?;
-    let proxy_listener = TcpListener::bind(&args.proxy_listen)
-        .await
-        .with_context(|| format!("bind proxy listener {}", args.proxy_listen))?;
+    let node_listener = TcpListener::bind(&args.listen).await.map_err(|e| {
+        if e.kind() == std::io::ErrorKind::AddrInUse {
+            anyhow::anyhow!(
+                "Port {} already in use. Change with --listen",
+                args.listen.split(':').next_back().unwrap_or("?")
+            )
+        } else {
+            anyhow::anyhow!("Failed to bind node listener {}: {}", args.listen, e)
+        }
+    })?;
+    let proxy_listener = TcpListener::bind(&args.proxy_listen).await.map_err(|e| {
+        if e.kind() == std::io::ErrorKind::AddrInUse {
+            anyhow::anyhow!(
+                "Port {} already in use. Change with --proxy-listen",
+                args.proxy_listen.split(':').next_back().unwrap_or("?")
+            )
+        } else {
+            anyhow::anyhow!("Failed to bind proxy listener {}: {}", args.proxy_listen, e)
+        }
+    })?;
 
     // TLS is on by default; --no-tls drops to plaintext for localhost/tailnet.
     // The cert is persisted (next to the db unless --tls-cert-dir is given) so
@@ -933,7 +1132,64 @@ pub async fn run(mut args: HubArgs) -> Result<()> {
         (None, None)
     };
 
-    let store = Arc::new(Store::open(&args.db).with_context(|| format!("open db {}", args.db))?);
+    let store = Arc::new(
+        Store::open(&args.db).map_err(|e| {
+            // Check if it's a permission/write error
+            let err_str = e.to_string().to_lowercase();
+            if err_str.contains("permission") || err_str.contains("read-only") || err_str.contains("unable to open") {
+                anyhow::anyhow!(
+                    "Cannot write to database at {}. Check directory permissions or use --db with a writable path",
+                    args.db
+                )
+            } else {
+                anyhow::anyhow!("Failed to open database {}: {}", args.db, e)
+            }
+        })?
+    );
+
+    // Extract actual bound ports for API introspection.
+    let node_port = node_listener.local_addr()?.port();
+    let proxy_port = proxy_listener.local_addr()?.port();
+
+    // Auto-detect public IP if addresses not provided
+    let mut addr_inferred = false;
+    let (public_node_addr, public_proxy_addr) =
+        match (&args.public_node_addr, &args.public_proxy_addr) {
+            (Some(n), Some(p)) => (Some(n.clone()), Some(p.clone())),
+            _ => {
+                // Try to detect public IP
+                if let Some(ip) = detect_public_ip().await {
+                    tracing::info!(ip = %ip, "detected public IP");
+                    addr_inferred = true;
+                    let node_addr = args
+                        .public_node_addr
+                        .clone()
+                        .unwrap_or_else(|| format!("{}:{}", ip, node_port));
+                    let proxy_addr = args
+                        .public_proxy_addr
+                        .clone()
+                        .unwrap_or_else(|| format!("{}:{}", ip, proxy_port));
+                    (Some(node_addr), Some(proxy_addr))
+                } else {
+                    tracing::debug!("could not detect public IP, addresses will be unset");
+                    (
+                        args.public_node_addr.clone(),
+                        args.public_proxy_addr.clone(),
+                    )
+                }
+            }
+        };
+
+    // Store addr_inferred flag and addresses for --info to use
+    if addr_inferred {
+        store.set_setting("addr_inferred", "true")?;
+    }
+    if let Some(ref addr) = public_node_addr {
+        store.set_setting("public_node_addr", addr)?;
+    }
+    if let Some(ref addr) = public_proxy_addr {
+        store.set_setting("public_proxy_addr", addr)?;
+    }
 
     // Start proxy file watcher if configured
     if let Some(proxy_file) = args.proxy_file.clone() {
@@ -980,19 +1236,70 @@ pub async fn run(mut args: HubArgs) -> Result<()> {
         }
         _ => {}
     }
+
+    // Dashboard on by default: generate and persist admin token if not provided.
+    // Check in order: command line flag, env var, persisted in DB.
+    let admin = if args.no_dashboard {
+        // Explicitly disabled
+        None
+    } else {
+        match (args.admin_listen, args.admin_token) {
+            (Some(l), Some(t)) => {
+                // Explicit admin token provided, persist it for next time
+                store.set_setting("admin_token", &t)?;
+                Some((l, t))
+            }
+            (Some(l), None) => {
+                // Admin listen address but no token - check DB or generate
+                let token = match store.get_setting("admin_token")? {
+                    Some(t) => t,
+                    None => {
+                        let t = gen_token();
+                        store.set_setting("admin_token", &t)?;
+                        t
+                    }
+                };
+                Some((l, token))
+            }
+            (None, Some(_)) => {
+                // Token but no listen address - ignore token
+                None
+            }
+            (None, None) => {
+                // Dashboard on by default: bind to 0.0.0.0:9000
+                let token = match store.get_setting("admin_token")? {
+                    Some(t) => t,
+                    None => {
+                        let t = gen_token();
+                        store.set_setting("admin_token", &t)?;
+                        t
+                    }
+                };
+                Some(("0.0.0.0:9000".to_string(), token))
+            }
+        }
+    };
+
+    // Print startup banner with all the info
+    let (admin_addr, admin_token_for_banner) = admin
+        .as_ref()
+        .map(|(addr, token)| (Some(addr.as_str()), Some(token.as_str())))
+        .unwrap_or((None, None));
+    let proxy_login_tuple = printed_login
+        .as_ref()
+        .map(|(u, p)| (u.as_str(), p.as_str()));
     print_startup(
+        public_proxy_addr.as_deref(),
+        proxy_login_tuple,
+        public_node_addr.as_deref(),
         &enroll_token,
         tls_on,
         fingerprint.as_deref(),
-        args.public_node_addr.as_deref(),
-        printed_login,
+        admin_addr,
+        admin_token_for_banner,
+        addr_inferred,
+        &args.db,
     );
-
-    let admin = match (args.admin_listen, args.admin_token) {
-        (Some(l), Some(t)) => Some((l, t)),
-        (Some(_), None) => anyhow::bail!("--admin-listen requires --admin-token"),
-        _ => None,
-    };
 
     // UDP relay shares the proxy address (UDP namespace), so clients send UDP
     // datagrams to the same host:port they use for the proxy. Best-effort: if the
@@ -1009,8 +1316,8 @@ pub async fn run(mut args: HubArgs) -> Result<()> {
         store,
         tls,
         admin,
-        public_node_addr: args.public_node_addr,
-        public_proxy_addr: args.public_proxy_addr,
+        public_node_addr,
+        public_proxy_addr,
         fingerprint,
         udp_relay,
         probe_results: None,
@@ -1023,6 +1330,10 @@ pub async fn run_with_listeners(
     proxy_listener: TcpListener,
     cfg: HubConfig,
 ) -> Result<()> {
+    // Derive actual bound ports from the listeners
+    let node_port = node_listener.local_addr()?.port();
+    let proxy_port = proxy_listener.local_addr()?.port();
+
     let HubConfig {
         store,
         tls,
@@ -1039,6 +1350,8 @@ pub async fn run_with_listeners(
         public_node_addr,
         public_proxy_addr,
         fingerprint,
+        node_port,
+        proxy_port,
         udp_relay: udp_relay.map(Arc::new),
         udp_assoc: Mutex::new(HashMap::new()),
         nodes: Mutex::new(Vec::new()),
@@ -1135,12 +1448,9 @@ pub async fn run_with_listeners(
     );
 
     if let Some((listen, token)) = admin {
-        let ctx = AdminCtx {
-            hub: hub.clone(),
-            token,
-        };
+        let h = hub.clone();
         tokio::spawn(async move {
-            if let Err(e) = run_admin(listen, ctx).await {
+            if let Err(e) = run_admin(listen, h, token).await {
                 tracing::error!(error = %e, "admin server stopped");
             }
         });
@@ -2231,6 +2541,7 @@ pub async fn enroll(args: EnrollArgs) -> Result<()> {
 struct AdminCtx {
     hub: Arc<Hub>,
     token: String,
+    admin_port: Option<u16>,
 }
 
 #[derive(Serialize)]
@@ -2290,6 +2601,11 @@ struct TokenResp {
 #[derive(Deserialize)]
 struct UserReq {
     username: String,
+    password: String,
+}
+
+#[derive(Deserialize)]
+struct PasswordUpdateReq {
     password: String,
 }
 
@@ -2362,7 +2678,18 @@ fn ise<E: std::fmt::Display>(e: E) -> StatusCode {
     StatusCode::INTERNAL_SERVER_ERROR
 }
 
-async fn run_admin(listen: String, ctx: AdminCtx) -> Result<()> {
+async fn run_admin(listen: String, hub: Arc<Hub>, token: String) -> Result<()> {
+    let listener = tokio::net::TcpListener::bind(&listen)
+        .await
+        .with_context(|| format!("bind admin {listen}"))?;
+    let admin_port = listener.local_addr()?.port();
+
+    let ctx = AdminCtx {
+        hub,
+        token,
+        admin_port: Some(admin_port),
+    };
+
     let app = Router::new()
         .route("/", get(dashboard))
         .route("/api/info", get(api_info))
@@ -2374,7 +2701,10 @@ async fn run_admin(listen: String, ctx: AdminCtx) -> Result<()> {
             delete(api_delete_token).patch(api_rename_token),
         )
         .route("/api/users", get(api_list_users).post(api_create_user))
-        .route("/api/users/:username", delete(api_delete_user))
+        .route(
+            "/api/users/:username",
+            delete(api_delete_user).patch(api_update_user_password),
+        )
         .route("/api/pending", get(api_list_pending))
         .route("/api/pending/:pubkey/approve", post(api_approve_pending))
         .route("/api/pending/:pubkey", delete(api_deny_pending))
@@ -2383,10 +2713,7 @@ async fn run_admin(listen: String, ctx: AdminCtx) -> Result<()> {
         .route("/metrics", get(api_metrics))
         .route("/api/logs", get(api_logs))
         .with_state(ctx);
-    let listener = tokio::net::TcpListener::bind(&listen)
-        .await
-        .with_context(|| format!("bind admin {listen}"))?;
-    tracing::info!(%listen, "admin API + dashboard up");
+    tracing::info!(port = admin_port, "admin API + dashboard up");
     axum::serve(listener, app).await?;
     Ok(())
 }
@@ -2405,6 +2732,16 @@ struct InfoJson {
     install_url: String,
     /// Hub binary version, shown in the dashboard header.
     version: String,
+    /// Actual bound ports for client introspection.
+    node_port: u16,
+    proxy_port: u16,
+    admin_port: Option<u16>,
+    /// Whether proxy authentication is required (at least one user exists).
+    auth_required: bool,
+    /// Count of devices waiting for approval.
+    pending_count: usize,
+    /// Whether node_addr/proxy_addr were auto-detected vs explicitly configured.
+    addr_inferred: bool,
 }
 
 async fn api_info(
@@ -2418,6 +2755,16 @@ async fn api_info(
         Some((u, p)) => (Some(u), Some(p)),
         None => (None, None),
     };
+    let auth_required = ctx.hub.store.auth_required().unwrap_or(false);
+    let pending_count = ctx.hub.store.list_pending().unwrap_or_default().len();
+    let addr_inferred = ctx
+        .hub
+        .store
+        .get_setting("addr_inferred")
+        .unwrap_or(None)
+        .map(|s| s == "true")
+        .unwrap_or(false);
+
     Ok(Json(InfoJson {
         node_addr: ctx.hub.public_node_addr.clone(),
         proxy_addr: ctx.hub.public_proxy_addr.clone(),
@@ -2427,6 +2774,12 @@ async fn api_info(
         proxy_pass,
         install_url: "https://raw.githubusercontent.com/doedja/warren/main/install.sh".to_string(),
         version: env!("CARGO_PKG_VERSION").to_string(),
+        node_port: ctx.hub.node_port,
+        proxy_port: ctx.hub.proxy_port,
+        admin_port: ctx.admin_port,
+        auth_required,
+        pending_count,
+        addr_inferred,
     }))
 }
 
@@ -2649,6 +3002,7 @@ async fn api_rename_token(
 #[derive(Serialize)]
 struct UserInfo {
     username: String,
+    password: String,
     bytes: u64,
 }
 
@@ -2663,12 +3017,16 @@ async fn api_list_users(
     Ok(Json(
         ctx.hub
             .store
-            .list_users()
+            .list_users_with_passwords()
             .map_err(ise)?
             .into_iter()
-            .map(|username| {
+            .map(|(username, password)| {
                 let b = bytes.get(&username).copied().unwrap_or(0);
-                UserInfo { username, bytes: b }
+                UserInfo {
+                    username,
+                    password,
+                    bytes: b,
+                }
             })
             .collect(),
     ))
@@ -2699,6 +3057,30 @@ async fn api_delete_user(
 ) -> Result<StatusCode, StatusCode> {
     admin_mutate_ok(&headers, &ctx.token)?;
     ctx.hub.store.delete_user(&username).map_err(ise)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn api_update_user_password(
+    State(ctx): State<AdminCtx>,
+    headers: HeaderMap,
+    Path(username): Path<String>,
+    Json(req): Json<PasswordUpdateReq>,
+) -> Result<StatusCode, StatusCode> {
+    admin_mutate_ok(&headers, &ctx.token)?;
+    // Validate the new password (username is already in DB, so only validate password)
+    if req.password.is_empty() {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    // Check if user exists
+    let users = ctx.hub.store.list_users().map_err(ise)?;
+    if !users.contains(&username) {
+        return Err(StatusCode::NOT_FOUND);
+    }
+    // Update the password by calling add_user (which does INSERT OR REPLACE)
+    ctx.hub
+        .store
+        .add_user(&username, &req.password)
+        .map_err(ise)?;
     Ok(StatusCode::NO_CONTENT)
 }
 

@@ -23,6 +23,21 @@ if [ "$1" = "--uninstall" ] || [ "$1" = "uninstall" ]; then
   exit 0
 fi
 
+# Uninstall hub service
+if [ "$1" = "--uninstall-hub" ]; then
+  if command -v systemctl >/dev/null 2>&1; then
+    sudo systemctl stop warren-hub 2>/dev/null || true
+    sudo systemctl disable warren-hub 2>/dev/null || true
+    sudo rm -f /etc/systemd/system/warren-hub.service
+    sudo systemctl daemon-reload
+    echo "warren: hub service removed" >&2
+  else
+    echo "warren: systemd not found; cannot uninstall hub service" >&2
+    exit 1
+  fi
+  exit 0
+fi
+
 os="$(uname -s)"
 arch="$(uname -m)"
 
@@ -203,6 +218,73 @@ elif [ "$#" -gt 0 ]; then
   else
     "$dest" node install "$@"
   fi
+elif [ "$1" = "--hub" ]; then
+  # Install hub as a systemd service
+  if ! command -v systemctl >/dev/null 2>&1; then
+    echo "warren: systemd not found; --hub requires systemd" >&2
+    exit 1
+  fi
+  
+  shift  # remove --hub
+  ADMIN_TOKEN="$1"
+  if [ -n "$ADMIN_TOKEN" ]; then
+    shift  # remove token if provided
+  fi
+  
+  echo "warren: setting up hub service..." >&2
+  
+  # Create state directory
+  $sudo mkdir -p /var/lib/warren
+  
+  # Create systemd service file
+  SERVICE_FILE="/tmp/warren-hub.service.$$"
+  {
+    echo "[Unit]"
+    echo "Description=Warren Hub"
+    echo "After=network.target"
+    echo ""
+    echo "[Service]"
+    echo "Type=simple"
+    echo "ExecStart=$dest hub --db /var/lib/warren/warren.db"
+    if [ -n "$ADMIN_TOKEN" ]; then
+      echo "Environment=WARREN_ADMIN_TOKEN=$ADMIN_TOKEN"
+    fi
+    echo "Restart=always"
+    echo "RestartSec=5"
+    echo "StandardOutput=journal"
+    echo "StandardError=journal"
+    echo ""
+    echo "[Install]"
+    echo "WantedBy=multi-user.target"
+  } >"$SERVICE_FILE"
+  
+  # Install and start the service
+  $sudo mv "$SERVICE_FILE" /etc/systemd/system/warren-hub.service
+  $sudo systemctl daemon-reload
+  $sudo systemctl enable warren-hub
+  $sudo systemctl start warren-hub
+  
+  echo "warren: hub service started" >&2
+  echo "" >&2
+  
+  # Wait for the banner to appear in logs (up to 10 seconds)
+  echo "warren: waiting for hub to start..." >&2
+  for i in 1 2 3 4 5 6 7 8 9 10; do
+    if $sudo journalctl -u warren-hub -n 100 --no-pager 2>/dev/null | grep -q "warren hub is up"; then
+      break
+    fi
+    sleep 1
+  done
+  
+  # Print the banner from logs
+  echo "========================================" >&2
+  $sudo journalctl -u warren-hub -n 100 --no-pager 2>/dev/null | sed -n '/warren hub is up/,/^======/p' | sed 's/^[^]]*] //' >&2
+  echo "" >&2
+  echo "To view hub status and logs:" >&2
+  echo "  systemctl status warren-hub" >&2
+  echo "  journalctl -fu warren-hub" >&2
+  echo "" >&2
+  echo "To see this banner again: journalctl -u warren-hub -n 100 | grep -A 20 'warren hub is up'" >&2
 else
   echo "" >&2
   echo "Next: run the node (Mode B with a token, or Mode A and approve it in the dashboard):" >&2
