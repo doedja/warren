@@ -1,6 +1,7 @@
 use crate::upstream::UpstreamSpec;
 use anyhow::Result;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior};
+use std::fmt;
 use std::sync::Mutex;
 use std::time::SystemTime;
 
@@ -10,7 +11,7 @@ pub struct Store {
     conn: Mutex<Connection>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct StoredUpstream {
     pub id: i64,
     pub name: String,
@@ -18,6 +19,19 @@ pub struct StoredUpstream {
     pub group: Option<String>,
     pub enabled: bool,
     pub created: i64,
+}
+
+impl fmt::Debug for StoredUpstream {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("StoredUpstream")
+            .field("id", &self.id)
+            .field("name", &self.name)
+            .field("spec", &self.spec) // spec already redacts password
+            .field("group", &self.group)
+            .field("enabled", &self.enabled)
+            .field("created", &self.created)
+            .finish()
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -94,6 +108,12 @@ fn validate_upstream_name(name: &str) -> Result<()> {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
     {
         anyhow::bail!("upstream name must be 1 to 63 letters, digits, '.', '_', or '-'");
+    }
+    // Reject routing markers that would break user+NAME pinning
+    for marker in ["-session-", "-region-", "-group-", "-type-"] {
+        if name.contains(marker) {
+            anyhow::bail!("upstream name may not contain '{marker}' (reserved routing selector)");
+        }
     }
     Ok(())
 }
@@ -907,5 +927,63 @@ mod tests {
         assert!(store.add_pending("overflow", "n", "co").is_err());
         // ...but an already-pending key is still refreshed (no growth).
         assert!(store.add_pending("pk0", "n", "c0").is_ok());
+    }
+
+    #[test]
+    fn canonical_ipv6_dedupe() -> Result<()> {
+        use crate::upstream::{parse_line, Scheme};
+
+        let store = Store::open(":memory:")?;
+        let spec1 = parse_line("socks5://[2001:0db8::1]:1080", Scheme::Http).unwrap();
+        let spec2 = parse_line("socks5://[2001:db8::1]:1080", Scheme::Http).unwrap();
+
+        // Both should dedupe because IPv6 is canonicalized
+        let inserted = store.add_upstream("first", &spec1, None)?;
+        let AddUpstream::Inserted(id) = inserted else {
+            panic!("first import must insert");
+        };
+
+        let result = store.add_upstream("second", &spec2, None)?;
+        assert_eq!(result, AddUpstream::Duplicate(id));
+        Ok(())
+    }
+
+    #[test]
+    fn routing_markers_rejected_in_upstream_names() {
+        use crate::upstream::{parse_line, Scheme};
+
+        let store = Store::open(":memory:").unwrap();
+        let spec = parse_line("proxy.example:8080", Scheme::Http).unwrap();
+
+        // Names containing routing markers should be rejected
+        assert!(store
+            .add_upstream("proxy-session-123", &spec, None)
+            .is_err());
+        assert!(store.add_upstream("proxy-region-us", &spec, None).is_err());
+        assert!(store.add_upstream("proxy-group-test", &spec, None).is_err());
+        assert!(store
+            .add_upstream("proxy-type-external", &spec, None)
+            .is_err());
+
+        // But normal names are fine
+        assert!(store.add_upstream("proxy-us-1", &spec, None).is_ok());
+    }
+
+    #[test]
+    fn stored_upstream_debug_redacts_password() -> Result<()> {
+        use crate::upstream::{parse_line, Scheme};
+
+        let store = Store::open(":memory:")?;
+        let spec = parse_line("http://user:secret123@proxy.example:8080", Scheme::Http).unwrap();
+        let inserted = store.add_upstream("test", &spec, None)?;
+        let AddUpstream::Inserted(id) = inserted else {
+            panic!("first import must insert");
+        };
+
+        let stored = store.get_upstream(id)?.unwrap();
+        let debug_output = format!("{:?}", stored);
+        assert!(!debug_output.contains("secret123"));
+        assert!(debug_output.contains("***"));
+        Ok(())
     }
 }

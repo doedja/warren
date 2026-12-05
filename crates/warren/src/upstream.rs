@@ -68,13 +68,25 @@ impl FromStr for Scheme {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct UpstreamSpec {
     pub scheme: Scheme,
     pub host: String,
     pub port: u16,
     pub username: Option<String>,
     pub password: Option<String>,
+}
+
+impl fmt::Debug for UpstreamSpec {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("UpstreamSpec")
+            .field("scheme", &self.scheme)
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("username", &self.username)
+            .field("password", &self.password.as_ref().map(|_| "***"))
+            .finish()
+    }
 }
 
 #[derive(Clone, Debug, Error, PartialEq, Eq)]
@@ -95,7 +107,7 @@ pub enum ParseError {
     InvalidPercentEncoding,
     #[error("proxy credentials are not valid UTF-8")]
     InvalidCredentialEncoding,
-    #[error("socks4 does not support a password; use socks4a or socks5")]
+    #[error("socks4/socks4a do not support a password; use socks5 or socks5h")]
     Socks4Password,
     #[error("ambiguous proxy line; write it as user:pass@host:port")]
     AmbiguousLayout,
@@ -113,7 +125,6 @@ impl UpstreamSpec {
                 encode_component(username),
                 encode_component(password)
             ),
-            (Some(username), None) if redact => format!("{}:***@", encode_component(username)),
             (Some(username), None) => format!("{}@", encode_component(username)),
             _ => String::new(),
         };
@@ -126,12 +137,13 @@ impl UpstreamSpec {
     }
 
     /// Return a selector-safe base name. Callers importing multiple rows should
-    /// append `-2`, `-3`, etc. when this name is already taken.
+    /// append `-2`, `-3`, etc. when this name is already taken (we reserve 2 chars).
     pub fn default_name(&self) -> String {
-        let scheme = self.scheme.as_str();
-        let suffix = format!("-{}", self.port);
-        let prefix = format!("{}-", scheme);
-        let host: String = self
+        // Reserve 2 chars for potential -2, -3 suffixes (e.g., max 61 chars)
+        let scheme_part = self.scheme.as_str();
+        let port_part = format!("-{}", self.port);
+        let prefix = format!("{}-", scheme_part);
+        let mut sanitized: String = self
             .host
             .chars()
             .map(|c| match c {
@@ -140,12 +152,18 @@ impl UpstreamSpec {
                 _ => '-',
             })
             .collect();
-        let room = 63usize.saturating_sub(prefix.len() + suffix.len());
+        // Scrub routing markers that would break user+NAME pinning
+        for marker in ["-session-", "-region-", "-group-", "-type-"] {
+            sanitized = sanitized.replace(marker, "-");
+        }
+        // Reserve 2 chars for suffix like -2, -3
+        let total_fixed = prefix.len() + port_part.len() + 2;
+        let room = 63usize.saturating_sub(total_fixed);
         format!(
             "{}{}{}",
             prefix,
-            host.chars().take(room).collect::<String>(),
-            suffix
+            sanitized.chars().take(room).collect::<String>(),
+            port_part
         )
     }
 }
@@ -174,9 +192,8 @@ pub fn parse_line<S: AsRef<str>>(
         return Err(ParseError::UnexpectedUrlPart);
     }
 
-    let (auth, endpoint) = match rest.split_once('@') {
-        Some((auth, endpoint)) if !endpoint.contains('@') => (Some(auth), endpoint),
-        Some(_) => return Err(ParseError::InvalidHostOrPort),
+    let (auth, endpoint) = match rest.rsplit_once('@') {
+        Some((auth, endpoint)) => (Some(auth), endpoint),
         None => (None, rest),
     };
 
@@ -186,43 +203,119 @@ pub fn parse_line<S: AsRef<str>>(
             None => (None, None),
         };
         reject_socks4_password(scheme, password.as_deref())?;
-        return Ok(UpstreamSpec {
+        let spec = UpstreamSpec {
             scheme,
             host,
             port,
             username,
             password,
-        });
-    }
-
-    if auth.is_some() {
-        return Err(ParseError::InvalidHostOrPort);
-    }
-    let fields: Vec<&str> = rest.split(':').collect();
-    if fields.len() == 4 {
-        // Legacy four-field rows have two possible layouts. Do not guess when
-        // both pairs look like a host and numeric port.
-        let host_port_user_pass = parse_host_port_pair(fields[0], fields[1])
-            .map(|(host, port)| (host, port, fields[2], Some(fields[3])));
-        let user_pass_host_port = parse_host_port_pair(fields[2], fields[3])
-            .map(|(host, port)| (host, port, fields[0], Some(fields[1])));
-        let chosen = match (host_port_user_pass, user_pass_host_port) {
-            (Some(_), Some(_)) => return Err(ParseError::AmbiguousLayout),
-            (Some(value), None) | (None, Some(value)) => value,
-            (None, None) => return Err(ParseError::InvalidHostOrPort),
         };
-        let (host, port, username, password) = chosen;
-        reject_socks4_password(scheme, password)?;
-        return Ok(UpstreamSpec {
-            scheme,
-            host,
-            port,
-            username: Some(username.to_string()),
-            password: password.map(str::to_string),
-        });
+        // If the input also parses as host:port:user:pass with @ in the credentials,
+        // it's ambiguous (e.g., alice@corp.com:1234@198.51.100.4:8080).
+        if auth.is_some()
+            && rest.matches(':').count() >= 3
+            && try_four_field_parse(rest, scheme).is_ok()
+        {
+            return Err(ParseError::AmbiguousLayout);
+        }
+        return Ok(spec);
     }
 
-    Err(ParseError::InvalidHostOrPort)
+    // If @ was present but endpoint wasn't valid host:port, the @ might be
+    // part of the credentials in a four-field format, so try that.
+    try_four_field_parse(rest, scheme)
+}
+
+fn try_four_field_parse(
+    rest: &str,
+    scheme: Scheme,
+) -> std::result::Result<UpstreamSpec, ParseError> {
+    // Four-colon-delimited formats:
+    // 1. host:port:user:pass (including [ipv6]:port:user:pass)
+    // 2. user:pass:host:port (including user:pass:[ipv6]:port)
+    // Accept whichever has exactly one valid host:port interpretation.
+
+    // Try prefix parse: host:port at the start, then :user:pass
+    let prefix_result = if let Some((hp_part, creds_part)) = split_prefix_host_port(rest) {
+        if let Some((host, port)) = parse_host_port(hp_part)? {
+            if let Some((username, password)) = creds_part.split_once(':') {
+                Some((host, port, username, Some(password)))
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    // Try suffix parse: user:pass: at the start, then host:port
+    let suffix_result = if let Some((creds_part, hp_part)) = split_suffix_host_port(rest) {
+        if let Some((host, port)) = parse_host_port(hp_part)? {
+            if let Some((username, password)) = creds_part.split_once(':') {
+                Some((host, port, username, Some(password)))
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let chosen = match (prefix_result, suffix_result) {
+        (Some(_), Some(_)) => return Err(ParseError::AmbiguousLayout),
+        (Some(value), None) | (None, Some(value)) => value,
+        (None, None) => return Err(ParseError::InvalidHostOrPort),
+    };
+
+    let (host, port, username, password) = chosen;
+    reject_socks4_password(scheme, password)?;
+    Ok(UpstreamSpec {
+        scheme,
+        host,
+        port,
+        username: Some(username.to_string()),
+        password: password.map(str::to_string),
+    })
+}
+
+/// Split `input` into (host:port, user:pass_tail) treating the first valid host:port
+/// as the boundary. Returns None if no valid host:port prefix exists.
+fn split_prefix_host_port(input: &str) -> Option<(&str, &str)> {
+    // For IPv6, the bracketed part always ends at the matching ].
+    if input.starts_with('[') {
+        let close = input.find(']')?;
+        // Expect [ipv6]:port:...
+        let port_start = input[close + 1..].strip_prefix(':')?;
+        let port_end = port_start.find(':')?;
+        Some((
+            &input[..close + 1 + 1 + port_end],
+            &port_start[port_end + 1..],
+        ))
+    } else {
+        // For non-IPv6, find the second colon (hostname:port:...)
+        let first_colon = input.find(':')?;
+        let second_colon = input[first_colon + 1..].find(':')?;
+        let hp_end = first_colon + 1 + second_colon;
+        Some((&input[..hp_end], &input[hp_end + 1..]))
+    }
+}
+
+/// Split `input` into (user:pass, host:port) treating the last valid host:port
+/// as the boundary. Returns None if no valid host:port suffix exists.
+fn split_suffix_host_port(input: &str) -> Option<(&str, &str)> {
+    // For IPv6 at the end, we need user:pass:[ipv6]:port
+    if let Some(bracket_start) = input.rfind(":[") {
+        // Everything before :[ is creds, everything from :[ is host:port
+        return Some((&input[..bracket_start], &input[bracket_start + 1..]));
+    }
+    // For non-IPv6, the last two colons bound host:port
+    let last_colon = input.rfind(':')?;
+    let second_last = input[..last_colon].rfind(':')?;
+    Some((&input[..second_last], &input[second_last + 1..]))
 }
 
 /// Parse a list, retaining physical line numbers and omitting blank/comment rows.
@@ -247,7 +340,8 @@ fn reject_socks4_password(
     scheme: Scheme,
     password: Option<&str>,
 ) -> std::result::Result<(), ParseError> {
-    if scheme == Scheme::Socks4 && password.is_some() {
+    if matches!(scheme, Scheme::Socks4 | Scheme::Socks4a) && password.is_some_and(|p| !p.is_empty())
+    {
         Err(ParseError::Socks4Password)
     } else {
         Ok(())
@@ -314,10 +408,13 @@ fn parse_host_port(input: &str) -> std::result::Result<Option<(String, u16)>, Pa
         let Some(port_text) = rest[close + 1..].strip_prefix(':') else {
             return Ok(None);
         };
-        if host.parse::<std::net::Ipv6Addr>().is_err() {
-            return Ok(None);
-        }
-        return parse_direct_host_port_pair(host, port_text);
+        let ipv6 = match host.parse::<std::net::Ipv6Addr>() {
+            Ok(ip) => ip,
+            Err(_) => return Ok(None),
+        };
+        // Canonicalize IPv6 to avoid duplicate rows
+        let canonical = ipv6.to_string();
+        return parse_direct_host_port_pair(&canonical, port_text);
     }
     let Some((host, port)) = input.rsplit_once(':') else {
         return Ok(None);
@@ -332,6 +429,10 @@ fn parse_direct_host_port_pair(
     host: &str,
     port: &str,
 ) -> std::result::Result<Option<(String, u16)>, ParseError> {
+    // Reject non-digit ports (including leading +)
+    if !port.bytes().all(|b| b.is_ascii_digit()) {
+        return Ok(None);
+    }
     let Some(port_number) = port.parse::<u32>().ok() else {
         return Ok(None);
     };
@@ -344,16 +445,9 @@ fn parse_direct_host_port_pair(
     Ok(Some((host.to_string(), port_number as u16)))
 }
 
-fn parse_host_port_pair(host: &str, port: &str) -> Option<(String, u16)> {
-    let port = port.parse::<u32>().ok()?;
-    if port == 0 || port > u16::MAX as u32 || !valid_host(host) {
-        return None;
-    }
-    Some((host.to_string(), port as u16))
-}
-
 fn valid_host(host: &str) -> bool {
     if host.is_empty()
+        || host.len() > 253
         || host
             .chars()
             .any(|c| c.is_control() || c.is_whitespace() || matches!(c, '/' | '?' | '#' | '@'))
@@ -363,7 +457,17 @@ fn valid_host(host: &str) -> bool {
     if host.parse::<IpAddr>().is_ok() {
         return true;
     }
-    host.split('.').all(|label| {
+    let labels: Vec<&str> = host.split('.').collect();
+    if labels.is_empty() {
+        return false;
+    }
+    // Reject hostnames whose last label is all-numeric (avoid IPv6 misparse)
+    if let Some(last_label) = labels.last() {
+        if !last_label.is_empty() && last_label.chars().all(|c| c.is_ascii_digit()) {
+            return false;
+        }
+    }
+    labels.iter().all(|label| {
         !label.is_empty()
             && label.len() <= 63
             && label.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
@@ -562,8 +666,8 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for PrefixedStream<S> {
 }
 
 async fn socks4_dial(spec: &UpstreamSpec, host: &str, port: u16) -> Result<Conn> {
-    if spec.scheme == Scheme::Socks4 && spec.password.as_deref().is_some_and(|p| !p.is_empty()) {
-        bail!("socks4 does not support a password; use socks4a or socks5");
+    if spec.password.as_deref().is_some_and(|p| !p.is_empty()) {
+        bail!("socks4/socks4a do not support a password; use socks5 or socks5h");
     }
     let user = spec.username.as_deref().unwrap_or("").as_bytes();
     if user.contains(&0) {
@@ -621,8 +725,14 @@ async fn socks5_dial(spec: &UpstreamSpec, host: &str, port: u16) -> Result<Conn>
     let mut stream = TcpStream::connect((spec.host.as_str(), spec.port))
         .await
         .context("connect to upstream proxy")?;
-    let has_credentials = spec.username.is_some();
-    if has_credentials {
+
+    // RFC 1929 auth requires both username and a non-empty password
+    let has_valid_credentials = spec
+        .username
+        .as_ref()
+        .is_some_and(|u| !u.is_empty() && spec.password.as_ref().is_some_and(|p| !p.is_empty()));
+
+    if has_valid_credentials {
         stream.write_all(&[5, 2, 0, 2]).await?;
     } else {
         stream.write_all(&[5, 1, 0]).await?;
@@ -634,14 +744,10 @@ async fn socks5_dial(spec: &UpstreamSpec, host: &str, port: u16) -> Result<Conn>
     }
     match method[1] {
         0 => {}
-        2 if has_credentials => {
-            let username = spec.username.as_deref().unwrap_or("").as_bytes();
-            let password = spec.password.as_deref().unwrap_or("").as_bytes();
-            if username.is_empty()
-                || password.is_empty()
-                || username.len() > u8::MAX as usize
-                || password.len() > u8::MAX as usize
-            {
+        2 if has_valid_credentials => {
+            let username = spec.username.as_deref().unwrap().as_bytes();
+            let password = spec.password.as_deref().unwrap().as_bytes();
+            if username.len() > u8::MAX as usize || password.len() > u8::MAX as usize {
                 bail!("SOCKS5 credentials must be 1 to 255 bytes");
             }
             stream.write_all(&[1, username.len() as u8]).await?;
@@ -752,12 +858,7 @@ mod tests {
                 None,
             ),
             ("host.example:8080", Scheme::Http, None, None),
-            (
-                "u:p@host.example:8080",
-                Scheme::Socks4a,
-                Some("u"),
-                Some("p"),
-            ),
+            ("u@host.example:8080", Scheme::Socks4a, Some("u"), None),
             (
                 "host.example:8080:u:p",
                 Scheme::Socks5,
@@ -836,7 +937,8 @@ mod tests {
             Scheme::Http,
         )
         .unwrap();
-        assert_eq!(long.default_name().len(), 63);
+        // Should be <= 61 to leave room for -2, -3 suffixes
+        assert!(long.default_name().len() <= 61);
         assert!(long
             .default_name()
             .chars()
@@ -1069,5 +1171,414 @@ mod tests {
             Ok(_) => false,
         });
         server.abort();
+    }
+
+    // --- Additional edge case tests from code review ---
+
+    #[test]
+    fn parses_uppercase_schemes() {
+        assert!(parse_line("HTTP://host.example:80", Scheme::Http).is_ok());
+        assert!(parse_line("SOCKS5H://host.example:1080", Scheme::Http).is_ok());
+    }
+
+    #[test]
+    fn parses_lines_with_trailing_whitespace() {
+        assert!(parse_line("  host.example:8080  ", Scheme::Http).is_ok());
+        assert!(parse_line("host.example:8080\t", Scheme::Http).is_ok());
+    }
+
+    #[test]
+    fn parses_host_port_user_pass_with_special_chars() {
+        // Colon in password
+        let spec = parse_line("host.example:8080:alice:pa:ss", Scheme::Http).unwrap();
+        assert_eq!(spec.username.as_deref(), Some("alice"));
+        assert_eq!(spec.password.as_deref(), Some("pa:ss"));
+
+        // @ in password
+        let spec = parse_line("198.51.100.4:8080:alice:p@ss", Scheme::Http).unwrap();
+        assert_eq!(spec.host, "198.51.100.4");
+        assert_eq!(spec.username.as_deref(), Some("alice"));
+        assert_eq!(spec.password.as_deref(), Some("p@ss"));
+
+        // Email-style username
+        let spec = parse_line("198.51.100.4:8080:alice@corp.com:secret", Scheme::Http).unwrap();
+        assert_eq!(spec.host, "198.51.100.4");
+        assert_eq!(spec.username.as_deref(), Some("alice@corp.com"));
+        assert_eq!(spec.password.as_deref(), Some("secret"));
+
+        // @ in username using @ form
+        let spec = parse_line("alice@corp.com:pass@proxy.example:8080", Scheme::Http).unwrap();
+        assert_eq!(spec.host, "proxy.example");
+        assert_eq!(spec.username.as_deref(), Some("alice@corp.com"));
+        assert_eq!(spec.password.as_deref(), Some("pass"));
+    }
+
+    #[test]
+    fn parses_user_pass_with_hyphen() {
+        let spec = parse_line("my-user:my-pass@host.example:8080", Scheme::Http).unwrap();
+        assert_eq!(spec.username.as_deref(), Some("my-user"));
+        assert_eq!(spec.password.as_deref(), Some("my-pass"));
+    }
+
+    #[test]
+    fn parses_numeric_user_and_password() {
+        // Numeric user ID and PIN should not be ambiguous
+        let spec = parse_line("host.example:8080:5001:9001", Scheme::Http).unwrap();
+        assert_eq!(spec.host, "host.example");
+        assert_eq!(spec.port, 8080);
+        assert_eq!(spec.username.as_deref(), Some("5001"));
+        assert_eq!(spec.password.as_deref(), Some("9001"));
+    }
+
+    #[test]
+    fn parses_bracketed_ipv6_in_four_field_format() {
+        let spec = parse_line("[2001:db8::1]:1080:alice:pass", Scheme::Http).unwrap();
+        assert_eq!(spec.host, "2001:db8::1");
+        assert_eq!(spec.port, 1080);
+        assert_eq!(spec.username.as_deref(), Some("alice"));
+        assert_eq!(spec.password.as_deref(), Some("pass"));
+
+        let spec = parse_line("alice:pass:[2001:db8::1]:1080", Scheme::Http).unwrap();
+        assert_eq!(spec.host, "2001:db8::1");
+        assert_eq!(spec.port, 1080);
+        assert_eq!(spec.username.as_deref(), Some("alice"));
+        assert_eq!(spec.password.as_deref(), Some("pass"));
+    }
+
+    #[test]
+    fn rejects_unbracketed_ipv6() {
+        // Unbracketed IPv6 like ::1:1080 should be rejected, not silently misparsed
+        assert!(parse_line("::1:1080", Scheme::Http).is_err());
+        assert!(parse_line("2001:db8::1:1080", Scheme::Http).is_err());
+    }
+
+    #[test]
+    fn rejects_invalid_numeric_ip() {
+        assert!(parse_line("999.999.999.999:80", Scheme::Http).is_err());
+    }
+
+    #[test]
+    fn rejects_port_with_plus_sign() {
+        assert!(parse_line("host.example:+80", Scheme::Http).is_err());
+    }
+
+    #[test]
+    fn rejects_socks4a_password() {
+        assert!(matches!(
+            parse_line("socks4a://u:p@host:1080", Scheme::Http),
+            Err(ParseError::Socks4Password)
+        ));
+        assert!(parse_line("socks4a://u@host:1080", Scheme::Http).is_ok());
+    }
+
+    #[test]
+    fn canonical_ipv6_for_dedupe() {
+        let spec1 = parse_line("socks5://[2001:0db8::1]:1080", Scheme::Http).unwrap();
+        let spec2 = parse_line("socks5://[2001:db8::1]:1080", Scheme::Http).unwrap();
+        // Both should canonicalize to the same form
+        assert_eq!(spec1.host, spec2.host);
+        assert_eq!(spec1.host, "2001:db8::1");
+    }
+
+    #[test]
+    fn to_url_without_bogus_password_marker() {
+        let spec = parse_line("socks4://alice@1.2.3.4:1080", Scheme::Http).unwrap();
+        assert_eq!(spec.to_url(false), "socks4://alice@1.2.3.4:1080");
+        assert_eq!(spec.to_url(true), "socks4://alice@1.2.3.4:1080");
+    }
+
+    #[test]
+    fn default_name_leaves_room_for_suffix() {
+        // Create a long but valid hostname (labels max 63 chars, total max 253 chars)
+        let long_host = format!("{}.{}.example", "a".repeat(60), "b".repeat(60));
+        let spec = parse_line(&format!("http://{}:8080", long_host), Scheme::Http).unwrap();
+        let name = spec.default_name();
+        assert!(name.len() <= 63);
+        // Should have room for -2, -3, etc.
+        assert!(name.len() <= 61);
+    }
+
+    #[test]
+    fn default_name_scrubs_routing_markers() {
+        let spec = parse_line("http://us.region.vendor.com:8080", Scheme::Http).unwrap();
+        let name = spec.default_name();
+        assert!(!name.contains("-region-"));
+        assert!(!name.contains("-session-"));
+        assert!(!name.contains("-group-"));
+        assert!(!name.contains("-type-"));
+    }
+
+    #[test]
+    fn debug_redacts_password() {
+        let spec = parse_line("http://user:secret123@host.example:8080", Scheme::Http).unwrap();
+        let debug_output = format!("{:?}", spec);
+        assert!(!debug_output.contains("secret123"));
+        assert!(debug_output.contains("***"));
+        assert!(debug_output.contains("user"));
+    }
+
+    #[tokio::test]
+    async fn http_connect_rejects_non_2xx_status() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            let mut byte = [0u8; 1];
+            while !request.ends_with(b"\r\n\r\n") {
+                stream.read_exact(&mut byte).await.unwrap();
+                request.push(byte[0]);
+            }
+            stream
+                .write_all(b"HTTP/1.1 407 Proxy Authentication Required\r\n\r\n")
+                .await
+                .unwrap();
+        });
+        let result = dial(
+            &spec(Scheme::Http, addr),
+            "example.com",
+            80,
+            Duration::from_secs(2),
+        )
+        .await;
+        assert!(result.is_err());
+        if let Err(e) = result {
+            assert!(e.to_string().contains("407"));
+        }
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn http_connect_rejects_oversized_header() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            let mut byte = [0u8; 1];
+            while !request.ends_with(b"\r\n\r\n") {
+                stream.read_exact(&mut byte).await.unwrap();
+                request.push(byte[0]);
+            }
+            // Send a header larger than 16 KiB
+            stream.write_all(b"HTTP/1.1 200 OK\r\n").await.unwrap();
+            stream
+                .write_all(format!("X-Large: {}\r\n", "A".repeat(20000)).as_bytes())
+                .await
+                .unwrap();
+            stream.write_all(b"\r\n").await.unwrap();
+        });
+        let result = dial(
+            &spec(Scheme::Http, addr),
+            "example.com",
+            80,
+            Duration::from_secs(2),
+        )
+        .await;
+        assert!(result.is_err());
+        if let Err(e) = result {
+            assert!(e.to_string().contains("too large"));
+        }
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn http_connect_handles_split_header_delimiter() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            let mut byte = [0u8; 1];
+            while !request.ends_with(b"\r\n\r\n") {
+                stream.read_exact(&mut byte).await.unwrap();
+                request.push(byte[0]);
+            }
+            // Send \r\n\r\n split across writes
+            stream.write_all(b"HTTP/1.1 200 OK\r").await.unwrap();
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            stream.write_all(b"\n\r\n").await.unwrap();
+        });
+        let result = dial(
+            &spec(Scheme::Http, addr),
+            "example.com",
+            80,
+            Duration::from_secs(2),
+        )
+        .await;
+        assert!(result.is_ok());
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn socks4_sends_non_empty_userid() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut head = [0; 8];
+            stream.read_exact(&mut head).await.unwrap();
+            let mut userid = Vec::new();
+            let mut byte = [0; 1];
+            loop {
+                stream.read_exact(&mut byte).await.unwrap();
+                if byte[0] == 0 {
+                    break;
+                }
+                userid.push(byte[0]);
+            }
+            assert_eq!(userid, b"alice");
+            stream.write_all(&[0, 90, 0, 0, 0, 0, 0, 0]).await.unwrap();
+        });
+        let mut upstream = spec(Scheme::Socks4, addr);
+        upstream.username = Some("alice".into());
+        let _conn = dial(&upstream, "127.0.0.1", 80, Duration::from_secs(2))
+            .await
+            .unwrap();
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn socks5_handles_ipv6_target_and_bnd_addr() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut greeting = [0; 3];
+            stream.read_exact(&mut greeting).await.unwrap();
+            stream.write_all(&[5, 0]).await.unwrap();
+            let mut request = [0; 4];
+            stream.read_exact(&mut request).await.unwrap();
+            assert_eq!(request, [5, 1, 0, 4]); // IPv6
+            let mut ipv6 = [0; 16];
+            stream.read_exact(&mut ipv6).await.unwrap();
+            let mut port = [0; 2];
+            stream.read_exact(&mut port).await.unwrap();
+            // Reply with IPv6 BND.ADDR
+            stream.write_all(&[5, 0, 0, 4]).await.unwrap();
+            stream.write_all(&[0; 16]).await.unwrap(); // ::0
+            stream.write_all(&[0, 0]).await.unwrap();
+        });
+        let _conn = dial(
+            &spec(Scheme::Socks5, addr),
+            "::1",
+            80,
+            Duration::from_secs(2),
+        )
+        .await
+        .unwrap();
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn socks5_auth_failure_is_rejected() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut greeting = [0; 4];
+            stream.read_exact(&mut greeting).await.unwrap();
+            stream.write_all(&[5, 2]).await.unwrap(); // Choose auth
+            let mut auth_head = [0; 2];
+            stream.read_exact(&mut auth_head).await.unwrap();
+            let mut username = vec![0; auth_head[1] as usize];
+            stream.read_exact(&mut username).await.unwrap();
+            let mut pass_len = [0; 1];
+            stream.read_exact(&mut pass_len).await.unwrap();
+            let mut password = vec![0; pass_len[0] as usize];
+            stream.read_exact(&mut password).await.unwrap();
+            stream.write_all(&[1, 1]).await.unwrap(); // Auth failed
+        });
+        let mut upstream = spec(Scheme::Socks5, addr);
+        upstream.username = Some("u".into());
+        upstream.password = Some("p".into());
+        let result = dial(&upstream, "127.0.0.1", 80, Duration::from_secs(2)).await;
+        assert!(result.is_err());
+        if let Err(e) = result {
+            assert!(e.to_string().contains("authentication failed"));
+        }
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn socks5_no_acceptable_method() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut greeting = [0; 3];
+            stream.read_exact(&mut greeting).await.unwrap();
+            stream.write_all(&[5, 0xff]).await.unwrap(); // No acceptable method
+        });
+        let result = dial(
+            &spec(Scheme::Socks5, addr),
+            "127.0.0.1",
+            80,
+            Duration::from_secs(2),
+        )
+        .await;
+        assert!(result.is_err());
+        if let Err(e) = result {
+            assert!(e.to_string().contains("no acceptable"));
+        }
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn socks5_non_zero_rep_is_rejected() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut greeting = [0; 3];
+            stream.read_exact(&mut greeting).await.unwrap();
+            stream.write_all(&[5, 0]).await.unwrap();
+            let mut request = [0; 10];
+            stream.read_exact(&mut request).await.unwrap();
+            stream
+                .write_all(&[5, 1, 0, 1, 0, 0, 0, 0, 0, 0])
+                .await
+                .unwrap(); // REP=1 (failure)
+        });
+        let result = dial(
+            &spec(Scheme::Socks5, addr),
+            "127.0.0.1",
+            80,
+            Duration::from_secs(2),
+        )
+        .await;
+        assert!(result.is_err());
+        if let Err(e) = result {
+            assert!(e.to_string().contains("rejected"));
+        }
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn socks5_passwordless_does_not_offer_auth() {
+        // socks5://u@host:1080 (no password) should not advertise method 0x02
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut greeting = [0; 3];
+            stream.read_exact(&mut greeting).await.unwrap();
+            // Should only offer method 0 (no auth)
+            assert_eq!(greeting, [5, 1, 0]);
+            stream.write_all(&[5, 0]).await.unwrap();
+            let mut request = [0; 10];
+            stream.read_exact(&mut request).await.unwrap();
+            stream
+                .write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0])
+                .await
+                .unwrap();
+        });
+        let mut upstream = spec(Scheme::Socks5, addr);
+        upstream.username = Some("u".into());
+        upstream.password = None;
+        let _conn = dial(&upstream, "127.0.0.1", 80, Duration::from_secs(2))
+            .await
+            .unwrap();
+        server.await.unwrap();
     }
 }
