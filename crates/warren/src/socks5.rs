@@ -51,6 +51,14 @@ pub async fn negotiate<S: AsyncRead + AsyncWrite + Unpin>(
     s: &mut S,
     verify: Option<&Verifier>,
 ) -> std::io::Result<Option<Socks5Req>> {
+    negotiate_inner(s, verify, false).await
+}
+
+async fn negotiate_inner<S: AsyncRead + AsyncWrite + Unpin>(
+    s: &mut S,
+    verify: Option<&Verifier>,
+    optional: bool,
+) -> std::io::Result<Option<Socks5Req>> {
     // Greeting: VER, NMETHODS, METHODS...
     let mut head = [0u8; 2];
     s.read_exact(&mut head).await?;
@@ -61,7 +69,8 @@ pub async fn negotiate<S: AsyncRead + AsyncWrite + Unpin>(
     let mut methods = vec![0u8; nmethods];
     s.read_exact(&mut methods).await?;
 
-    // Method selection.
+    // Prefer credentials when offered so optional routing selectors survive.
+    let verify = verify.filter(|_| !optional || methods.contains(&METHOD_USERPASS));
     match verify {
         Some(v) => {
             if !methods.contains(&METHOD_USERPASS) {
@@ -120,6 +129,15 @@ pub async fn negotiate<S: AsyncRead + AsyncWrite + Unpin>(
             Ok(None)
         }
     }
+}
+
+/// SOCKS5 handshake for open-relay mode. Accept no-auth clients, but also honor
+/// optional username/password credentials so routing selectors can be supplied.
+pub async fn negotiate_optional<S: AsyncRead + AsyncWrite + Unpin>(
+    s: &mut S,
+    verify: &Verifier,
+) -> std::io::Result<Option<Socks5Req>> {
+    negotiate_inner(s, Some(verify), true).await
 }
 
 /// Read ATYP-tagged address + 2-byte port from the request body.

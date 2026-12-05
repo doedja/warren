@@ -316,8 +316,24 @@ async fn start_hub_configured(
     mpsc::UnboundedSender<(i64, Result<ProbeOk, String>)>,
     SocketAddr,
 ) {
+    start_hub_with_auth(rows, disabled, udp, true).await
+}
+
+async fn start_hub_with_auth(
+    rows: Vec<(&str, &str, Option<&str>)>,
+    disabled: &[&str],
+    udp: bool,
+    auth_required: bool,
+) -> (
+    SocketAddr,
+    Arc<Store>,
+    mpsc::UnboundedSender<(i64, Result<ProbeOk, String>)>,
+    SocketAddr,
+) {
     let store = Arc::new(Store::open(":memory:").unwrap());
-    store.add_user("u", "p").unwrap();
+    if auth_required {
+        store.add_user("u", "p").unwrap();
+    }
     store.add_token("device-token", "devices").unwrap();
     let mut ids = Vec::new();
     for (name, url, group) in rows {
@@ -363,6 +379,8 @@ async fn start_hub_configured(
                 fingerprint: None,
                 udp_relay: relay,
                 probe_results: Some(probe_rx),
+                probe: None,
+                geo_lookup: Some(Arc::new(|_| Box::pin(async { None }))),
             },
         )
         .await;
@@ -415,6 +433,95 @@ async fn round_trip(proxy: SocketAddr, target: SocketAddr, user: &str) -> bool {
     }
     let mut reply = [0; 4];
     client.read_exact(&mut reply).await.is_ok() && &reply == b"PING"
+}
+
+async fn socks_client_trip(proxy: SocketAddr, target: SocketAddr, username: Option<&str>) -> bool {
+    let mut client = TcpStream::connect(proxy).await.unwrap();
+    let greeting: &[u8] = if username.is_some() {
+        &[5, 2, 0, 2]
+    } else {
+        &[5, 1, 0]
+    };
+    client.write_all(greeting).await.unwrap();
+    let mut method = [0; 2];
+    client.read_exact(&mut method).await.unwrap();
+    if let Some(username) = username {
+        assert_eq!(method, [5, 2], "optional auth must preserve the selector");
+        client.write_all(&[1, username.len() as u8]).await.unwrap();
+        client.write_all(username.as_bytes()).await.unwrap();
+        client.write_all(&[1, b'p']).await.unwrap();
+        let mut auth = [0; 2];
+        client.read_exact(&mut auth).await.unwrap();
+        if auth != [1, 0] {
+            return false;
+        }
+    } else if method != [5, 0] {
+        return false;
+    }
+    let SocketAddr::V4(target) = target else {
+        unreachable!()
+    };
+    let mut request = vec![5, 1, 0, 1];
+    request.extend_from_slice(&target.ip().octets());
+    request.extend_from_slice(&target.port().to_be_bytes());
+    client.write_all(&request).await.unwrap();
+    let mut reply = [0; 10];
+    client.read_exact(&mut reply).await.unwrap();
+    if reply[1] != 0 {
+        return false;
+    }
+    client.write_all(b"PING").await.unwrap();
+    let mut echo = [0; 4];
+    client.read_exact(&mut echo).await.is_ok() && &echo == b"PING"
+}
+
+#[tokio::test]
+async fn no_user_http_and_socks_clients_keep_optional_route_selectors() {
+    let target = echo_target().await;
+    let (upstream, _) = http_proxy(None).await;
+    let url = format!("http://{upstream}");
+    let (proxy, _, _, _) =
+        start_hub_with_auth(vec![("external", &url, Some("vendor"))], &[], false, false).await;
+    let mut client = TcpStream::connect(proxy).await.unwrap();
+    client
+        .write_all(format!("CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n\r\n").as_bytes())
+        .await
+        .unwrap();
+    let mut head = Vec::new();
+    while !head.ends_with(b"\r\n\r\n") {
+        head.push(client.read_u8().await.unwrap());
+    }
+    assert!(String::from_utf8_lossy(&head).contains(" 200 "));
+    client.write_all(b"PING").await.unwrap();
+    let mut echo = [0; 4];
+    client.read_exact(&mut echo).await.unwrap();
+    assert_eq!(&echo, b"PING");
+    for username in [
+        "+external",
+        "-group-vendor",
+        "-type-external",
+        "-region-United States",
+    ] {
+        assert!(round_trip(proxy, target, username).await, "{username}");
+        assert!(
+            socks_client_trip(proxy, target, Some(username)).await,
+            "{username}"
+        );
+    }
+    assert!(
+        !round_trip(proxy, target, "+missing").await,
+        "an optional pin must not fall back to the pool"
+    );
+    assert!(!socks_client_trip(proxy, target, Some("+missing")).await);
+    assert!(socks_client_trip(proxy, target, None).await);
+
+    let (protected, _) = start_hub(vec![("external", &url, None)]).await;
+    assert!(
+        !socks_client_trip(protected, target, None).await,
+        "a configured user requires authentication"
+    );
+    assert!(!socks_client_trip(protected, target, Some("unknown+external")).await);
+    assert!(socks_client_trip(protected, target, Some("u+external")).await);
 }
 
 #[tokio::test]

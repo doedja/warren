@@ -51,6 +51,8 @@ async fn end_to_end_proxy_through_node() {
                 fingerprint: None,
                 udp_relay: None,
                 probe_results: None,
+                probe: None,
+                geo_lookup: None,
             }
         })
         .await;
@@ -157,6 +159,8 @@ async fn rejects_bad_auth_and_allows_good() {
                 fingerprint: None,
                 udp_relay: None,
                 probe_results: None,
+                probe: None,
+                geo_lookup: None,
             }
         })
         .await;
@@ -235,6 +239,8 @@ async fn routes_to_named_device_and_rejects_unknown() {
                 fingerprint: None,
                 udp_relay: None,
                 probe_results: None,
+                probe: None,
+                geo_lookup: None,
             }
         })
         .await;
@@ -358,6 +364,8 @@ async fn end_to_end_udp_associate() {
                 fingerprint: None,
                 udp_relay: Some(udp_relay),
                 probe_results: None,
+                probe: None,
+                geo_lookup: None,
             },
         )
         .await;
