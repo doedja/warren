@@ -35,28 +35,18 @@ The installer downloads the binary, sets up a systemd/launchd service, and start
 the hub. It prints a startup banner:
 
 ```
-======================================================================
-  warren hub is up — here's what to do next:
-======================================================================
 
-  Proxy endpoint (ready now):
-    proxy login: warren / fpp0m96xn53uz7tq047eee7f4x8ik2s7
-    http://warren:fpp0m96xn53uz7tq047eee7f4x8ik2s7@203.0.113.7:8000
+  warren hub is ready
 
-  Dashboard:
-    http://203.0.113.7:9000
-    Login: any username, password: i38cnl249qcm1te9jp3flnnf1dic6u6m
+  proxy       http://warren:fpp0m96xn53uz7tq047eee7f4x8ik2s7@203.0.113.7:8000
+  dashboard   http://203.0.113.7:9000   (login: any user / i38cnl249qcm1te9jp3flnnf1dic6u6m)
+  add device  warren node run --join warren1.MzQuMTAu...
+  add proxies warren proxy import proxies.txt, or paste them in the dashboard
 
-  Add a device:
-    fingerprint: ebcc05c35edcda8fd3b75fbf5bcbbb8b766a181e81383bef055ae18a7fb4dd67
-    enroll token: qqxh00clr6jtmup0hte467vjdpck1ojs
-    join a device: warren node run --join warren1.MzQuMTAu...
+  enroll token  qqxh00clr6jtmup0hte467vjdpck1ojs      fingerprint  ebcc05c35edcda8fd3b75fbf5bcbbb8b766a181e81383bef055ae18a7fb4dd67
+  203.0.113.7 was auto-detected; pass --public-node-addr/--public-proxy-addr if that is wrong.
+  show this again: warren hub --info --db /var/lib/warren/warren.db
 
-  Add external proxies:
-    warren proxy import proxies.txt
-    # or paste in the dashboard
-======================================================================
-To view this info later: warren hub --info --db /var/lib/warren/warren.db
 ```
 
 The proxy endpoint is ready immediately, even with no devices connected. The
