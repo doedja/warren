@@ -104,6 +104,40 @@ fn printed<'a>(output: &'a str, prefix: &str) -> &'a str {
         .trim()
 }
 
+fn extract_enroll_token(output: &str) -> &str {
+    // "enroll token  TOKEN      fingerprint  FP"
+    output
+        .lines()
+        .find(|line| line.contains("enroll token"))
+        .and_then(|line| {
+            line.split_whitespace()
+                .nth(2) // skip "enroll" and "token"
+        })
+        .unwrap()
+}
+
+fn extract_fingerprint(output: &str) -> &str {
+    // "enroll token  TOKEN      fingerprint  FP"
+    output
+        .lines()
+        .find(|line| line.trim_start().starts_with("enroll token"))
+        .and_then(|line| line.split("fingerprint").nth(1).map(|s| s.trim()))
+        .unwrap()
+}
+
+fn extract_admin_token(output: &str) -> &str {
+    // "dashboard   http://...   (login: any user / TOKEN)"
+    output
+        .lines()
+        .find(|line| line.contains("dashboard"))
+        .and_then(|line| {
+            line.split(" / ")
+                .nth(1)
+                .map(|s| s.trim_end_matches(')').trim())
+        })
+        .unwrap()
+}
+
 fn db_path(dir: &TestDir) -> String {
     dir.0.join("warren.db").to_str().unwrap().to_string()
 }
@@ -126,10 +160,10 @@ fn unset_and_empty_tokens_generate_and_reuse_a_secret() {
     for token in [None, Some(""), Some(" \n")] {
         let dir = TestDir::new();
         let output = startup(&dir, token, None);
-        let secret = printed(&output, "enroll token:");
+        let secret = extract_enroll_token(&output);
         assert!(!secret.is_empty());
         let restarted = startup(&dir, token, None);
-        assert_eq!(printed(&restarted, "enroll token:"), secret);
+        assert_eq!(extract_enroll_token(&restarted), secret);
         let store = warren::store::Store::open(dir.0.join("warren.db").to_str().unwrap()).unwrap();
         assert_eq!(store.list_tokens().unwrap().len(), 1);
         assert!(!store.token_valid("").unwrap());
@@ -141,15 +175,15 @@ fn join_command_contains_public_address_token_and_tls_pin() {
     for token in [Some("explicit-secret"), Some("explicit-secret\n"), Some("")] {
         let dir = TestDir::new();
         let output = startup(&dir, token, Some("hub.example.com:7000"));
-        let code = printed(&output, "join a device: warren node run --join ");
+        let code = printed(&output, "add device  warren node run --join ");
         let join = warren::joincode::decode(code).unwrap();
         assert_eq!(join.hub, "hub.example.com:7000");
         assert!(join.tls);
         assert_eq!(
             join.fingerprint.as_deref(),
-            Some(printed(&output, "fingerprint:"))
+            Some(extract_fingerprint(&output))
         );
-        let secret = printed(&output, "enroll token:");
+        let secret = extract_enroll_token(&output);
         assert!(!secret.is_empty());
         assert_eq!(join.token.as_deref(), Some(secret));
         if token != Some("") {
@@ -167,7 +201,7 @@ fn unset_and_empty_public_addresses_omit_join_command() {
     for address in [None, Some(""), Some(" ")] {
         let output = startup(&TestDir::new(), None, address);
         // Either auto-detection worked and we got a join code, or we got the hint
-        let has_join_code = output.contains("join a device: warren node run --join");
+        let has_join_code = output.contains("add device  warren node run --join");
         let has_hint = output.contains("set --public-node-addr");
         assert!(
             has_join_code || has_hint,
@@ -181,9 +215,9 @@ fn legacy_empty_token_is_removed_and_a_secret_minted() {
     let dir = TestDir::new();
     seed_legacy_empty_token(&dir);
     let output = startup(&dir, Some(""), Some("hub.example.com:7000"));
-    let secret = printed(&output, "enroll token:");
+    let secret = extract_enroll_token(&output);
     assert!(!secret.is_empty());
-    let code = printed(&output, "join a device: warren node run --join ");
+    let code = printed(&output, "add device  warren node run --join ");
     assert_eq!(
         warren::joincode::decode(code).unwrap().token.as_deref(),
         Some(secret)
@@ -200,8 +234,8 @@ fn legacy_empty_token_does_not_shadow_an_explicit_one() {
     let dir = TestDir::new();
     seed_legacy_empty_token(&dir);
     let output = startup(&dir, Some("explicit-secret"), Some("hub.example.com:7000"));
-    assert_eq!(printed(&output, "enroll token:"), "explicit-secret");
-    let code = printed(&output, "join a device: warren node run --join ");
+    assert_eq!(extract_enroll_token(&output), "explicit-secret");
+    let code = printed(&output, "add device  warren node run --join ");
     assert_eq!(
         warren::joincode::decode(code).unwrap().token.as_deref(),
         Some("explicit-secret")
@@ -227,7 +261,9 @@ fn blank_optional_settings_are_unset() {
             ("WARREN_PROXY_PASS", " "),
         ],
     );
-    assert!(printed(&output, "proxy login:").starts_with("warren / "));
+    // New format: "proxy       http://warren:TOKEN@IP:PORT"
+    // Check that proxy line contains warren user
+    assert!(output.contains("warren:"), "proxy should use warren user");
 }
 
 #[test]
@@ -237,13 +273,12 @@ fn admin_token_persists_across_restarts() {
 
     // First start
     let output1 = startup(&dir, None, Some("hub.example.com:7000"));
-    // Banner format is "Login: any username, password: TOKEN"
-    let token1 = printed(&output1, "Login: any username, password:");
+    let token1 = extract_admin_token(&output1);
     assert!(!token1.is_empty());
 
     // Second start (same DB)
     let output2 = startup(&dir, None, Some("hub.example.com:7000"));
-    let token2 = printed(&output2, "Login: any username, password:");
+    let token2 = extract_admin_token(&output2);
 
     // Token should be the same
     assert_eq!(token1, token2, "admin token should persist across restarts");
@@ -256,7 +291,7 @@ fn admin_token_can_be_overridden() {
 
     // First start with generated token
     let output1 = startup(&dir, None, Some("hub.example.com:7000"));
-    let _token1 = printed(&output1, "Login: any username, password:");
+    let _token1 = extract_admin_token(&output1);
 
     // Second start with explicit override (must provide both listen and token)
     let output2 = startup_with(
@@ -268,7 +303,7 @@ fn admin_token_can_be_overridden() {
             ("WARREN_ADMIN_TOKEN", "my-override-token"),
         ],
     );
-    let token2 = printed(&output2, "Login: any username, password:");
+    let token2 = extract_admin_token(&output2);
 
     // Token should be the override
     assert_eq!(
@@ -296,5 +331,5 @@ fn info_flag_shows_stored_values() {
     // Should show the stored token
     assert!(stdout.contains("test-token"), "should show stored token");
     // Should show the banner header
-    assert!(stdout.contains("warren hub is up"), "should show banner");
+    assert!(stdout.contains("warren hub is ready"), "should show banner");
 }
