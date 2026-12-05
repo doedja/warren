@@ -969,9 +969,15 @@
     line-height: 1.55;
     color: var(--fg);
     white-space: pre-wrap;
+    word-break: normal;
     overflow-wrap: anywhere;
     max-height: 220px;
     overflow-y: auto;
+  }
+  .code-tok {
+    display: inline-block;
+    max-width: 100%;
+    vertical-align: top;
   }
   .code-bar {
     display: flex;
@@ -1983,6 +1989,21 @@
     return String(s == null ? '' : s).replace(/[&<>"']/g, (c) => ({
       '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
     }[c]));
+  }
+
+  function formatCodeHtml(s) {
+    return String(s == null ? '' : s)
+      .split(/(\s+)/)
+      .map((part) => {
+        if (!part) return '';
+        if (/^\s+$/.test(part)) return esc(part);
+        return `<span class="code-tok">${esc(part)}</span>`;
+      })
+      .join('');
+  }
+
+  function setCodePre(el, s) {
+    el.innerHTML = formatCodeHtml(s);
   }
 
   function fmtBytes(n) {
@@ -3091,7 +3112,7 @@
 
     // Update output box
     const out = buildConnectOutput(!STATE.connReveal);
-    $('conn-output').textContent = out.text;
+    setCodePre($('conn-output'), out.text);
     $('conn-reveal-btn').hidden = !out.hasPassword;
     $('conn-reveal-btn').textContent = STATE.connReveal ? 'Hide' : 'Reveal';
     $('conn-copy-btn').disabled = !out.raw;
@@ -3118,7 +3139,7 @@
     // Programmatic export snippet
     const kindParam = STATE.features.upstreams ? '&kind=all' : '';
     const apiUrl = `${location.origin}/api/proxies?format=txt${kindParam}`;
-    $('conn-api-snippet').textContent = `curl -u admin:<ADMIN_TOKEN> "${apiUrl}"`;
+    setCodePre($('conn-api-snippet'), `curl -u admin:<ADMIN_TOKEN> "${apiUrl}"`);
 
     // Test result display
     const resEl = $('conn-test-result');
@@ -3480,7 +3501,7 @@
         <div class="info-fp">
           <div style="min-width:0;flex:1">
             <div class="label" style="margin-bottom:3px">TLS fingerprint (hub public ID)</div>
-            <code class="mono" style="font-size:12px;word-break:break-all;color:var(--fg)">${esc(i.fingerprint)}</code>
+            <code class="mono" style="font-size:12px;overflow-wrap:anywhere;color:var(--fg)">${esc(i.fingerprint)}</code>
           </div>
           <button class="btn btn-sm" type="button" data-copy-val="${esc(i.fingerprint)}" data-copy-msg="Fingerprint copied">Copy fingerprint</button>
         </div>` : ''}
@@ -3562,7 +3583,7 @@
       sel.innerHTML = '<option value="">No tokens yet — create a group first</option>';
       sel.disabled = true;
       $('add-dev-new-form').hidden = false;
-      $('add-dev-cmd').textContent = '# Create an enrollment token above to generate an install command.';
+      setCodePre($('add-dev-cmd'), '# Create an enrollment token above to generate an install command.');
       $('add-dev-copy').disabled = true;
     } else {
       sel.disabled = false;
@@ -3571,7 +3592,7 @@
       sel.innerHTML = STATE.tokens.map((t) => `<option value="${esc(t.token)}">${esc(t.name)} (${esc(t.token.slice(0, 6))}…)</option>`).join('');
       sel.value = cur;
       const tok = STATE.tokens.find((t) => t.token === cur);
-      $('add-dev-cmd').textContent = buildInstallCmd(tok, STATE.addOs);
+      setCodePre($('add-dev-cmd'), buildInstallCmd(tok, STATE.addOs));
       $('add-dev-copy').disabled = false;
     }
 
@@ -3886,7 +3907,7 @@
       <div class="drawer-sec">
         <h3 class="drawer-sec-title">Pinned proxy URL</h3>
         <div class="code-box">
-          <pre class="code-pre" style="padding:10px 12px;font-size:12px">${esc(pinShown)}</pre>
+          <pre class="code-pre" style="padding:10px 12px;font-size:12px">${formatCodeHtml(pinShown)}</pre>
           <div class="code-bar">
             ${isProxyAddrFallback() ? `<span class="faint" style="font-size:11.5px">Fallback host (${esc(proxyEndpoint())})</span>` : '<span></span>'}
             <div class="code-bar-actions">
