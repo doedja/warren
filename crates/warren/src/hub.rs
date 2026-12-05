@@ -41,6 +41,7 @@ use crate::proxy;
 use crate::socks5;
 use crate::store::Store;
 use crate::tls;
+use crate::upstream::{self, UpstreamSpec};
 use crate::wire::{read_msg, write_msg};
 
 /// A node is skipped (tried only as last resort) once its consecutive-failure
@@ -217,6 +218,8 @@ pub struct HubConfig {
     /// Pre-bound UDP socket for the SOCKS5 UDP relay (shared across associations,
     /// demuxed by client IP). `None` disables UDP ASSOCIATE.
     pub udp_relay: Option<UdpSocket>,
+    /// Optional health-result channel, primarily useful for the probe worker and tests.
+    pub probe_results: Option<mpsc::UnboundedReceiver<(i64, Result<ProbeOk, String>)>>,
 }
 
 /// A live UDP association: the channel that forwards client datagrams to the
@@ -281,6 +284,8 @@ struct Hub {
     udp_relay: Option<Arc<UdpSocket>>,
     udp_assoc: Mutex<HashMap<IpAddr, UdpAssoc>>,
     nodes: Mutex<Vec<NodeEntry>>,
+    /// Runtime metadata for imported exits; refreshes preserve counters by id.
+    upstreams: Mutex<HashMap<i64, Arc<UpstreamRuntime>>>,
     /// conn_id -> (expected data-conn nonce, waker for the client). The nonce
     /// authenticates the data connection: only the node we sent the Dial to
     /// knows it, so a guessed conn_id alone cannot hijack the splice. The waker
@@ -316,36 +321,247 @@ type NodeStats = HashMap<String, (u32, u32, Option<String>)>;
 /// of a generic "dial timed out").
 type DialOutcome = Result<MuxStream, String>;
 
-/// A routing snapshot of one node: id, name, control tx, fails, per-host fails,
-/// in-flight, protocol version, last-fail time. Cloned out so routing decisions
-/// touch no locks.
-type NodeSnap = (
-    NodeId,
-    String,
-    mpsc::UnboundedSender<HubToNode>,
-    Arc<AtomicU32>,
-    Arc<StdMutex<HashMap<String, u32>>>,
-    Arc<AtomicU32>,
-    u16,
-    Arc<AtomicI64>,
-);
+/// Metadata populated by the upcoming health-probe worker.
+#[allow(dead_code)]
+#[derive(Clone, Debug, Default)]
+pub struct ProbeOk {
+    pub exit_ip: Option<String>,
+    pub country: Option<String>,
+    pub city: Option<String>,
+    pub latency_ms: Option<u32>,
+}
 
-fn node_snap(n: &NodeEntry) -> NodeSnap {
-    (
-        n.id.clone(),
-        n.name.clone(),
-        n.tx.clone(),
-        n.fails.clone(),
-        n.host_fails.clone(),
-        n.in_flight.clone(),
-        n.protocol_version,
-        n.last_fail.clone(),
-    )
+#[allow(dead_code)]
+struct UpstreamRuntime {
+    stored: StdMutex<crate::store::StoredUpstream>,
+    status: StdMutex<String>,
+    exit: StdMutex<ProbeOk>,
+    last_checked: AtomicI64,
+    last_error: StdMutex<Option<String>>,
+    probe_fails: AtomicU32,
+    fails: Arc<AtomicU32>,
+    last_fail: Arc<AtomicI64>,
+    host_fails: Arc<StdMutex<HashMap<String, u32>>>,
+    in_flight: Arc<AtomicU32>,
+    dial_ok: AtomicU64,
+    dial_total: AtomicU64,
+    bytes: AtomicU64,
+}
+
+impl UpstreamRuntime {
+    fn new(stored: crate::store::StoredUpstream) -> Self {
+        let status = if stored.enabled {
+            "pending"
+        } else {
+            "disabled"
+        };
+        Self {
+            stored: StdMutex::new(stored),
+            status: StdMutex::new(status.to_string()),
+            exit: StdMutex::new(ProbeOk::default()),
+            last_checked: AtomicI64::new(0),
+            last_error: StdMutex::new(None),
+            probe_fails: AtomicU32::new(0),
+            fails: Arc::new(AtomicU32::new(0)),
+            last_fail: Arc::new(AtomicI64::new(0)),
+            host_fails: Arc::new(StdMutex::new(HashMap::new())),
+            in_flight: Arc::new(AtomicU32::new(0)),
+            dial_ok: AtomicU64::new(0),
+            dial_total: AtomicU64::new(0),
+            bytes: AtomicU64::new(0),
+        }
+    }
+}
+
+/// A typed identity shared by devices and external proxies.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum ExitId {
+    Node(NodeId),
+    Upstream(i64),
+}
+
+#[derive(Clone)]
+enum ExitDialer {
+    Node {
+        tx: mpsc::UnboundedSender<HubToNode>,
+        protocol_version: u16,
+    },
+    Upstream(UpstreamSpec),
+}
+
+/// One lock-free routing snapshot of either kind of exit.
+#[derive(Clone)]
+struct ExitSnap {
+    id: ExitId,
+    name: String,
+    #[allow(dead_code)]
+    group: Option<String>,
+    country: Option<String>,
+    dialer: ExitDialer,
+    fails: Arc<AtomicU32>,
+    last_fail: Arc<AtomicI64>,
+    host_fails: Arc<StdMutex<HashMap<String, u32>>>,
+    in_flight: Arc<AtomicU32>,
+}
+
+trait ExitIo: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send {}
+impl<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send> ExitIo for T {}
+type BoxExitIo = Box<dyn ExitIo>;
+
+fn upstream_routing_status(runtime: &UpstreamRuntime) -> String {
+    let mut status = runtime.status.lock().unwrap();
+    if *status == "degraded"
+        && effective_fails(
+            runtime.fails.load(Ordering::Relaxed),
+            runtime.last_fail.load(Ordering::Relaxed),
+            unix_now(),
+        ) < UNHEALTHY_AT
+    {
+        *status = "healthy".to_string();
+    }
+    status.clone()
+}
+
+fn upstream_snap(
+    runtime: &UpstreamRuntime,
+    stored: crate::store::StoredUpstream,
+    country: Option<String>,
+) -> ExitSnap {
+    ExitSnap {
+        id: ExitId::Upstream(stored.id),
+        name: stored.name,
+        group: stored.group,
+        country: country.or_else(|| runtime.exit.lock().unwrap().country.clone()),
+        dialer: ExitDialer::Upstream(stored.spec),
+        fails: runtime.fails.clone(),
+        last_fail: runtime.last_fail.clone(),
+        host_fails: runtime.host_fails.clone(),
+        in_flight: runtime.in_flight.clone(),
+    }
 }
 
 impl Hub {
     fn next_conn_id(&self) -> u64 {
         self.conn_seq.fetch_add(1, Ordering::Relaxed)
+    }
+
+    /// Update a probe result without persisting transient health data. Probe
+    /// failures only mark an exit down after the third consecutive failure.
+    #[allow(dead_code)]
+    pub(crate) async fn record_probe(&self, id: i64, result: Result<ProbeOk, String>) {
+        let Some(runtime) = self.upstreams.lock().await.get(&id).cloned() else {
+            return;
+        };
+        runtime.last_checked.store(unix_now(), Ordering::Relaxed);
+        if !runtime.stored.lock().unwrap().enabled {
+            *runtime.status.lock().unwrap() = "disabled".to_string();
+            return;
+        }
+        match result {
+            Ok(info) => {
+                runtime.probe_fails.store(0, Ordering::Relaxed);
+                *runtime.exit.lock().unwrap() = info;
+                *runtime.status.lock().unwrap() = if effective_fails(
+                    runtime.fails.load(Ordering::Relaxed),
+                    runtime.last_fail.load(Ordering::Relaxed),
+                    unix_now(),
+                ) >= UNHEALTHY_AT
+                {
+                    "degraded"
+                } else {
+                    "healthy"
+                }
+                .to_string();
+                *runtime.last_error.lock().unwrap() = None;
+            }
+            Err(error) => {
+                let failures = runtime
+                    .probe_fails
+                    .fetch_add(1, Ordering::Relaxed)
+                    .saturating_add(1);
+                *runtime.last_error.lock().unwrap() = Some(error);
+                if failures >= UNHEALTHY_AT {
+                    *runtime.status.lock().unwrap() = "down".to_string();
+                }
+            }
+        }
+    }
+
+    async fn upstream_name_exists(&self, name: &str) -> bool {
+        self.store
+            .list_upstreams()
+            .map(|rows| rows.iter().any(|row| row.name.eq_ignore_ascii_case(name)))
+            .unwrap_or(false)
+    }
+
+    async fn reload_upstreams(&self) -> Result<()> {
+        let rows = self.store.list_upstreams()?;
+        let mut current = self.upstreams.lock().await;
+        let mut seen = std::collections::HashSet::new();
+        for stored in rows {
+            let id = stored.id;
+            seen.insert(id);
+            if let Some(runtime) = current.get(&id) {
+                let previous = runtime.stored.lock().unwrap().clone();
+                *runtime.stored.lock().unwrap() = stored.clone();
+                if !stored.enabled {
+                    *runtime.status.lock().unwrap() = "disabled".to_string();
+                } else if !previous.enabled || previous.spec != stored.spec {
+                    *runtime.status.lock().unwrap() = "pending".to_string();
+                    runtime.probe_fails.store(0, Ordering::Relaxed);
+                    *runtime.exit.lock().unwrap() = ProbeOk::default();
+                    runtime.last_checked.store(0, Ordering::Relaxed);
+                }
+            } else {
+                current.insert(id, Arc::new(UpstreamRuntime::new(stored)));
+            }
+        }
+        current.retain(|id, _| seen.contains(id));
+        Ok(())
+    }
+
+    async fn record_exit_dial(&self, exit: &ExitSnap, ok: bool, reason: Option<&str>) {
+        match exit.id {
+            ExitId::Node(ref id) => self.record_dial(&id.0, ok, reason).await,
+            ExitId::Upstream(id) => {
+                if let Some(runtime) = self.upstreams.lock().await.get(&id) {
+                    runtime.dial_total.fetch_add(1, Ordering::Relaxed);
+                    if ok {
+                        runtime.dial_ok.fetch_add(1, Ordering::Relaxed);
+                        if runtime.probe_fails.load(Ordering::Relaxed) == 0
+                            && runtime.last_checked.load(Ordering::Relaxed) > 0
+                        {
+                            *runtime.status.lock().unwrap() = "healthy".to_string();
+                        }
+                    } else {
+                        *runtime.last_error.lock().unwrap() = reason.map(str::to_string);
+                        let status = runtime.status.lock().unwrap().clone();
+                        if matches!(status.as_str(), "healthy" | "degraded")
+                            && effective_fails(
+                                runtime.fails.load(Ordering::Relaxed),
+                                runtime.last_fail.load(Ordering::Relaxed),
+                                unix_now(),
+                            ) >= UNHEALTHY_AT
+                        {
+                            *runtime.status.lock().unwrap() = "degraded".to_string();
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    async fn add_exit_bytes(&self, exit: &ExitSnap, user: &str, n: u64) {
+        let id = match &exit.id {
+            ExitId::Node(id) => id.0.clone(),
+            ExitId::Upstream(id) => id.to_string(),
+        };
+        if let ExitId::Upstream(upstream_id) = exit.id {
+            if let Some(runtime) = self.upstreams.lock().await.get(&upstream_id) {
+                runtime.bytes.fetch_add(n, Ordering::Relaxed);
+            }
+        }
+        self.add_bytes(&id, user, n).await;
     }
     /// Force every live link whose key fingerprint is `pubkey` down. Returns how
     /// many were signalled. Called on key revocation so a captured session cannot
@@ -359,23 +575,129 @@ impl Hub {
         }
         n
     }
-    /// Snapshot of connected nodes (id, name, tx, fails, host_fails, in_flight). When `sel`
-    /// is `Some(name)`, only nodes with that exact device name are returned, so a
-    /// client can route through one specific device (and gets nothing, not a
-    /// fallback, if it is offline).
-    // `map_or(true, ...)` keeps the MSRV at 1.74; `Option::is_none_or` is 1.82+.
-    #[allow(clippy::type_complexity, clippy::unnecessary_map_or)]
-    async fn snapshot(&self, sel: Option<&str>) -> Vec<NodeSnap> {
-        self.nodes
+    /// Snapshot every routable exit. Upstreams are admitted to the ordinary pool
+    /// only after a successful probe; devices keep their historical online pool.
+    async fn snapshot(&self) -> Vec<ExitSnap> {
+        let mut exits: Vec<_> = self
+            .nodes
             .lock()
             .await
             .iter()
-            .filter(|n| sel.map_or(true, |s| n.name == s))
-            .map(node_snap)
+            .map(|n| ExitSnap {
+                id: ExitId::Node(n.id.clone()),
+                name: n.name.clone(),
+                group: n.group.clone(),
+                country: n.info.lock().unwrap().country.clone(),
+                dialer: ExitDialer::Node {
+                    tx: n.tx.clone(),
+                    protocol_version: n.protocol_version,
+                },
+                fails: n.fails.clone(),
+                last_fail: n.last_fail.clone(),
+                host_fails: n.host_fails.clone(),
+                in_flight: n.in_flight.clone(),
+            })
+            .collect();
+        for runtime in self.upstreams.lock().await.values() {
+            let stored = runtime.stored.lock().unwrap().clone();
+            let status = upstream_routing_status(runtime);
+            if stored.enabled && matches!(status.as_str(), "healthy" | "degraded") {
+                exits.push(upstream_snap(runtime, stored, None));
+            }
+        }
+        exits
+    }
+
+    /// Resolve an explicit name, allowing an enabled upstream even before it has
+    /// passed its first probe. Disabled exits are never routable.
+    async fn snapshot_named(&self, name: &str) -> Vec<ExitSnap> {
+        let mut exits: Vec<_> = self
+            .nodes
+            .lock()
+            .await
+            .iter()
+            .filter(|node| node.name == name)
+            .map(|node| ExitSnap {
+                id: ExitId::Node(node.id.clone()),
+                name: node.name.clone(),
+                group: node.group.clone(),
+                country: node.info.lock().unwrap().country.clone(),
+                dialer: ExitDialer::Node {
+                    tx: node.tx.clone(),
+                    protocol_version: node.protocol_version,
+                },
+                fails: node.fails.clone(),
+                last_fail: node.last_fail.clone(),
+                host_fails: node.host_fails.clone(),
+                in_flight: node.in_flight.clone(),
+            })
+            .collect();
+        for runtime in self.upstreams.lock().await.values() {
+            let stored = runtime.stored.lock().unwrap().clone();
+            if stored.enabled && stored.name.eq_ignore_ascii_case(name) {
+                exits.push(upstream_snap(runtime, stored, None));
+            }
+        }
+        exits
+    }
+
+    /// Apply a country selector to the healthy pool.
+    async fn snapshot_region(&self, country: &str) -> Vec<ExitSnap> {
+        self.snapshot()
+            .await
+            .into_iter()
+            .filter(|exit| {
+                exit.country
+                    .as_deref()
+                    .is_some_and(|value| value.eq_ignore_ascii_case(country))
+            })
             .collect()
     }
 
-    /// Look up the sticky node name for a session key if it is still within TTL.
+    /// Apply a group selector to the healthy pool.
+    async fn snapshot_group(&self, group: &str) -> Vec<ExitSnap> {
+        let mut exits: Vec<_> = self
+            .nodes
+            .lock()
+            .await
+            .iter()
+            .filter(|node| {
+                node.group
+                    .as_deref()
+                    .is_some_and(|value| value.eq_ignore_ascii_case(group))
+            })
+            .map(|node| ExitSnap {
+                id: ExitId::Node(node.id.clone()),
+                name: node.name.clone(),
+                group: node.group.clone(),
+                country: node.info.lock().unwrap().country.clone(),
+                dialer: ExitDialer::Node {
+                    tx: node.tx.clone(),
+                    protocol_version: node.protocol_version,
+                },
+                fails: node.fails.clone(),
+                last_fail: node.last_fail.clone(),
+                host_fails: node.host_fails.clone(),
+                in_flight: node.in_flight.clone(),
+            })
+            .collect();
+        for runtime in self.upstreams.lock().await.values() {
+            let stored = runtime.stored.lock().unwrap().clone();
+            let status = upstream_routing_status(runtime);
+            if stored.enabled
+                && matches!(status.as_str(), "healthy" | "degraded")
+                && stored
+                    .group
+                    .as_deref()
+                    .is_some_and(|value| value.eq_ignore_ascii_case(group))
+            {
+                exits.push(upstream_snap(runtime, stored, None));
+            }
+        }
+        exits
+    }
+
+    /// Look up the sticky exit name for a session key if it is still within TTL.
     async fn session_node(&self, key: &str) -> Option<String> {
         let map = self.sessions.lock().await;
         map.get(key)
@@ -434,39 +756,6 @@ impl Hub {
         } else {
             e.2 = reason.map(str::to_string);
         }
-    }
-    /// Snapshot of nodes whose reported geo country matches `country`
-    /// (case-insensitive). Same shape as [`snapshot`].
-    async fn snapshot_region(&self, country: &str) -> Vec<NodeSnap> {
-        self.nodes
-            .lock()
-            .await
-            .iter()
-            .filter(|n| {
-                n.info
-                    .lock()
-                    .unwrap()
-                    .country
-                    .as_deref()
-                    .is_some_and(|c| c.eq_ignore_ascii_case(country))
-            })
-            .map(node_snap)
-            .collect()
-    }
-    /// Snapshot of nodes in `group` (the enroll-token name they joined with),
-    /// case-insensitive. Same shape as [`snapshot`]. No fallback if none match.
-    async fn snapshot_group(&self, group: &str) -> Vec<NodeSnap> {
-        self.nodes
-            .lock()
-            .await
-            .iter()
-            .filter(|n| {
-                n.group
-                    .as_deref()
-                    .is_some_and(|g| g.eq_ignore_ascii_case(group))
-            })
-            .map(node_snap)
-            .collect()
     }
     async fn add_node(&self, e: NodeEntry) {
         let mut nodes = self.nodes.lock().await;
@@ -704,6 +993,7 @@ pub async fn run(mut args: HubArgs) -> Result<()> {
         public_proxy_addr: args.public_proxy_addr,
         fingerprint,
         udp_relay,
+        probe_results: None,
     };
     run_with_listeners(node_listener, proxy_listener, cfg).await
 }
@@ -721,6 +1011,7 @@ pub async fn run_with_listeners(
         public_proxy_addr,
         fingerprint,
         udp_relay,
+        probe_results,
     } = cfg;
     let hub = Arc::new(Hub {
         store,
@@ -731,6 +1022,7 @@ pub async fn run_with_listeners(
         udp_relay: udp_relay.map(Arc::new),
         udp_assoc: Mutex::new(HashMap::new()),
         nodes: Mutex::new(Vec::new()),
+        upstreams: Mutex::new(HashMap::new()),
         pending: Mutex::new(HashMap::new()),
         rr: AtomicUsize::new(0),
         conn_seq: AtomicU64::new(1),
@@ -740,6 +1032,26 @@ pub async fn run_with_listeners(
         node_stats: Mutex::new(HashMap::new()),
         node_conns: StdMutex::new(HashMap::new()),
         last_auth: StdMutex::new(HashMap::new()),
+    });
+    hub.reload_upstreams().await?;
+    if let Some(mut results) = probe_results {
+        let probe_hub = hub.clone();
+        tokio::spawn(async move {
+            while let Some((id, result)) = results.recv().await {
+                probe_hub.record_probe(id, result).await;
+            }
+        });
+    }
+    let refresh_hub = hub.clone();
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(Duration::from_secs(30));
+        interval.tick().await;
+        loop {
+            interval.tick().await;
+            if let Err(error) = refresh_hub.reload_upstreams().await {
+                tracing::warn!(%error, "failed to refresh upstreams from store");
+            }
+        }
     });
 
     // Central UDP demux: one socket, datagrams routed to an association by the
@@ -1462,138 +1774,143 @@ async fn handle_client(mut client: TcpStream, hub: Arc<Hub>) -> Result<()> {
 
     let route = std::mem::take(&mut *route_cell.lock().unwrap());
     let base_user = std::mem::take(&mut *user_cell.lock().unwrap());
-    // Resolve candidate nodes. Device/sticky pin to one device; pool and
-    // fresh-session use the whole pool. session_key is Some when we should record
-    // which device served, so the next request in that session sticks to it.
-    let (nodes, session_key) = match route {
-        Route::Device(name) => (hub.snapshot(Some(&name)).await, None),
+    // Resolve both exit kinds together, then apply selector-specific eligibility.
+    let (mut exits, session_key) = match route {
+        Route::Device(name) => (hub.snapshot_named(&name).await, None),
         Route::Region(country) => (hub.snapshot_region(&country).await, None),
         Route::Group(group) => (hub.snapshot_group(&group).await, None),
-        Route::Session(key) => match hub.session_node(&key).await {
-            Some(name) => {
-                let pinned = hub.snapshot(Some(&name)).await;
-                if pinned.is_empty() {
-                    (hub.snapshot(None).await, Some(key)) // stuck node gone: re-pick
-                } else {
-                    (pinned, Some(key))
+        Route::Session(key) => {
+            let pool = hub.snapshot().await;
+            match hub.session_node(&key).await {
+                Some(name)
+                    if pool
+                        .iter()
+                        .any(|exit| exit.name.eq_ignore_ascii_case(&name)) =>
+                {
+                    (
+                        pool.into_iter()
+                            .filter(|exit| exit.name.eq_ignore_ascii_case(&name))
+                            .collect(),
+                        Some(key),
+                    )
                 }
+                _ => (pool, Some(key)),
             }
-            None => (hub.snapshot(None).await, Some(key)),
-        },
-        Route::Pool | Route::ExitType(false) => (hub.snapshot(None).await, None),
-        // Upstream selection is not implemented in this foundation step; do not
-        // silently route an explicit external-only request through a device.
-        Route::ExitType(true) => (Vec::new(), None),
+        }
+        Route::Pool => (hub.snapshot().await, None),
+        Route::ExitType(false) => (
+            hub.snapshot()
+                .await
+                .into_iter()
+                .filter(|exit| matches!(exit.id, ExitId::Node(_)))
+                .collect(),
+            None,
+        ),
+        Route::ExitType(true) => (
+            hub.snapshot()
+                .await
+                .into_iter()
+                .filter(|exit| matches!(exit.id, ExitId::Upstream(_)))
+                .collect(),
+            None,
+        ),
     };
-    if nodes.is_empty() {
-        // No devices connected, or a pinned device (user+name) is offline. Reject
-        // rather than silently leaving from a different device than asked.
+    if exits.is_empty() {
         reject(&mut client, &mode).await?;
         return Ok(());
     }
 
-    // Round-robin order, but try healthy nodes before unhealthy ones. The sort
-    // is stable, so rotation is preserved within each health tier.
+    // Rotate before stable sorting so equal-ranked exits are shared over time.
     let start = hub.rr.fetch_add(1, Ordering::Relaxed);
-    let mut order: Vec<usize> = (0..nodes.len())
-        .map(|i| (start + i) % nodes.len())
-        .collect();
-    // Prefer nodes fresh on THIS host: fewest host-fails first, unhealthy-on-host
-    // last, global fails as the final tie-break. Stable sort keeps round-robin
-    // order within a tier.
+    if !exits.is_empty() {
+        let rotate = start % exits.len();
+        exits.rotate_left(rotate);
+    }
     let now = unix_now();
-    order.sort_by_key(|&i| {
-        let node_fails = effective_fails(
-            nodes[i].3.load(Ordering::Relaxed),
-            nodes[i].7.load(Ordering::Relaxed),
-            now,
-        );
-        let node_host_fails = host_fail_count(&nodes[i].4, &host);
-        let node_in_flight = nodes[i].5.load(Ordering::Relaxed);
-        route_rank(node_fails, node_host_fails, node_in_flight)
+    exits.sort_by_key(|exit| {
+        route_rank(
+            effective_fails(
+                exit.fails.load(Ordering::Relaxed),
+                exit.last_fail.load(Ordering::Relaxed),
+                now,
+            ),
+            host_fail_count(&exit.host_fails, &host),
+            exit.in_flight.load(Ordering::Relaxed),
+        )
     });
 
-    let mut uncapped_idx: Vec<usize> = Vec::new();
-    let mut capped_idx: Vec<usize> = Vec::new();
-    for &i in &order {
-        if nodes[i].5.load(Ordering::Relaxed) >= MAX_INFLIGHT_PER_NODE {
-            capped_idx.push(i);
-        } else {
-            uncapped_idx.push(i);
-        }
-    }
-
-    for idx in uncapped_idx.iter().chain(capped_idx.iter()).copied() {
-        let (node_id, node_name, node_tx, fails, host_fails, in_flight, _ver, last_fail) =
-            &nodes[idx];
-        let _g = mux::InFlightGuard::new(in_flight.clone());
-
-        let conn_id = hub.next_conn_id();
-        let nonce = rand::random::<u64>();
-        let (otx, orx) = oneshot::channel::<DialOutcome>();
-        hub.insert_pending(conn_id, nonce, otx).await;
-
-        if node_tx
-            .send(HubToNode::Dial {
-                conn_id,
-                nonce,
-                host: host.clone(),
-                port,
-            })
-            .is_err()
-        {
-            hub.take_pending(conn_id).await;
-            fails.fetch_add(1, Ordering::Relaxed);
-            last_fail.store(unix_now(), Ordering::Relaxed);
-            hub.record_dial(&node_id.0, false, Some("dial send failed"))
-                .await;
+    for exit in exits {
+        let Some(_guard) =
+            mux::InFlightGuard::try_new(exit.in_flight.clone(), MAX_INFLIGHT_PER_NODE)
+        else {
             continue;
-        }
-
-        match timeout(Duration::from_secs(15), orx).await {
-            Ok(Ok(Ok(mut data))) => {
-                fails.store(0, Ordering::Relaxed);
-                host_fails.lock().unwrap().remove(&host);
-                hub.record_dial(&node_id.0, true, None).await;
-                // This device served the request: stick the session to it.
+        };
+        let result: std::result::Result<BoxExitIo, String> = match &exit.dialer {
+            ExitDialer::Node { tx, .. } => {
+                let conn_id = hub.next_conn_id();
+                let nonce = rand::random::<u64>();
+                let (otx, orx) = oneshot::channel::<DialOutcome>();
+                hub.insert_pending(conn_id, nonce, otx).await;
+                if tx
+                    .send(HubToNode::Dial {
+                        conn_id,
+                        nonce,
+                        host: host.clone(),
+                        port,
+                    })
+                    .is_err()
+                {
+                    hub.take_pending(conn_id).await;
+                    Err("dial send failed".to_string())
+                } else {
+                    match timeout(Duration::from_secs(15), orx).await {
+                        Ok(Ok(Ok(stream))) => Ok(Box::new(stream)),
+                        outcome => {
+                            hub.take_pending(conn_id).await;
+                            Err(match outcome {
+                                Ok(Ok(Err(reason))) => reason,
+                                Ok(Err(_)) => "node link lost during dial".to_string(),
+                                _ => "dial timed out".to_string(),
+                            })
+                        }
+                    }
+                }
+            }
+            ExitDialer::Upstream(spec) => {
+                upstream::dial(spec, &host, port, Duration::from_secs(10))
+                    .await
+                    .map(|stream| Box::new(stream) as BoxExitIo)
+                    .map_err(|error| error.to_string())
+            }
+        };
+        match result {
+            Ok(mut stream) => {
+                exit.fails.store(0, Ordering::Relaxed);
+                exit.host_fails.lock().unwrap().remove(&host);
+                hub.record_exit_dial(&exit, true, None).await;
                 if let Some(key) = &session_key {
-                    hub.set_session(key, node_name).await;
+                    hub.set_session(key, &exit.name).await;
                 }
                 match &mode {
                     Mode::Connect => proxy::write_established(&mut client).await?,
                     Mode::Socks5 => socks5::write_reply(&mut client, socks5::REP_SUCCESS).await?,
-                    Mode::Http(head) => data.write_all(head).await?,
+                    Mode::Http(head) => stream.write_all(head).await?,
                 }
-                if let Ok((a, b)) = copy_bidirectional(&mut client, &mut data).await {
-                    hub.add_bytes(&node_id.0, &base_user, a + b).await;
+                if let Ok((a, b)) = copy_bidirectional(&mut client, &mut stream).await {
+                    hub.add_exit_bytes(&exit, &base_user, a + b).await;
                 }
                 return Ok(());
             }
-            outcome => {
-                hub.take_pending(conn_id).await;
-                fails.fetch_add(1, Ordering::Relaxed);
-                last_fail.store(unix_now(), Ordering::Relaxed);
-                // The node's DialFailed reason if it sent one; otherwise the
-                // 15s window elapsed (or the link died and dropped the waker).
-                let reason = match outcome {
-                    Ok(Ok(Err(r))) => r,
-                    Ok(Err(_)) => "node link lost during dial".to_string(),
-                    _ => "dial timed out".to_string(),
-                };
-                hub.record_dial(&node_id.0, false, Some(&reason)).await;
-                {
-                    let mut hf = host_fails.lock().unwrap();
-                    *hf.entry(host.clone()).or_insert(0) += 1;
-                    // Bound the map: a node used for many one-off hosts would
-                    // otherwise accumulate an entry per host. Only counts at or
-                    // above the unhealthy threshold affect routing, so drop the
-                    // rest once the map gets large.
-                    if hf.len() > HOST_FAIL_CAP {
-                        hf.retain(|_, &mut c| c >= UNHEALTHY_AT);
-                    }
+            Err(reason) => {
+                exit.fails.fetch_add(1, Ordering::Relaxed);
+                exit.last_fail.store(unix_now(), Ordering::Relaxed);
+                hub.record_exit_dial(&exit, false, Some(&reason)).await;
+                let mut host_fails = exit.host_fails.lock().unwrap();
+                *host_fails.entry(host.clone()).or_insert(0) += 1;
+                if host_fails.len() > HOST_FAIL_CAP {
+                    host_fails.retain(|_, count| *count >= UNHEALTHY_AT);
                 }
-                tracing::debug!(node = %node_id.0, %host, "dial failed on host, failing over");
-                continue;
+                tracing::debug!(exit = %exit.name, %host, "exit dial failed, failing over");
             }
         }
     }
@@ -1621,6 +1938,12 @@ async fn handle_udp_associate(
     base_user: String,
 ) -> Result<()> {
     let _ = &base_user; // UDP byte metering not tracked per-user yet.
+    if let Route::Device(name) = &route {
+        if hub.upstream_name_exists(name).await {
+            socks5::write_reply(&mut client, socks5::REP_CMD_NOT_SUPPORTED).await?;
+            return Ok(());
+        }
+    }
     let Some(relay) = hub.udp_relay.clone() else {
         socks5::write_reply(&mut client, socks5::REP_GENERAL_FAILURE).await?;
         return Ok(());
@@ -1638,26 +1961,49 @@ async fn handle_udp_associate(
     } else {
         None
     };
-    let nodes: Vec<NodeSnap> = match &route {
-        Route::Device(name) => hub.snapshot(Some(name)).await,
+    let exits = match &route {
+        Route::Device(name) => hub.snapshot_named(name).await,
         Route::Region(country) => hub.snapshot_region(country).await,
         Route::Group(group) => hub.snapshot_group(group).await,
-        Route::Session(key) => match hub.session_node(key).await {
-            Some(name) => {
-                let pinned = hub.snapshot(Some(&name)).await;
-                if pinned.is_empty() {
-                    hub.snapshot(None).await
-                } else {
-                    pinned
+        Route::Session(key) => {
+            let pool = hub.snapshot().await;
+            match hub.session_node(key).await {
+                Some(name)
+                    if pool
+                        .iter()
+                        .any(|exit| exit.name.eq_ignore_ascii_case(&name)) =>
+                {
+                    pool.into_iter()
+                        .filter(|exit| exit.name.eq_ignore_ascii_case(&name))
+                        .collect()
                 }
+                _ => pool,
             }
-            None => hub.snapshot(None).await,
-        },
-        Route::Pool | Route::ExitType(false) => hub.snapshot(None).await,
-        // UDP exits are device-only, and upstream routing is deferred.
+        }
+        Route::Pool => hub.snapshot().await,
+        Route::ExitType(false) => hub
+            .snapshot()
+            .await
+            .into_iter()
+            .filter(|exit| matches!(exit.id, ExitId::Node(_)))
+            .collect(),
         Route::ExitType(true) => Vec::new(),
     };
-    let udp: Vec<&NodeSnap> = nodes.iter().filter(|n| n.6 >= UDP_MIN_VERSION).collect();
+    if matches!(route, Route::Session(_))
+        && exits
+            .iter()
+            .any(|exit| matches!(exit.id, ExitId::Upstream(_)))
+    {
+        socks5::write_reply(&mut client, socks5::REP_CMD_NOT_SUPPORTED).await?;
+        return Ok(());
+    }
+    let exits: Vec<_> = exits
+        .into_iter()
+        .filter(|exit| matches!(exit.id, ExitId::Node(_)))
+        .collect();
+    let udp: Vec<&ExitSnap> = exits.iter().filter(|exit|
+        matches!(exit.dialer, ExitDialer::Node { protocol_version, .. } if protocol_version >= UDP_MIN_VERSION)
+    ).collect();
     // Match TCP health semantics: failures older than the health window stop
     // counting (effective_fails), so a recovered node is not wrongly excluded.
     let now = unix_now();
@@ -1666,30 +2012,39 @@ async fn handle_udp_associate(
         .copied()
         .filter(|n| {
             effective_fails(
-                n.3.load(Ordering::Relaxed),
-                n.7.load(Ordering::Relaxed),
+                n.fails.load(Ordering::Relaxed),
+                n.last_fail.load(Ordering::Relaxed),
                 now,
             ) < UNHEALTHY_AT
         })
-        .min_by_key(|n| n.5.load(Ordering::Relaxed))
+        .min_by_key(|n| n.in_flight.load(Ordering::Relaxed))
         .or_else(|| {
             udp.iter()
                 .copied()
-                .min_by_key(|n| n.5.load(Ordering::Relaxed))
+                .min_by_key(|n| n.in_flight.load(Ordering::Relaxed))
         });
-    let Some((node_id, node_name, node_tx, _fails, _host_fails, in_flight, _ver, _last_fail)) =
-        chosen
-    else {
+    let Some(chosen) = chosen else {
         socks5::write_reply(&mut client, socks5::REP_GENERAL_FAILURE).await?;
         return Ok(());
     };
     // Stick the session to the chosen device so later requests (TCP or UDP) on the
     // same session key land on it too.
     if let Some(key) = &session_key {
-        hub.set_session(key, node_name).await;
+        hub.set_session(key, &chosen.name).await;
     }
-    let node_id = node_id.0.clone();
-    let _g = mux::InFlightGuard::new(in_flight.clone());
+    let ExitDialer::Node { tx: node_tx, .. } = &chosen.dialer else {
+        socks5::write_reply(&mut client, socks5::REP_CMD_NOT_SUPPORTED).await?;
+        return Ok(());
+    };
+    let node_id = match &chosen.id {
+        ExitId::Node(id) => id.0.clone(),
+        ExitId::Upstream(_) => unreachable!(),
+    };
+    let Some(_g) = mux::InFlightGuard::try_new(chosen.in_flight.clone(), MAX_INFLIGHT_PER_NODE)
+    else {
+        socks5::write_reply(&mut client, socks5::REP_GENERAL_FAILURE).await?;
+        return Ok(());
+    };
 
     // Open the relay stream on the node (same conn_id/nonce handshake as a dial).
     let conn_id = hub.next_conn_id();

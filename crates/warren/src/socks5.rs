@@ -23,7 +23,7 @@ const ATYP_IPV6: u8 = 0x04;
 /// SOCKS5 reply codes (subset).
 pub const REP_SUCCESS: u8 = 0x00;
 pub const REP_GENERAL_FAILURE: u8 = 0x01;
-const REP_CMD_NOT_SUPPORTED: u8 = 0x07;
+pub const REP_CMD_NOT_SUPPORTED: u8 = 0x07;
 const REP_ATYP_NOT_SUPPORTED: u8 = 0x08;
 
 /// What the client asked for after the handshake.
