@@ -1441,6 +1441,8 @@ fn print_startup(
         } else {
             println!("  dashboard   http://{display_addr}");
         }
+    } else {
+        println!("  dashboard   off (--no-dashboard)");
     }
 
     // Add a device
@@ -1479,7 +1481,26 @@ fn print_startup(
     println!();
 }
 
+/// Sentinel stored under the `admin_listen` settings key when the hub starts
+/// with the dashboard disabled, so `--info` distinguishes "disabled" from an
+/// older database that never recorded the address.
+const ADMIN_LISTEN_OFF: &str = "off";
+
 pub async fn run(mut args: HubArgs) -> Result<()> {
+    // Compose passes unset optional variables as empty strings (`${VAR:-}`), and
+    // values read from files often end in a newline, so blank means unset.
+    // Credentials are kept verbatim; everything else is trimmed.
+    let trimmed = |v: Option<String>| v.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+    let non_blank = |v: Option<String>| v.filter(|s| !s.trim().is_empty());
+    args.enroll_token = trimmed(args.enroll_token);
+    args.tls_cert_dir = trimmed(args.tls_cert_dir);
+    args.admin_listen = trimmed(args.admin_listen);
+    args.public_node_addr = trimmed(args.public_node_addr);
+    args.public_proxy_addr = trimmed(args.public_proxy_addr);
+    args.proxy_user = non_blank(args.proxy_user);
+    args.proxy_pass = non_blank(args.proxy_pass);
+    args.admin_token = non_blank(args.admin_token);
+
     // Handle --info flag: print banner from DB and exit
     if args.info {
         let store = Store::open(&args.db)?;
@@ -1516,14 +1537,18 @@ pub async fn run(mut args: HubArgs) -> Result<()> {
             None
         };
 
-        // Dashboard address
-        let admin_addr = args.admin_listen.or_else(|| {
-            if !args.no_dashboard {
-                Some("0.0.0.0:9000".to_string())
-            } else {
-                None
+        // Dashboard address: CLI override > persisted startup choice > legacy default.
+        let admin_addr = if args.no_dashboard {
+            None
+        } else if let Some(listen) = args.admin_listen {
+            Some(listen)
+        } else {
+            match store.get_setting("admin_listen").ok().flatten().as_deref() {
+                Some(ADMIN_LISTEN_OFF) => None,
+                Some(saved) if !saved.is_empty() => Some(saved.to_string()),
+                _ => Some("0.0.0.0:9000".to_string()),
             }
-        });
+        };
 
         // Print the banner
         let proxy_login_tuple = proxy_creds.as_ref().map(|(u, p)| (u.as_str(), p.as_str()));
@@ -1541,20 +1566,6 @@ pub async fn run(mut args: HubArgs) -> Result<()> {
         );
         return Ok(());
     }
-
-    // Compose passes unset optional variables as empty strings (`${VAR:-}`), and
-    // values read from files often end in a newline, so blank means unset.
-    // Credentials are kept verbatim; everything else is trimmed.
-    let trimmed = |v: Option<String>| v.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
-    let non_blank = |v: Option<String>| v.filter(|s| !s.trim().is_empty());
-    args.enroll_token = trimmed(args.enroll_token);
-    args.tls_cert_dir = trimmed(args.tls_cert_dir);
-    args.admin_listen = trimmed(args.admin_listen);
-    args.public_node_addr = trimmed(args.public_node_addr);
-    args.public_proxy_addr = trimmed(args.public_proxy_addr);
-    args.proxy_user = non_blank(args.proxy_user);
-    args.proxy_pass = non_blank(args.proxy_pass);
-    args.admin_token = non_blank(args.admin_token);
 
     let node_listener = TcpListener::bind(&args.listen).await.map_err(|e| {
         if e.kind() == std::io::ErrorKind::AddrInUse {
@@ -1743,6 +1754,14 @@ pub async fn run(mut args: HubArgs) -> Result<()> {
             }
         }
     };
+
+    // Persist the effective dashboard listen address (or "off" when disabled)
+    // so `warren hub --info --db PATH` reports the real address instead of
+    // assuming the default :9000.
+    match &admin {
+        Some((listen, _)) => store.set_setting("admin_listen", listen)?,
+        None => store.set_setting("admin_listen", ADMIN_LISTEN_OFF)?,
+    }
 
     // Reject unsupported probe endpoints before opening listeners.
     let probe_target = ProbeTarget::parse(&args.probe_url)?;
@@ -3119,6 +3138,7 @@ struct PoolExit {
     bytes: u64,
     active: u32,
     since: Option<i64>,
+    last_checked: Option<i64>,
     version: Option<String>,
     endpoint: Option<String>,
     url: Option<String>,
@@ -3267,9 +3287,38 @@ async fn dashboard(State(ctx): State<AdminCtx>, headers: HeaderMap) -> axum::res
     Html(crate::admin_ui::DASHBOARD).into_response()
 }
 
-fn ise<E: std::fmt::Display>(e: E) -> StatusCode {
+/// Admin API error serialized as JSON `{"error": "..."}` with the exact HTTP
+/// status code so the dashboard and API clients can display actionable causes
+/// instead of guessing from bare status codes.
+struct ApiError(StatusCode, String);
+
+impl ApiError {
+    fn new(status: StatusCode, message: impl Into<String>) -> Self {
+        Self(status, message.into())
+    }
+}
+
+impl axum::response::IntoResponse for ApiError {
+    fn into_response(self) -> axum::response::Response {
+        (self.0, Json(serde_json::json!({ "error": self.1 }))).into_response()
+    }
+}
+
+impl From<StatusCode> for ApiError {
+    fn from(status: StatusCode) -> Self {
+        let message = match status {
+            StatusCode::UNAUTHORIZED => "admin authentication required",
+            StatusCode::FORBIDDEN => "missing X-Warren-Admin header",
+            StatusCode::INTERNAL_SERVER_ERROR => "internal server error",
+            _ => status.canonical_reason().unwrap_or("request failed"),
+        };
+        Self(status, message.to_string())
+    }
+}
+
+fn ise<E: std::fmt::Display>(e: E) -> ApiError {
     tracing::warn!(error = %e, "admin api error");
-    StatusCode::INTERNAL_SERVER_ERROR
+    ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "internal server error")
 }
 
 async fn no_store(request: axum::http::Request<axum::body::Body>, next: Next) -> Response {
@@ -3285,7 +3334,13 @@ async fn run_admin(listen: String, hub: Arc<Hub>, token: String) -> Result<()> {
     let listener = tokio::net::TcpListener::bind(&listen)
         .await
         .with_context(|| format!("bind admin {listen}"))?;
-    let admin_port = listener.local_addr()?.port();
+    let bound_addr = listener.local_addr()?;
+    let admin_port = bound_addr.port();
+    if listen.ends_with(":0") {
+        let _ = hub
+            .store
+            .set_setting("admin_listen", &bound_addr.to_string());
+    }
 
     let ctx = AdminCtx {
         hub,
@@ -3416,9 +3471,9 @@ fn upstream_info(
 async fn api_upstreams(
     State(ctx): State<AdminCtx>,
     headers: HeaderMap,
-) -> Result<Json<serde_json::Value>, StatusCode> {
+) -> Result<Json<serde_json::Value>, ApiError> {
     if !authed(&headers, &ctx.token) {
-        return Err(StatusCode::UNAUTHORIZED);
+        return Err(StatusCode::UNAUTHORIZED.into());
     }
     ctx.hub.reload_upstreams().await.map_err(ise)?;
     // Hoist address + first-user SQLite lookup before locking `upstreams` so
@@ -3445,24 +3500,46 @@ async fn api_import_upstreams(
     State(ctx): State<AdminCtx>,
     headers: HeaderMap,
     Json(req): Json<ImportReq>,
-) -> Result<Json<ImportResponse>, StatusCode> {
+) -> Result<Json<ImportResponse>, ApiError> {
     admin_mutate_ok(&headers, &ctx.token)?;
     if !ctx.hub.store.auth_required().map_err(ise)? {
-        return Err(StatusCode::CONFLICT);
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            crate::store::NO_PROXY_USERS_ERR,
+        ));
     }
-    if req.text.len() > 256 * 1024 || req.text.lines().count() > 2000 {
-        return Err(StatusCode::PAYLOAD_TOO_LARGE);
+    if req.text.len() > 256 * 1024 {
+        return Err(ApiError::new(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "proxy list is too large — maximum size is 256 KiB",
+        ));
+    }
+    if req.text.lines().count() > 2000 {
+        return Err(ApiError::new(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "too many lines — import at most 2000 lines at a time",
+        ));
     }
 
     if let Some(group) = req.group.as_deref() {
-        Store::validate_token_name(group).map_err(|_| StatusCode::UNPROCESSABLE_ENTITY)?;
+        Store::validate_group_name(group).map_err(|error| {
+            ApiError::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                format!("invalid group: {error}"),
+            )
+        })?;
     }
     let scheme: upstream::Scheme = req
         .default_scheme
         .as_deref()
         .unwrap_or("http")
         .parse()
-        .map_err(|_| StatusCode::UNPROCESSABLE_ENTITY)?;
+        .map_err(|_| {
+            ApiError::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "invalid default_scheme — use http, https, socks4, socks4a, socks5, or socks5h",
+            )
+        })?;
     let parsed = upstream::parse_list(&req.text, scheme);
     let existing = ctx.hub.store.list_upstreams().map_err(ise)?;
     let mut reserved_names: std::collections::HashSet<String> = existing
@@ -3572,7 +3649,10 @@ async fn api_import_upstreams(
         let outcomes = match ctx.hub.store.add_upstreams(&rows) {
             Ok(outcomes) => outcomes,
             Err(error) if error.to_string().contains(crate::store::NO_PROXY_USERS_ERR) => {
-                return Err(StatusCode::CONFLICT);
+                return Err(ApiError::new(
+                    StatusCode::CONFLICT,
+                    crate::store::NO_PROXY_USERS_ERR,
+                ));
             }
             Err(error) => return Err(ise(error)),
         };
@@ -3622,18 +3702,22 @@ async fn api_patch_upstream(
     headers: HeaderMap,
     Path(id): Path<i64>,
     Json(req): Json<UpstreamPatch>,
-) -> Result<Json<UpstreamInfo>, StatusCode> {
+) -> Result<Json<UpstreamInfo>, ApiError> {
     admin_mutate_ok(&headers, &ctx.token)?;
     let current = ctx
         .hub
         .store
         .get_upstream(id)
         .map_err(ise)?
-        .ok_or(StatusCode::NOT_FOUND)?;
+        .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "external proxy not found"))?;
     let spec = if let Some(url) = req.url.as_deref() {
         Some(
-            upstream::parse_line(url, current.spec.scheme)
-                .map_err(|_| StatusCode::UNPROCESSABLE_ENTITY)?,
+            upstream::parse_line(url, current.spec.scheme).map_err(|error| {
+                ApiError::new(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    format!("invalid proxy url: {error}"),
+                )
+            })?,
         )
     } else {
         None
@@ -3646,15 +3730,25 @@ async fn api_patch_upstream(
     };
     match ctx.hub.store.update_upstream(id, update) {
         Ok(true) => {}
-        Ok(false) => return Err(StatusCode::NOT_FOUND),
+        Ok(false) => {
+            return Err(ApiError::new(
+                StatusCode::NOT_FOUND,
+                "external proxy not found",
+            ))
+        }
         Err(error) => {
             let message = error.to_string();
             return Err(if error.downcast_ref::<rusqlite::Error>().is_some() {
                 ise(error)
-            } else if message.contains("already in use") || message.contains("already imported") {
-                StatusCode::CONFLICT
+            } else if message.contains("already in use") {
+                ApiError::new(
+                    StatusCode::CONFLICT,
+                    "name already used by another exit — choose a different name",
+                )
+            } else if message.contains("already imported") {
+                ApiError::new(StatusCode::CONFLICT, "proxy endpoint is already imported")
             } else {
-                StatusCode::UNPROCESSABLE_ENTITY
+                ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, message)
             });
         }
     }
@@ -3669,7 +3763,7 @@ async fn api_patch_upstream(
         .await
         .get(&id)
         .cloned()
-        .ok_or(StatusCode::NOT_FOUND)?;
+        .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "external proxy not found"))?;
     let proxy_url = proxy_address(&ctx.hub);
     let creds = ctx.hub.store.first_user().ok().flatten();
     let stored = runtime.stored.lock().unwrap().clone();
@@ -3685,7 +3779,7 @@ async fn api_test_upstream(
     State(ctx): State<AdminCtx>,
     headers: HeaderMap,
     Path(id): Path<i64>,
-) -> Result<Json<UpstreamInfo>, StatusCode> {
+) -> Result<Json<UpstreamInfo>, ApiError> {
     admin_mutate_ok(&headers, &ctx.token)?;
     ctx.hub.reload_upstreams().await.map_err(ise)?;
     let runtime = ctx
@@ -3695,7 +3789,7 @@ async fn api_test_upstream(
         .await
         .get(&id)
         .cloned()
-        .ok_or(StatusCode::NOT_FOUND)?;
+        .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "external proxy not found"))?;
     let _ = ctx.hub.probe_one(&runtime).await;
     let proxy_url = proxy_address(&ctx.hub);
     let creds = ctx.hub.store.first_user().ok().flatten();
@@ -3711,7 +3805,7 @@ async fn api_test_upstream(
 async fn api_test_upstreams(
     State(ctx): State<AdminCtx>,
     headers: HeaderMap,
-) -> Result<Json<serde_json::Value>, StatusCode> {
+) -> Result<Json<serde_json::Value>, ApiError> {
     admin_mutate_ok(&headers, &ctx.token)?;
     ctx.hub.reload_upstreams().await.map_err(ise)?;
     let started = ctx.hub.start_probes(true).await;
@@ -3721,7 +3815,7 @@ async fn api_test_upstreams(
 async fn api_prune_upstreams(
     State(ctx): State<AdminCtx>,
     headers: HeaderMap,
-) -> Result<Json<serde_json::Value>, StatusCode> {
+) -> Result<Json<serde_json::Value>, ApiError> {
     admin_mutate_ok(&headers, &ctx.token)?;
     // Hold `upstreams` across status selection, SQLite deletion, and map
     // eviction so an in-flight probe recovery or reload cannot race with prune.
@@ -3741,10 +3835,13 @@ async fn api_delete_upstream(
     State(ctx): State<AdminCtx>,
     headers: HeaderMap,
     Path(id): Path<i64>,
-) -> Result<StatusCode, StatusCode> {
+) -> Result<StatusCode, ApiError> {
     admin_mutate_ok(&headers, &ctx.token)?;
     if !ctx.hub.store.delete_upstream(id).map_err(ise)? {
-        return Err(StatusCode::NOT_FOUND);
+        return Err(ApiError::new(
+            StatusCode::NOT_FOUND,
+            "external proxy not found",
+        ));
     }
     ctx.hub.reload_upstreams().await.map_err(ise)?;
     Ok(StatusCode::NO_CONTENT)
@@ -3753,9 +3850,9 @@ async fn api_delete_upstream(
 async fn api_pool(
     State(ctx): State<AdminCtx>,
     headers: HeaderMap,
-) -> Result<Json<serde_json::Value>, StatusCode> {
+) -> Result<Json<serde_json::Value>, ApiError> {
     if !authed(&headers, &ctx.token) {
-        return Err(StatusCode::UNAUTHORIZED);
+        return Err(StatusCode::UNAUTHORIZED.into());
     }
     let mut exits = Vec::new();
     let nodes = ctx.hub.nodes.lock().await;
@@ -3799,6 +3896,7 @@ async fn api_pool(
             bytes: bytes.get(&node.id.0).copied().unwrap_or(0),
             active: node.in_flight.load(Ordering::Relaxed),
             since: Some(node.since),
+            last_checked: None,
             version: Some(node.agent_version.clone()),
             endpoint: None,
             url: proxy_url.as_deref().map(|proxy| {
@@ -3858,6 +3956,10 @@ async fn api_pool(
                 bytes: runtime.bytes.load(Ordering::Relaxed),
                 active: runtime.in_flight.load(Ordering::Relaxed),
                 since: None,
+                last_checked: {
+                    let ts = runtime.last_checked.load(Ordering::Relaxed);
+                    (ts > 0).then_some(ts)
+                },
                 version: None,
                 endpoint: Some(endpoint.to_url(true)),
                 url: proxy_url.as_deref().map(|proxy| {
@@ -3880,7 +3982,7 @@ async fn api_test_route(
     State(ctx): State<AdminCtx>,
     headers: HeaderMap,
     Json(req): Json<TestRouteReq>,
-) -> Result<Json<serde_json::Value>, StatusCode> {
+) -> Result<Json<serde_json::Value>, ApiError> {
     admin_mutate_ok(&headers, &ctx.token)?;
     let (base, route) = parse_route(&req.username);
     if ctx.hub.store.auth_required().map_err(ise)?
@@ -3891,7 +3993,17 @@ async fn api_test_route(
             .map_err(ise)?
             .contains(&base.to_string())
     {
-        return Err(StatusCode::UNAUTHORIZED);
+        // Keep HTTP 401 reserved for admin authentication so the dashboard does
+        // not treat a typoed proxy username as an expired admin session.
+        return Ok(Json(serde_json::json!({
+            "ok": false,
+            "exit_ip": null,
+            "exit_name": null,
+            "exit_kind": null,
+            "country": null,
+            "latency_ms": null,
+            "error": "unknown proxy user"
+        })));
     }
     let (mut exits, session_key) = ctx.hub.route_exits(route).await;
     let target = ctx.hub.probe_target.clone();
@@ -4035,17 +4147,20 @@ async fn api_proxies(
     State(ctx): State<AdminCtx>,
     headers: HeaderMap,
     Query(q): Query<ProxyQuery>,
-) -> Result<axum::response::Response, StatusCode> {
+) -> Result<axum::response::Response, ApiError> {
     use axum::response::IntoResponse;
     if !authed(&headers, &ctx.token) {
-        return Err(StatusCode::UNAUTHORIZED);
+        return Err(StatusCode::UNAUTHORIZED.into());
     }
     let creds = ctx.hub.store.first_user().ok().flatten();
     let cred_ref = creds.as_ref().map(|(u, p)| (u.as_str(), p.as_str()));
     let proxy = proxy_address(&ctx.hub).expect("proxy address always has a bound-port fallback");
     let kind = q.kind.as_deref().unwrap_or("device");
     if !matches!(kind, "all" | "device" | "external") {
-        return Err(StatusCode::BAD_REQUEST);
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "invalid kind — use all, device, or external",
+        ));
     }
     let mut entries: Vec<ProxyEntry> = if kind == "external" {
         Vec::new()
@@ -4176,9 +4291,9 @@ async fn api_metrics(
 async fn api_list_tokens(
     State(ctx): State<AdminCtx>,
     headers: HeaderMap,
-) -> Result<Json<Vec<TokenInfo>>, StatusCode> {
+) -> Result<Json<Vec<TokenInfo>>, ApiError> {
     if !authed(&headers, &ctx.token) {
-        return Err(StatusCode::UNAUTHORIZED);
+        return Err(StatusCode::UNAUTHORIZED.into());
     }
     let rows = ctx.hub.store.list_tokens().map_err(ise)?;
     let node_addr = ctx.hub.public_node_addr.clone();
@@ -4205,10 +4320,10 @@ async fn api_create_token(
     State(ctx): State<AdminCtx>,
     headers: HeaderMap,
     Json(req): Json<NameReq>,
-) -> Result<Json<TokenResp>, StatusCode> {
+) -> Result<Json<TokenResp>, ApiError> {
     admin_mutate_ok(&headers, &ctx.token)?;
-    if Store::validate_token_name(&req.name).is_err() {
-        return Err(StatusCode::BAD_REQUEST);
+    if let Err(error) = Store::validate_token_name(&req.name) {
+        return Err(ApiError::new(StatusCode::BAD_REQUEST, error.to_string()));
     }
     let token = gen_token();
     ctx.hub.store.add_token(&token, &req.name).map_err(ise)?;
@@ -4219,9 +4334,14 @@ async fn api_delete_token(
     State(ctx): State<AdminCtx>,
     headers: HeaderMap,
     Path(token): Path<String>,
-) -> Result<StatusCode, StatusCode> {
+) -> Result<StatusCode, ApiError> {
     admin_mutate_ok(&headers, &ctx.token)?;
-    ctx.hub.store.delete_token(&token).map_err(ise)?;
+    if !ctx.hub.store.delete_token(&token).map_err(ise)? {
+        return Err(ApiError::new(
+            StatusCode::NOT_FOUND,
+            "enrollment token not found",
+        ));
+    }
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -4233,16 +4353,19 @@ async fn api_rename_token(
     headers: HeaderMap,
     Path(token): Path<String>,
     Json(req): Json<NameReq>,
-) -> Result<StatusCode, StatusCode> {
+) -> Result<StatusCode, ApiError> {
     admin_mutate_ok(&headers, &ctx.token)?;
-    if Store::validate_token_name(&req.name).is_err() {
-        return Err(StatusCode::BAD_REQUEST);
+    if let Err(error) = Store::validate_token_name(&req.name) {
+        return Err(ApiError::new(StatusCode::BAD_REQUEST, error.to_string()));
     }
     let renamed = ctx.hub.store.rename_token(&token, &req.name).map_err(ise)?;
     if renamed {
         Ok(StatusCode::NO_CONTENT)
     } else {
-        Err(StatusCode::NOT_FOUND)
+        Err(ApiError::new(
+            StatusCode::NOT_FOUND,
+            "enrollment token not found",
+        ))
     }
 }
 
@@ -4256,9 +4379,9 @@ struct UserInfo {
 async fn api_list_users(
     State(ctx): State<AdminCtx>,
     headers: HeaderMap,
-) -> Result<Json<Vec<UserInfo>>, StatusCode> {
+) -> Result<Json<Vec<UserInfo>>, ApiError> {
     if !authed(&headers, &ctx.token) {
-        return Err(StatusCode::UNAUTHORIZED);
+        return Err(StatusCode::UNAUTHORIZED.into());
     }
     let bytes = ctx.hub.user_bytes.lock().await.clone();
     Ok(Json(
@@ -4283,17 +4406,24 @@ async fn api_create_user(
     State(ctx): State<AdminCtx>,
     headers: HeaderMap,
     Json(req): Json<UserReq>,
-) -> Result<StatusCode, StatusCode> {
+) -> Result<StatusCode, ApiError> {
     admin_mutate_ok(&headers, &ctx.token)?;
     // Invalid input (empty, reserved routing markers) is the caller's mistake:
     // 400, not the 500 that mapping store validation errors through `ise` gives.
-    if Store::validate_username(&req.username, &req.password).is_err() {
-        return Err(StatusCode::BAD_REQUEST);
+    if let Err(error) = Store::validate_username(&req.username, &req.password) {
+        return Err(ApiError::new(StatusCode::BAD_REQUEST, error.to_string()));
     }
-    ctx.hub
+    if !ctx
+        .hub
         .store
-        .add_user(&req.username, &req.password)
-        .map_err(ise)?;
+        .create_user(&req.username, &req.password)
+        .map_err(ise)?
+    {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "proxy user already exists — rotate its password instead",
+        ));
+    }
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -4301,11 +4431,15 @@ async fn api_delete_user(
     State(ctx): State<AdminCtx>,
     headers: HeaderMap,
     Path(username): Path<String>,
-) -> Result<StatusCode, StatusCode> {
+) -> Result<StatusCode, ApiError> {
     admin_mutate_ok(&headers, &ctx.token)?;
     match ctx.hub.store.delete_user(&username) {
-        Ok(_) => Ok(StatusCode::NO_CONTENT),
-        Err(error) if error.to_string().contains("final proxy user") => Err(StatusCode::CONFLICT),
+        Ok(true) => Ok(StatusCode::NO_CONTENT),
+        Ok(false) => Err(ApiError::new(StatusCode::NOT_FOUND, "proxy user not found")),
+        Err(error) if error.to_string().contains("final proxy user") => Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "can't delete the last proxy user while external proxies exist — add another user first",
+        )),
         Err(error) => Err(ise(error)),
     }
 }
@@ -4315,16 +4449,19 @@ async fn api_update_user_password(
     headers: HeaderMap,
     Path(username): Path<String>,
     Json(req): Json<PasswordUpdateReq>,
-) -> Result<StatusCode, StatusCode> {
+) -> Result<StatusCode, ApiError> {
     admin_mutate_ok(&headers, &ctx.token)?;
     // Validate the new password (username is already in DB, so only validate password)
     if req.password.is_empty() {
-        return Err(StatusCode::BAD_REQUEST);
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "password cannot be empty",
+        ));
     }
     // Check if user exists
     let users = ctx.hub.store.list_users().map_err(ise)?;
     if !users.contains(&username) {
-        return Err(StatusCode::NOT_FOUND);
+        return Err(ApiError::new(StatusCode::NOT_FOUND, "proxy user not found"));
     }
     // Update the password by calling add_user (which does INSERT OR REPLACE)
     ctx.hub
@@ -4352,9 +4489,9 @@ struct NodeKeyInfo {
 async fn api_list_pending(
     State(ctx): State<AdminCtx>,
     headers: HeaderMap,
-) -> Result<Json<Vec<PendingInfo>>, StatusCode> {
+) -> Result<Json<Vec<PendingInfo>>, ApiError> {
     if !authed(&headers, &ctx.token) {
-        return Err(StatusCode::UNAUTHORIZED);
+        return Err(StatusCode::UNAUTHORIZED.into());
     }
     let rows = ctx.hub.store.list_pending().map_err(ise)?;
     Ok(Json(
@@ -4373,38 +4510,52 @@ async fn api_approve_pending(
     State(ctx): State<AdminCtx>,
     headers: HeaderMap,
     Path(pubkey): Path<String>,
-) -> Result<StatusCode, StatusCode> {
+) -> Result<StatusCode, ApiError> {
     admin_mutate_ok(&headers, &ctx.token)?;
-    // Carry over the name from the pending entry if present.
-    let name = ctx
+    let Some((_, name, ..)) = ctx
         .hub
         .store
         .list_pending()
         .map_err(ise)?
         .into_iter()
         .find(|(pk, ..)| pk == &pubkey)
-        .map(|(_, name, ..)| name)
-        .unwrap_or_else(|| "node".to_string());
-    ctx.hub.store.approve_node(&pubkey, &name).map_err(ise)?;
-    Ok(StatusCode::NO_CONTENT)
+    else {
+        return Err(ApiError::new(
+            StatusCode::NOT_FOUND,
+            "pending device request not found",
+        ));
+    };
+    match ctx.hub.store.approve_node(&pubkey, &name) {
+        Ok(()) => Ok(StatusCode::NO_CONTENT),
+        Err(error) if error.to_string().contains("already in use") => Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "name already used by another exit — rename the conflicting exit first",
+        )),
+        Err(error) => Err(ise(error)),
+    }
 }
 
 async fn api_deny_pending(
     State(ctx): State<AdminCtx>,
     headers: HeaderMap,
     Path(pubkey): Path<String>,
-) -> Result<StatusCode, StatusCode> {
+) -> Result<StatusCode, ApiError> {
     admin_mutate_ok(&headers, &ctx.token)?;
-    ctx.hub.store.delete_pending(&pubkey).map_err(ise)?;
+    if !ctx.hub.store.delete_pending(&pubkey).map_err(ise)? {
+        return Err(ApiError::new(
+            StatusCode::NOT_FOUND,
+            "pending device request not found",
+        ));
+    }
     Ok(StatusCode::NO_CONTENT)
 }
 
 async fn api_list_node_keys(
     State(ctx): State<AdminCtx>,
     headers: HeaderMap,
-) -> Result<Json<Vec<NodeKeyInfo>>, StatusCode> {
+) -> Result<Json<Vec<NodeKeyInfo>>, ApiError> {
     if !authed(&headers, &ctx.token) {
-        return Err(StatusCode::UNAUTHORIZED);
+        return Err(StatusCode::UNAUTHORIZED.into());
     }
     let rows = ctx.hub.store.list_nodes().map_err(ise)?;
     Ok(Json(
@@ -4422,9 +4573,11 @@ async fn api_delete_node_key(
     State(ctx): State<AdminCtx>,
     headers: HeaderMap,
     Path(pubkey): Path<String>,
-) -> Result<StatusCode, StatusCode> {
+) -> Result<StatusCode, ApiError> {
     admin_mutate_ok(&headers, &ctx.token)?;
-    ctx.hub.store.delete_node(&pubkey).map_err(ise)?;
+    if !ctx.hub.store.delete_node(&pubkey).map_err(ise)? {
+        return Err(ApiError::new(StatusCode::NOT_FOUND, "device key not found"));
+    }
     // Reconnection is already blocked by the deleted key; also tear down any link
     // still live so a captured session stops proxying immediately.
     let dropped = ctx.hub.disconnect_node(&pubkey).await;
@@ -5061,13 +5214,29 @@ mod tests {
             serde_json::from_str::<serde_json::Value>(&body).unwrap()["ok"],
             false
         );
+        let (status, _, body) = admin_request(
+            address,
+            "POST",
+            "/api/test-route",
+            r#"{"username":"unknown+live"}"#,
+            true,
+            true,
+        )
+        .await;
+        assert_eq!(status, 200, "{body}");
+        let unknown: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(unknown["ok"], false, "{body}");
+        assert_eq!(unknown["error"], "unknown proxy user", "{body}");
+        assert!(unknown["exit_ip"].is_null());
+        assert!(unknown["exit_name"].is_null());
+        assert!(unknown["exit_kind"].is_null());
         assert_eq!(
             admin_request(
                 address,
                 "POST",
                 "/api/test-route",
-                r#"{"username":"unknown+live"}"#,
-                true,
+                r#"{"username":"u+live"}"#,
+                false,
                 true
             )
             .await
@@ -6149,6 +6318,249 @@ mod tests {
         let mut expected_pool = vec!["node:dev-b-id".to_string(), "node:dev-a-id".to_string()];
         expected_pool.extend(expected_ids.iter().map(|id| format!("up:{id}")));
         assert_eq!(pool_ids, expected_pool);
+    }
+
+    #[tokio::test]
+    async fn admin_api_errors_return_json_error_bodies() {
+        let store = Arc::new(crate::store::Store::open(":memory:").unwrap());
+        let hub = test_hub(
+            store.clone(),
+            Arc::new(|_| Box::pin(async { Err("unused".into()) })),
+        );
+        let address = start_admin(hub.clone()).await;
+
+        let parse_error = |body: &str| -> String {
+            let v: serde_json::Value =
+                serde_json::from_str(body).unwrap_or_else(|e| panic!("not JSON ({e}): {body}"));
+            v["error"]
+                .as_str()
+                .unwrap_or_else(|| panic!("missing string `error` field: {body}"))
+                .to_string()
+        };
+
+        // Import 409 without proxy users must carry NO_PROXY_USERS_ERR.
+        let (status, _, body) = admin_request(
+            address,
+            "POST",
+            "/api/upstreams/import",
+            r#"{"text":"http://127.0.0.1:8080"}"#,
+            true,
+            true,
+        )
+        .await;
+        assert_eq!(status, 409);
+        assert_eq!(parse_error(&body), crate::store::NO_PROXY_USERS_ERR);
+
+        // Users: 400 invalid, 204 create, 409 duplicate, 404 missing password update/delete.
+        let (status, _, body) = admin_request(
+            address,
+            "POST",
+            "/api/users",
+            r#"{"username":"bad+user","password":"secret"}"#,
+            true,
+            true,
+        )
+        .await;
+        assert_eq!(status, 400);
+        assert!(parse_error(&body).contains('+'));
+
+        let (status, _, _) = admin_request(
+            address,
+            "POST",
+            "/api/users",
+            r#"{"username":"alice","password":"secret"}"#,
+            true,
+            true,
+        )
+        .await;
+        assert_eq!(status, 204);
+
+        let (status, _, body) = admin_request(
+            address,
+            "POST",
+            "/api/users",
+            r#"{"username":"alice","password":"other"}"#,
+            true,
+            true,
+        )
+        .await;
+        assert_eq!(status, 409);
+        assert!(parse_error(&body).contains("already exists"));
+
+        let (status, _, body) = admin_request(
+            address,
+            "PATCH",
+            "/api/users/ghost",
+            r#"{"password":"new"}"#,
+            true,
+            true,
+        )
+        .await;
+        assert_eq!(status, 404);
+        assert!(parse_error(&body).contains("not found"));
+
+        let (status, _, body) = admin_request(
+            address,
+            "PATCH",
+            "/api/users/alice",
+            r#"{"password":""}"#,
+            true,
+            true,
+        )
+        .await;
+        assert_eq!(status, 400);
+        assert!(parse_error(&body).contains("empty"));
+
+        // Import 413 (size / line cap) and 422 (invalid group / default_scheme).
+        let (status, _, body) = admin_request(
+            address,
+            "POST",
+            "/api/upstreams/import",
+            &serde_json::json!({"text": "x".repeat(256 * 1024 + 1)}).to_string(),
+            true,
+            true,
+        )
+        .await;
+        assert_eq!(status, 413);
+        assert!(parse_error(&body).contains("256 KiB"));
+
+        let (status, _, body) = admin_request(
+            address,
+            "POST",
+            "/api/upstreams/import",
+            r#"{"text":"http://127.0.0.1:8080","group":"bad group"}"#,
+            true,
+            true,
+        )
+        .await;
+        assert_eq!(status, 422);
+        assert!(parse_error(&body).contains("group"));
+
+        let (status, _, body) = admin_request(
+            address,
+            "POST",
+            "/api/upstreams/import",
+            r#"{"text":"127.0.0.1:8080","default_scheme":"ftp"}"#,
+            true,
+            true,
+        )
+        .await;
+        assert_eq!(status, 422);
+        assert!(parse_error(&body).contains("default_scheme"));
+
+        // Seed two upstreams so PATCH 409 distinguishes name vs endpoint collision.
+        let id1 = add_test_upstream(&store, "alpha", 8401);
+        let id2 = add_test_upstream(&store, "beta", 8402);
+        hub.reload_upstreams().await.unwrap();
+
+        let (status, _, body) = admin_request(
+            address,
+            "PATCH",
+            &format!("/api/upstreams/{id2}"),
+            r#"{"name":"alpha"}"#,
+            true,
+            true,
+        )
+        .await;
+        assert_eq!(status, 409);
+        assert!(parse_error(&body).contains("name"));
+
+        let (status, _, body) = admin_request(
+            address,
+            "PATCH",
+            &format!("/api/upstreams/{id2}"),
+            r#"{"url":"http://127.0.0.1:8401"}"#,
+            true,
+            true,
+        )
+        .await;
+        assert_eq!(status, 409);
+        assert!(parse_error(&body).contains("endpoint"));
+
+        let (status, _, body) = admin_request(
+            address,
+            "PATCH",
+            &format!("/api/upstreams/{id1}"),
+            r#"{"group":"bad group"}"#,
+            true,
+            true,
+        )
+        .await;
+        assert_eq!(status, 422);
+        assert!(parse_error(&body).contains("group"));
+
+        let (status, _, body) = admin_request(
+            address,
+            "PATCH",
+            "/api/upstreams/99999",
+            r#"{"name":"other"}"#,
+            true,
+            true,
+        )
+        .await;
+        assert_eq!(status, 404);
+        assert!(parse_error(&body).contains("not found"));
+
+        let (status, _, body) =
+            admin_request(address, "DELETE", "/api/upstreams/99999", "", true, true).await;
+        assert_eq!(status, 404);
+        assert!(parse_error(&body).contains("not found"));
+
+        // Deleting last proxy user while upstreams exist returns 409 with actionable guidance.
+        let (status, _, body) =
+            admin_request(address, "DELETE", "/api/users/alice", "", true, true).await;
+        assert_eq!(status, 409);
+        let err = parse_error(&body);
+        assert!(err.contains("last proxy user") && err.contains("external proxies"));
+
+        // Tokens 400/404 and pending approve/deny 404.
+        let (status, _, body) = admin_request(
+            address,
+            "POST",
+            "/api/tokens",
+            r#"{"name":"bad space"}"#,
+            true,
+            true,
+        )
+        .await;
+        assert_eq!(status, 400);
+        assert!(!parse_error(&body).is_empty());
+
+        let (status, _, body) = admin_request(
+            address,
+            "PATCH",
+            "/api/tokens/missing-tok",
+            r#"{"name":"valid"}"#,
+            true,
+            true,
+        )
+        .await;
+        assert_eq!(status, 404);
+        assert!(parse_error(&body).contains("not found"));
+
+        let (status, _, body) = admin_request(
+            address,
+            "POST",
+            "/api/pending/nonexistent/approve",
+            "",
+            true,
+            true,
+        )
+        .await;
+        assert_eq!(status, 404);
+        assert!(parse_error(&body).contains("not found"));
+
+        let (status, _, body) = admin_request(
+            address,
+            "DELETE",
+            "/api/pending/nonexistent",
+            "",
+            true,
+            true,
+        )
+        .await;
+        assert_eq!(status, 404);
+        assert!(parse_error(&body).contains("not found"));
     }
 
     // The /api/proxies URL-building decision across its input space: proxy user

@@ -404,3 +404,103 @@ fn proxy_file_imports_on_fresh_zero_flag_hub() {
     let store = warren::store::Store::open(&db_path(&dir)).unwrap();
     assert_eq!(store.list_upstreams().unwrap().len(), 1);
 }
+
+#[test]
+fn info_flag_reports_custom_admin_listen_and_disabled_dashboard() {
+    let dir = TestDir::new();
+    // Pick a free ephemeral port so the test never collides with a running hub.
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let custom_listen = format!("127.0.0.1:{port}");
+
+    let _ = startup_with(
+        &dir,
+        Some("test-token"),
+        Some("hub.example.com:7000"),
+        &[("WARREN_ADMIN_LISTEN", &custom_listen)],
+    );
+
+    let info = Command::new(env!("CARGO_BIN_EXE_warren"))
+        .args(["hub", "--info", "--db"])
+        .arg(dir.0.join("warren.db"))
+        .env_remove("WARREN_ADMIN_LISTEN")
+        .env_remove("WARREN_ADMIN_TOKEN")
+        .output()
+        .unwrap();
+    assert!(info.status.success());
+    let stdout = String::from_utf8_lossy(&info.stdout);
+    let expected = format!("http://{custom_listen}");
+    assert!(
+        stdout.contains(&expected),
+        "expected --info to show custom admin listen {expected}:\n{stdout}"
+    );
+    assert!(
+        !stdout.contains(":9000"),
+        "expected --info not to show default :9000:\n{stdout}"
+    );
+
+    // Restart the same DB with --no-dashboard and verify --info reports it off.
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_warren"));
+    cmd.args([
+        "hub",
+        "--listen",
+        "127.0.0.1:0",
+        "--proxy-listen",
+        "127.0.0.1:0",
+        "--no-dashboard",
+    ])
+    .arg("--db")
+    .arg(dir.0.join("warren.db"))
+    .arg("--tls-cert-dir")
+    .arg(&dir.0)
+    .env_remove("WARREN_ADMIN_LISTEN")
+    .env_remove("WARREN_ADMIN_TOKEN")
+    .env("WARREN_PUBLIC_NODE_ADDR", "hub.example.com:7000")
+    .env("WARREN_PUBLIC_PROXY_ADDR", "hub.example.com:8000")
+    .env("RUST_LOG", "info")
+    .stdout(Stdio::piped())
+    .stderr(Stdio::inherit());
+    let mut hub = Hub(cmd.spawn().unwrap());
+    let stdout_pipe = hub.0.stdout.take().unwrap();
+    let (tx, rx) = mpsc::channel();
+    let reader = std::thread::spawn(move || {
+        for line in BufReader::new(stdout_pipe).lines() {
+            if tx.send(line.unwrap()).is_err() {
+                break;
+            }
+        }
+    });
+    let deadline = std::time::Instant::now() + Duration::from_secs(15);
+    let mut startup_out = String::new();
+    loop {
+        let line = rx
+            .recv_timeout(deadline.saturating_duration_since(std::time::Instant::now()))
+            .unwrap_or_else(|err| panic!("no-dashboard startup failed: {err};\n{startup_out}"));
+        startup_out.push_str(&line);
+        startup_out.push('\n');
+        if line.contains("warren hub up") {
+            break;
+        }
+    }
+    drop(hub);
+    reader.join().unwrap();
+    assert_eq!(printed(&startup_out, "dashboard"), "off (--no-dashboard)");
+
+    let info_off = Command::new(env!("CARGO_BIN_EXE_warren"))
+        .args(["hub", "--info", "--db"])
+        .arg(dir.0.join("warren.db"))
+        .env_remove("WARREN_ADMIN_LISTEN")
+        .env_remove("WARREN_ADMIN_TOKEN")
+        .output()
+        .unwrap();
+    assert!(info_off.status.success());
+    let stdout_off = String::from_utf8_lossy(&info_off.stdout);
+    assert_eq!(
+        printed(&stdout_off, "dashboard"),
+        "off (--no-dashboard)",
+        "expected --info to report dashboard disabled:\n{stdout_off}"
+    );
+}
