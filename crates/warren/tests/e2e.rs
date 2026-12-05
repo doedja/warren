@@ -49,6 +49,8 @@ async fn end_to_end_proxy_through_node() {
                 public_node_addr: None,
                 public_proxy_addr: None,
                 fingerprint: None,
+                node_port: 0,
+                proxy_port: 0,
                 udp_relay: None,
             }
         })
@@ -154,6 +156,8 @@ async fn rejects_bad_auth_and_allows_good() {
                 public_node_addr: None,
                 public_proxy_addr: None,
                 fingerprint: None,
+                node_port: 0,
+                proxy_port: 0,
                 udp_relay: None,
             }
         })
@@ -231,6 +235,8 @@ async fn routes_to_named_device_and_rejects_unknown() {
                 public_node_addr: None,
                 public_proxy_addr: None,
                 fingerprint: None,
+                node_port: 0,
+                proxy_port: 0,
                 udp_relay: None,
             }
         })
@@ -353,6 +359,8 @@ async fn end_to_end_udp_associate() {
                 public_node_addr: None,
                 public_proxy_addr: None,
                 fingerprint: None,
+                node_port: 0,
+                proxy_port: 0,
                 udp_relay: Some(udp_relay),
             },
         )
