@@ -132,6 +132,10 @@ pub struct HubArgs {
     /// Disable the dashboard (which is on by default on :9000).
     #[arg(long, default_value_t = false)]
     pub no_dashboard: bool,
+    /// Print hub info (addresses, tokens, join command) from the database and exit.
+    /// Useful to recover setup details after the initial startup.
+    #[arg(long, default_value_t = false)]
+    pub info: bool,
     /// Public address nodes dial, shown in the dashboard (e.g. 1.2.3.4:7000).
     #[arg(long, env = "WARREN_PUBLIC_NODE_ADDR")]
     pub public_node_addr: Option<String>,
@@ -697,10 +701,72 @@ fn print_startup(
     println!("    # or paste in the dashboard");
 
     println!("{}", "=".repeat(70));
+    println!("To view this info later: warren hub --info --db <path>");
     println!();
 }
 
 pub async fn run(mut args: HubArgs) -> Result<()> {
+    // Handle --info flag: print banner from DB and exit
+    if args.info {
+        let store = Store::open(&args.db)?;
+
+        // Retrieve stored values
+        let public_node_addr = args
+            .public_node_addr
+            .or_else(|| store.get_setting("public_node_addr").ok().flatten());
+        let public_proxy_addr = args
+            .public_proxy_addr
+            .or_else(|| store.get_setting("public_proxy_addr").ok().flatten());
+        let enroll_token = store
+            .list_tokens()
+            .ok()
+            .and_then(|t| t.first().map(|(tok, _, _)| tok.clone()))
+            .unwrap_or_else(|| "(none)".to_string());
+        let admin_token = args
+            .admin_token
+            .or_else(|| store.get_setting("admin_token").ok().flatten());
+        let proxy_creds = store.first_user().ok().flatten();
+        let addr_inferred = store
+            .get_setting("addr_inferred")
+            .ok()
+            .flatten()
+            .map(|s| s == "true")
+            .unwrap_or(false);
+
+        // Check if TLS is enabled (default is on)
+        let tls_on = !args.no_tls;
+        let fingerprint = if tls_on {
+            let cert_dir = args.tls_cert_dir.unwrap_or_else(|| db_parent_dir(&args.db));
+            tls::load_fingerprint_from_dir(&cert_dir).ok()
+        } else {
+            None
+        };
+
+        // Dashboard address
+        let admin_addr = args.admin_listen.or_else(|| {
+            if !args.no_dashboard {
+                Some("0.0.0.0:9000".to_string())
+            } else {
+                None
+            }
+        });
+
+        // Print the banner
+        let proxy_login_tuple = proxy_creds.as_ref().map(|(u, p)| (u.as_str(), p.as_str()));
+        print_startup(
+            public_proxy_addr.as_deref(),
+            proxy_login_tuple,
+            public_node_addr.as_deref(),
+            &enroll_token,
+            tls_on,
+            fingerprint.as_deref(),
+            admin_addr.as_deref(),
+            admin_token.as_deref(),
+            addr_inferred,
+        );
+        return Ok(());
+    }
+
     // Compose passes unset optional variables as empty strings (`${VAR:-}`), and
     // values read from files often end in a newline, so blank means unset.
     // Credentials are kept verbatim; everything else is trimmed.
@@ -719,24 +785,22 @@ pub async fn run(mut args: HubArgs) -> Result<()> {
         if e.kind() == std::io::ErrorKind::AddrInUse {
             anyhow::anyhow!(
                 "Port {} already in use. Change with --listen",
-                args.listen.split(':').last().unwrap_or("?")
+                args.listen.split(':').next_back().unwrap_or("?")
             )
         } else {
             anyhow::anyhow!("Failed to bind node listener {}: {}", args.listen, e)
         }
     })?;
-    let proxy_listener = TcpListener::bind(&args.proxy_listen)
-        .await
-        .map_err(|e| {
-            if e.kind() == std::io::ErrorKind::AddrInUse {
-                anyhow::anyhow!(
-                    "Port {} already in use. Change with --proxy-listen",
-                    args.proxy_listen.split(':').last().unwrap_or("?")
-                )
-            } else {
-                anyhow::anyhow!("Failed to bind proxy listener {}: {}", args.proxy_listen, e)
-            }
-        })?;
+    let proxy_listener = TcpListener::bind(&args.proxy_listen).await.map_err(|e| {
+        if e.kind() == std::io::ErrorKind::AddrInUse {
+            anyhow::anyhow!(
+                "Port {} already in use. Change with --proxy-listen",
+                args.proxy_listen.split(':').next_back().unwrap_or("?")
+            )
+        } else {
+            anyhow::anyhow!("Failed to bind proxy listener {}: {}", args.proxy_listen, e)
+        }
+    })?;
 
     // TLS is on by default; --no-tls drops to plaintext for localhost/tailnet.
     // The cert is persisted (next to the db unless --tls-cert-dir is given) so
