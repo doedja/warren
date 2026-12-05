@@ -1,13 +1,15 @@
 # Run the warren hub with Docker Compose. From the repo root:
 #
-#   WARREN_PROXY_USER=me WARREN_PROXY_PASS=secret WARREN_ADMIN_TOKEN=admin \
-#     docker compose -f examples/docker-compose.yml up --build
+#   docker compose -f examples/docker-compose.yml up --build
 #
-# The hub prints an enrollment token on first run (see the logs); join a device
-# with it. Also set WARREN_PUBLIC_NODE_ADDR (the host:port devices reach, e.g.
-# 203.0.113.7:7000) to have it print a ready-to-paste join command. Put the
-# admin port (9000) behind TLS / a reverse proxy if it is reachable from outside
-# your network.
+# No environment variables are required. The hub generates credentials on first
+# run and persists them in the volume. Check the logs after first start to see
+# the proxy URL, dashboard login, and device join command.
+#
+# Optional: set WARREN_PUBLIC_NODE_ADDR (the host:port devices reach, e.g.
+# 203.0.113.7:7000) if auto-detection picks the wrong interface. Put the admin
+# port (9000) behind TLS / a reverse proxy if it is reachable from outside your
+# network.
 services:
   warren-hub:
     build:
@@ -15,15 +17,18 @@ services:
     restart: unless-stopped
     volumes:
       - warren-data:/data    # TLS cert + SQLite state, kept across restarts
+      # Optional: mount a proxies.txt file for external proxies (one per line,
+      # formats: host:port, user:pass@host:port, scheme://user:pass@host:port)
+      # - ./proxies.txt:/data/proxies.txt:ro
     environment:
-      # Unset or empty: mint a token on first run if none is stored.
-      WARREN_ENROLL_TOKEN: ${WARREN_ENROLL_TOKEN:-}
-      # Address devices can reach; enables the ready-to-paste join command.
-      # Unset or empty: omit the join command.
+      # Optional: address devices can reach; auto-detected if unset.
       WARREN_PUBLIC_NODE_ADDR: ${WARREN_PUBLIC_NODE_ADDR:-}
-      WARREN_PROXY_USER: ${WARREN_PROXY_USER:?set a proxy username}
-      WARREN_PROXY_PASS: ${WARREN_PROXY_PASS:?set a proxy password}
-      WARREN_ADMIN_TOKEN: ${WARREN_ADMIN_TOKEN:?set an admin token}
+      # Optional: load external proxies from a file (see volume example above)
+      # WARREN_PROXY_FILE: /data/proxies.txt
+      # Optional overrides (generated if unset):
+      # WARREN_PROXY_USER: ${WARREN_PROXY_USER:-}
+      # WARREN_PROXY_PASS: ${WARREN_PROXY_PASS:-}
+      # WARREN_ADMIN_TOKEN: ${WARREN_ADMIN_TOKEN:-}
     ports:
       - "7000:7000"          # devices dial in here
       - "8000:8000"          # proxy clients connect here
