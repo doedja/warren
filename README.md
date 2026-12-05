@@ -22,95 +22,436 @@ and the node.
 > A warren is a network of connected burrows. Each device digs one burrow out to
 > the hub; the hub is the warren your apps enter through.
 
-## Set it up: two steps
+## Quick start
 
-**1. On a server, install warren and start the hub.** No secrets to invent: it
-generates a proxy login and an enrollment token, turns on TLS, and prints a
-one-paste **join code** for your devices (give it the address devices reach it on
-so the code is complete).
+**Install and start the hub** with one line. No secrets required: it generates
+everything and shows you what to do next.
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/doedja/warren/main/install.sh | sh && warren hub --public-node-addr SERVER:7000
+curl -fsSL https://raw.githubusercontent.com/doedja/warren/main/install.sh | sh -s -- --hub
 ```
 
-It prints something like:
+The installer downloads the binary, sets up a systemd/launchd service, and starts
+the hub. It prints a startup banner:
 
 ```
-warren hub is up.
-  proxy login:   warren / 7f3a9d2e1b8c...
-  enroll token:  k7f3a9d2e1b8...
-  fingerprint:   c8145bad9e7f...
-  join a device: warren node run --join warren1.aGVsbG8...
+
+  warren hub is ready
+
+  proxy       http://warren:fpp0m96xn53uz7tq047eee7f4x8ik2s7@203.0.113.7:8000
+  dashboard   http://203.0.113.7:9000   (login: any user / i38cnl249qcm1te9jp3flnnf1dic6u6m)
+  add device  warren node run --join warren1.MzQuMTAu...
+  add proxies warren proxy import proxies.txt, or paste them in the dashboard
+
+  enroll token  qqxh00clr6jtmup0hte467vjdpck1ojs      fingerprint  ebcc05c35edcda8fd3b75fbf5bcbbb8b766a181e81383bef055ae18a7fb4dd67
+  203.0.113.7 was auto-detected; pass --public-node-addr/--public-proxy-addr if that is wrong.
+  show this again: warren hub --info --db /var/lib/warren/warren.db
+
 ```
 
-This runs in the foreground for a quick try. For an always-on server, run it as a
-container ([compose example](examples/docker-compose.yml)) or behind a service.
+The proxy endpoint is ready immediately, even with no devices connected. The
+dashboard runs on port 9000 by default.
 
-**2. On each device you own, join the pool.** Paste the join code (it carries the
-address, token, TLS, and fingerprint, so there are no flags to fill in). The
-dashboard's token list gives you the right line per OS.
-
-Linux / macOS:
+**Add a device** by pasting the join line from the banner:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/doedja/warren/main/install.sh | sh -s -- --join warren1.aGVsbG8...
+curl -fsSL https://raw.githubusercontent.com/doedja/warren/main/install.sh | sh -s -- --join warren1.MzQuMTAu...
+```
+
+The device joins the pool, and the hub routes traffic through it. That is the
+complete setup.
+
+**Use the proxy** with any HTTP or SOCKS5 client (browsers, scrapers, curl):
+
+```bash
+curl -x http://warren:PASSWORD@203.0.113.7:8000 https://api.ipify.org
+```
+
+The hub picks a healthy device and sends the request out through it. The site sees
+that device's IP.
+
+## Add external proxies
+
+Warren can route traffic through third-party proxies (HTTP, HTTPS, SOCKS4, SOCKS5)
+alongside your own devices. Import them from a file, the dashboard, or start the
+hub with `--proxy-file` to load them on every boot.
+
+**Supported formats** (one per line, blank lines and `#` comments ignored):
+
+| Format | Example |
+|--------|---------|
+| `scheme://[user[:pass]@]host:port` | `http://proxy.example.com:8080`<br>`socks5://alice:secret@198.51.100.4:1080` |
+| `host:port` | `proxy.example.com:8080` |
+| `user:pass@host:port` | `alice:secret@proxy.example.com:8080` |
+| `host:port:user:pass` | `proxy.example.com:8080:alice:secret` |
+| `user:pass:host:port` | `alice:secret:proxy.example.com:8080` |
+
+Schemes: `http`, `https`, `socks4`, `socks4a`, `socks5`, `socks5h`. Without a
+scheme, warren uses the default you specify (usually `http`). IPv6 addresses must
+be bracketed: `[2001:db8::1]:1080`. Lines with four colons are tried both ways;
+if both parse, warren errors with a hint to use `user:pass@host:port`.
+
+**Import from the dashboard:** paste proxies in the Import dialog, choose a default
+scheme, optionally set a group name, and click Import. Warren shows a live preview
+(parsing and de-duplicating) before you commit.
+
+**Import from the command line:**
+
+```bash
+warren proxy import proxies.txt --scheme http
+```
+
+**Load on startup:**
+
+```bash
+warren hub --proxy-file /etc/warren/proxies.txt
+# or set WARREN_PROXY_FILE=/etc/warren/proxies.txt
+```
+
+The hub imports the file at startup and re-imports it every 30 seconds if the file
+changes (by mtime). Duplicates are skipped. Parsing errors are logged but do not
+stop the hub.
+
+**Manage upstreams:**
+
+```bash
+warren proxy list              # show all external proxies
+warren proxy rm <name-or-id>   # delete one
+```
+
+The hub polls external proxies for health and location every 5 minutes using
+`http://api.ipify.org/` by default. Override the plain-HTTP endpoint with
+`--probe-url http://your-service.example/ip` or `WARREN_PROBE_URL`; the endpoint
+must return the egress IP as its response body. HTTPS probe URLs are not supported.
+The dashboard shows each proxy's status (healthy, degraded, down), exit IP, country,
+and latency. Use Test to probe one on demand, or Prune to delete all proxies marked down.
+
+## Routing
+
+Warren routes by **username**. The base username is the proxy user you created
+(printed in the banner). Add a suffix to control which exit (device or external
+proxy) handles the request:
+
+| Username format | Behavior |
+|----------------|----------|
+| `user` | Round-robin across the entire pool (devices + external proxies), biased toward healthy, low-latency exits. Automatic failover. |
+| `user+name` | Pin one named exit. No fallback if it is down. |
+| `user-session-KEY` | Sticky session: re-use the same exit for all requests with the same KEY while it stays healthy. Use any key (session ID, user ID, etc). |
+| `user-region-COUNTRY` | Route through any exit whose detected country matches. No fallback to other regions. Case-insensitive, accepts full names like `Indonesia` or ISO-2 codes like `US`. |
+| `user-group-NAME` | Route through any exit in the named group. Groups are enrollment token names (for devices) or the group assigned on import (for external proxies). |
+| `user-type-device` | Use only your own devices. Exclude external proxies from the pool. |
+| `user-type-external` | Use only external proxies. Exclude devices from the pool. |
+
+Examples:
+
+```bash
+# Any healthy exit (device or external)
+curl -x http://warren:PASS@hub:8000 https://api.ipify.org
+
+# Pin to a specific device
+curl -x http://warren+raspberrypi:PASS@hub:8000 https://api.ipify.org
+
+# Sticky session (same exit for multi-step flows)
+curl -x http://warren-session-checkout-ab12:PASS@hub:8000 https://store.example.com/step1
+curl -x http://warren-session-checkout-ab12:PASS@hub:8000 https://store.example.com/step2
+
+# Route by country
+curl -x http://warren-region-Germany:PASS@hub:8000 https://api.ipify.org
+
+# Route by group
+curl -x http://warren-group-residential:PASS@hub:8000 https://api.ipify.org
+
+# Only your own devices
+curl -x http://warren-type-device:PASS@hub:8000 https://api.ipify.org
+
+# Only external proxies
+curl -x http://warren-type-external:PASS@hub:8000 https://api.ipify.org
+```
+
+The hub determines each exit's country from its detected IP (via
+`api.ipify.org`), so an exit cannot spoof its location. UDP ASSOCIATE (for DNS,
+QUIC, WebRTC) works through devices but is refused if you pin an external proxy.
+
+## Dashboard
+
+The dashboard starts by default on `0.0.0.0:9000`. Open it in a browser and log in
+with any username and the admin password from the banner.
+
+The dashboard shows:
+- **Pool tab:** all exits (devices + external proxies) with live status, exit IP,
+  country, success rate, and active connections. Filter by type, region, group, or
+  health. Export the full list as text. Click an exit for details and actions
+  (rename, test, enable/disable, delete).
+- **Connect tab:** build proxy URLs with routing rules (region, group, type,
+  session) and test them. Copy as URL, curl, env vars, or paste into your app.
+- **Access tab:** manage proxy users, enrollment tokens, groups, and pending device
+  approvals.
+- **Activity tab:** live logs and hub info (ports, fingerprint, `/metrics`).
+- **+ Add button:** add devices (copy join command per OS) or import external
+  proxies.
+
+The login password persists across restarts. To retrieve it after the initial
+startup:
+
+```bash
+warren hub --info --db /var/lib/warren/warren.db
+# or wherever your database is
+```
+
+## Docker
+
+A zero-config [`docker-compose.yml`](examples/docker-compose.yml) is in
+`examples/`. Bring it up with:
+
+```bash
+docker compose -f examples/docker-compose.yml up --build
+```
+
+The hub starts with auto-generated credentials and prints the banner in the logs.
+The proxy is on `localhost:8000`, the dashboard on `localhost:9000`. State
+(database, TLS cert) persists in a Docker volume. Optionally set
+`WARREN_PUBLIC_NODE_ADDR` and `WARREN_PUBLIC_PROXY_ADDR` in the environment to
+print a ready-to-paste join command.
+
+For external proxies, mount a file and set `WARREN_PROXY_FILE=/data/proxies.txt`
+in the compose environment.
+
+## Concepts
+
+### How it works
+
+```
+your app ──HTTP/SOCKS5──► hub ──picks exit──► device or external proxy ──► the site
+                          routes by username  egress = that exit's IP
+```
+
+- **Devices dial out.** Each device opens one outbound TLS connection to the hub
+  and keeps it alive. Nothing listens on the device. Home routers, CGNAT, and
+  phones all work.
+- **The hub is the front door.** Your app talks to the hub's proxy (HTTP CONNECT,
+  SOCKS5, or plain HTTP, with username and password). The hub picks a healthy exit
+  based on the routing username.
+- **The exit makes the request.** A device connects to the target from its own
+  network. An external proxy is dialed by the hub and tunneled through. The hub
+  just relays bytes; for HTTPS it never sees plaintext.
+
+### Why one binary
+
+The usual way to build this is a stack: a mesh VPN (Tailscale) so the hub can
+reach devices behind home routers, a proxy on every device (3proxy or gost), a
+rotator (Rota), and scripts to wire it together. Each piece is its own install,
+its own config, its own way to break. Phones need a manual tap for VPN. External
+proxies need yet another tool.
+
+Warren is that whole stack in one binary. Devices dial out, so there is no VPN and
+no port-forwarding. The hub is the proxy and the rotator. External proxies are
+first-class exits. You install one thing, it joins, done.
+
+### Security
+
+**TLS is on by default.** The hub generates a self-signed cert (persisted next to
+the database, so the fingerprint stays stable) and devices pin that fingerprint.
+The join code carries it, so you never type it. Only use `--no-tls` for hubs
+reached over localhost or a tailnet.
+
+Each device makes an ed25519 key on first run and proves it owns that key when it
+connects. With an enrollment token (in the join code) the hub trusts the device
+immediately; without one it appears as pending and you approve it in the dashboard.
+You can revoke any device's key later. No key material travels over the wire (the
+enrollment token does; under TLS it is encrypted, so treat it as a secret).
+
+**Proxy credentials and external proxy passwords are stored plaintext** in the hub
+database. Protect the database file (default `/var/lib/warren/warren.db` or
+`./warren.db` if run by hand). The hub needs to read them to authenticate clients
+and dial upstream proxies.
+
+### What you get
+
+- One proxy endpoint for a pool of your own devices plus external proxies, with
+  automatic failover.
+- **Rich routing:** by name, region, group, type, or sticky session.
+- **HTTP CONNECT, SOCKS5, and plain HTTP** on one port, with auth, plus **UDP**
+  via SOCKS5 UDP ASSOCIATE (DNS, QUIC, WebRTC) through devices.
+- A **live web dashboard** to add devices, import proxies, approve devices, copy
+  install commands, and see each exit's current IP, location, and health.
+- **Encrypted device link** (TLS on by default; devices pin the hub's fingerprint).
+- **No inbound** on devices; runs on Linux, macOS, Windows, and tiny ARM boxes.
+- One static binary. No runtime, no database server (state is a local SQLite file).
+
+## Reference
+
+### Commands
+
+One binary, four subcommands. Run any with `--help` for the full list.
+
+#### `warren hub`
+
+Runs the control plane and the client-facing proxy.
+
+| flag | default | what it does |
+|------|---------|--------------|
+| `--listen` | `0.0.0.0:7000` | address devices dial |
+| `--proxy-listen` | `0.0.0.0:8000` | address apps send proxy traffic to |
+| `--admin-listen` | `0.0.0.0:9000` (unless `--no-dashboard`) | serve the dashboard |
+| `--admin-token` | auto-generated and persisted | dashboard login password |
+| `--no-dashboard` | off | disable the dashboard (which is on by default) |
+| `--public-node-addr` | auto-detected if possible | address devices reach the hub on; used in join code |
+| `--public-proxy-addr` | auto-detected if possible | proxy address shown in the dashboard |
+| `--proxy-file` | none | import external proxies from this file on startup and reload when it changes |
+| `--enroll-token` | auto | join secret; if omitted and none exists, one is generated |
+| `--proxy-user` / `--proxy-pass` | auto | a proxy login; if omitted and none exists, one is generated |
+| `--no-tls` | off | turn TLS OFF (plaintext); only for localhost or a tailnet |
+| `--tls-cert-dir` | next to `--db` | where the TLS cert lives (so the fingerprint is stable) |
+| `--db` | `warren.db` | SQLite database (tokens, proxy users, device keys, external proxies) |
+| `--info` | off | print the banner from stored settings and exit (no server started) |
+
+Most flags also read an env var (`WARREN_ENROLL_TOKEN`, `WARREN_PROXY_USER`,
+`WARREN_PROXY_PASS`, `WARREN_ADMIN_LISTEN`, `WARREN_ADMIN_TOKEN`, `WARREN_DB`,
+`WARREN_TLS_CERT_DIR`, `WARREN_PUBLIC_NODE_ADDR`, `WARREN_PUBLIC_PROXY_ADDR`,
+`WARREN_PROXY_FILE`). An empty or blank value counts as unset.
+
+#### `warren node run --join <code>`
+
+Runs the agent on a device. The join code (from the banner or dashboard) fills in
+everything; or pass the flags yourself.
+
+| flag | what it does |
+|------|--------------|
+| `--join` | one-paste join code; fills in hub address, token, TLS, and fingerprint |
+| `--hub HOST:7000` | the hub address, if not using `--join` |
+| `--token` | join automatically; omit to wait for dashboard approval |
+| `--name` | device name in the pool (defaults to hostname); must be unique |
+| `--tls` `--hub-fingerprint FP` | use TLS and pin the hub (carried by `--join`) |
+| `--insecure` | with `--tls`, skip fingerprint pinning (dev only) |
+| `--key-file` | where the device keeps its identity key (default `~/.warren/node.key`) |
+| `--auto-update` | re-run the installer when the hub reports a newer version (Unix only, off by default) |
+
+#### `warren node install ...`
+
+Takes the same flags as `node run` and registers a boot service (systemd, launchd,
+or Windows scheduled task) so the device rejoins on reboot.
+
+#### `warren node uninstall`
+
+Clean removal: stops the service, deletes the key, removes the binary.
+
+#### `warren proxy import <file> [--scheme http] [--group name]`
+
+Import external proxies from a file (or `-` for stdin) into the database.
+Requires `--db` to point at the hub database.
+
+#### `warren proxy list`
+
+Show all external proxies.
+
+#### `warren proxy rm <name-or-id>`
+
+Delete one external proxy.
+
+#### `warren enroll --name <token-name>`
+
+Mint a fresh enrollment token and print it. Use it to rotate tokens.
+
+### Install details
+
+Prebuilt binaries for Linux (x86_64/arm64), macOS (x86_64/arm64), and Windows
+(x86_64) are on the [Releases](https://github.com/doedja/warren/releases/latest)
+page. The installers download the right one and verify it against the published
+`sha256` before extracting (set `WARREN_SKIP_VERIFY=1` to bypass, not
+recommended).
+
+**Hub install:**
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/doedja/warren/main/install.sh | sh -s -- --hub
+```
+
+Installs the binary and registers a systemd/launchd service with state in
+`/var/lib/warren`. The service starts on boot.
+
+**Node install:**
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/doedja/warren/main/install.sh | sh -s -- --join <code>
 ```
 
 Windows (elevated PowerShell):
 
 ```powershell
-& ([scriptblock]::Create((irm https://raw.githubusercontent.com/doedja/warren/main/install.ps1))) -Join warren1.aGVsbG8...
+& ([scriptblock]::Create((irm https://raw.githubusercontent.com/doedja/warren/main/install.ps1))) -Join <code>
 ```
 
-That is the setup. No VPN to mesh, no proxy to configure on each device, no
-rotator to bolt on. Add more devices and the hub spreads requests across them and
-skips any that drop. Now point any app at the proxy with the printed login:
+**Uninstall:**
+
+Linux / macOS:
 
 ```bash
-curl -x http://warren:PASSWORD@SERVER:8000 https://api.ipify.org
+warren node uninstall
+# or if warren is not on PATH:
+curl -fsSL https://raw.githubusercontent.com/doedja/warren/main/install.sh | sh -s -- --uninstall
 ```
 
-A plain username uses the whole pool and fails over automatically. Add a device
-name to send traffic out one device, like picking a single exit node:
+Windows (elevated PowerShell):
+
+```powershell
+& ([scriptblock]::Create((irm https://raw.githubusercontent.com/doedja/warren/main/install.ps1))) -Uninstall
+```
+
+Revoke the device's key in the dashboard too if you want the hub to forget it.
+
+No prebuilt binary for your arch? Build from source:
+`cargo install --git https://github.com/doedja/warren warren`.
+
+### On a phone (Android via Termux)
+
+A spare Android phone can be a node. Install [Termux](https://termux.dev) from
+F-Droid (not the Play Store version, which is outdated), then:
 
 ```bash
-curl -x http://warren+phone:PASSWORD@SERVER:8000 https://api.ipify.org
+pkg install curl
+curl -fsSL https://raw.githubusercontent.com/doedja/warren/main/install.sh | sh -s -- --join <code>
 ```
 
-Or use a **sticky session**: `user-session-KEY` keeps a sequence of requests on
-the same device while it stays healthy (for multi-step flows that need a stable
-IP). Any key works; reuse it across requests:
+The installer drops the arm64 binary, starts the node, takes a CPU wake lock,
+writes a boot-restart script, and opens the battery-optimization screen. Two
+one-time taps finish it:
 
-```bash
-curl -x http://warren-session-ab12:PASSWORD@SERVER:8000 https://api.ipify.org
+- Install **Termux:Boot** and **Termux:API** from F-Droid and open each once.
+- Accept the **battery-optimization exemption** dialog.
+
+After that the node survives sleep and reboot. Logs are in `~/warren-node.log`.
+
+### Managing the node
+
+The installer registers a boot service, so the node starts on reboot and restarts
+if it crashes (systemd `Restart=always`, launchd `KeepAlive`).
+
+| OS | start / restart | status / logs |
+|----|-----------------|---------------|
+| Linux | `systemctl restart warren-node` | `journalctl -u warren-node -f` |
+| macOS | `launchctl kickstart -k gui/$(id -u)/com.warren.node` | `log show --predicate 'process == "warren"'` |
+| Windows | `schtasks /Run /TN warren-node` | Task Scheduler |
+| Termux | re-run `warren node run --join <code>` | terminal output |
+
+Or run it in the foreground: `warren node run --join <code>`.
+
+**Auto-update (opt-in, off by default).** Append `--auto-update` to the install
+line and the node will upgrade itself when the hub reports a newer version (Unix
+only):
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/doedja/warren/main/install.sh | sh -s -- --join <code> --auto-update
 ```
 
-Or route by **region**: `user-region-COUNTRY` leaves through a device whose
-location matches (e.g. `warren-region-Indonesia`), with no fallback to other
-regions if none match. The hub determines each device's location from its exit
-IP, so a device cannot spoof its region:
+It is off by default because a silent binary swap means the hub gets to run code
+on every node, and a bad release propagates everywhere at once. A node one version
+behind keeps serving, so manual reinstall is the safe default.
 
-```bash
-curl -x http://warren-region-Indonesia:PASSWORD@SERVER:8000 https://api.ipify.org
-```
+### Route a whole device (tun2socks)
 
-Or route by **group**: every node that enrolled with the same token is a group,
-named after that token. `user-group-NAME` leaves through any node in the group
-(no fallback if it is empty), so one token can stand for "my home boxes" or "the
-US batch". Rename a token on the dashboard to relabel its group:
-
-```bash
-curl -x http://warren-group-residential:PASSWORD@SERVER:8000 https://api.ipify.org
-```
-
-The dashboard's Live nodes shows each device's **exit IP, location, health, and
-success rate**.
-
-### Route a whole device through the pool (tun2socks)
-
-The examples above are per-app. To send a **whole machine or phone** out through
-the pool (including UDP, QUIC, and WebRTC), point a tun2socks tool at warren's
-SOCKS5 endpoint, which does UDP ASSOCIATE. With
+The examples above are per-app. To send a whole machine (including UDP, QUIC, and
+WebRTC) through the pool, point a tun2socks tool at warren's SOCKS5 endpoint,
+which does UDP ASSOCIATE. With
 [hev-socks5-tunnel](https://github.com/heiher/hev-socks5-tunnel):
 
 ```yaml
@@ -119,287 +460,44 @@ tunnel:
   name: tun0
   mtu: 8500
 socks5:
-  address: SERVER
+  address: HUB
   port: 8000
   username: warren
   password: PASSWORD
-  udp: udp        # carry UDP over the SOCKS5 UDP associate
+  udp: udp
 ```
 
 Then bring up the tun device and route traffic into it (OS-specific). Now every
-connection from that device leaves through one of your nodes on its home IP, not
-just what you point at the proxy. (`examples/tun2socks.md` has the full walk-through.)
+connection from that device leaves through one of your exits.
 
-## Why one binary
-
-The usual way to build this from your own devices is a stack: a mesh VPN
-(Tailscale or Headscale) so the hub can reach devices stuck behind home routers,
-a proxy on every device (3proxy or gost) to make the requests, a rotator in front
-(something like Rota) to spread load and fail over, and a pile of scripts to wire
-it together. Each piece is its own install, its own config, its own way to break.
-The phones still need someone to tap "allow VPN" by hand.
-
-warren is that whole stack collapsed into one binary. The device dials out, so
-there is no mesh VPN and no port-forwarding to set up. The same binary is both
-the proxy and the rotator. You install one thing, it joins the pool, done.
-
-## How it works
-
-- **Devices dial out.** Each node opens one outbound connection to the hub and
-  keeps it alive. Nothing listens on the device.
-- **The hub is the front door.** Your app talks to the hub's proxy (HTTP or
-  SOCKS5, with a username and password). The hub picks a healthy device.
-- **The device makes the request.** It connects to the target from its own
-  network, so the target sees its home IP. The hub just shuttles bytes; for
-  HTTPS it never even sees the content.
-
-```
-your app ──HTTP/SOCKS5──► hub ──one outbound link per device──► your device ──► the site
-                          picks a healthy device, retries another  egress = device's home IP
-```
-
-## The dashboard does the typing
-
-Start the hub with `--admin-listen 0.0.0.0:9000 --admin-token SECRET` and open it
-in a browser (log in with any username and the admin token as the password). It
-shows your live devices, and a **Connect** card with a ready-to-run install line
-for new devices, address and token (and, if you use TLS, the fingerprint) already
-filled in. Copy, paste on the device, done. It also lists devices waiting for
-approval, your proxy users, and enrollment tokens, each labeled with what it does.
-
-The admin server also exposes **Prometheus metrics** at `/metrics` (HTTP Basic,
-any username + the admin token as the password, so Prometheus `basic_auth`):
-nodes online, bytes per node and per user, dial counts, and active UDP
-associations, for scraping into Grafana or alerting.
-
-## What you get
-
-- One proxy endpoint for a pool of your own devices, with automatic failover.
-- **Pick the pool, one device, a region, a group, or a sticky session.**
-  `user:pass` auto-picks a healthy device; `user+name:pass` pins one named
-  device; `user-region-COUNTRY:pass` picks by location; `user-group-NAME:pass`
-  picks any node that joined with the token named NAME; `user-session-K:pass`
-  keeps a session on one device while it stays healthy.
-- **HTTP CONNECT, SOCKS5, and plain HTTP** on one port, with auth, plus **UDP**
-  via SOCKS5 UDP ASSOCIATE (DNS, QUIC, WebRTC media) out the same device.
-- A **live web dashboard** to add devices, approve them, copy install commands,
-  and see each device's current exit IP and location.
-- **Encrypted device link** (TLS on by default; the device pins the hub's key).
-- **No inbound** on devices; runs on Linux, macOS, Windows, and tiny ARM boxes.
-- One static binary. No runtime, no database server (state is a local file).
-
-## Install details
-
-Prebuilt binaries for Linux (x86_64/arm64), macOS (x86_64/arm64), and Windows
-(x86_64) are on the [Releases](https://github.com/doedja/warren/releases/latest)
-page. The `install.sh` line above downloads the right one and registers a boot
-service (systemd, launchd, or a Windows scheduled task). Run it with no extra
-arguments to just drop in the binary.
-
-Both installers verify the download against the `sha256` published with each
-release before extracting or running it, and abort on a mismatch (set
-`WARREN_SKIP_VERIFY=1` to bypass, not recommended).
-
-**Windows** (elevated PowerShell):
-
-```powershell
-& ([scriptblock]::Create((irm https://raw.githubusercontent.com/doedja/warren/main/install.ps1))) `
-    -Join warren1.aGVsbG8...
-```
-
-**Clean uninstall** (stops the service, deletes the node key, removes the binary).
-
-Linux / macOS:
-
-```bash
-# if warren is on PATH:
-warren node uninstall
-# otherwise:
-curl -fsSL https://raw.githubusercontent.com/doedja/warren/main/install.sh | sh -s -- --uninstall
-```
-
-Windows, from an **elevated** PowerShell (the startup task runs as SYSTEM, so
-removing it needs admin):
-
-```powershell
-& ([scriptblock]::Create((irm https://raw.githubusercontent.com/doedja/warren/main/install.ps1))) -Uninstall
-```
-
-(`irm install.ps1 | iex` cannot pass `-Uninstall`; the script-block form above
-downloads and runs the script with the switch.)
-
-Revoke the device's key in the dashboard too if you want the hub to forget it.
-No prebuilt binary for your arch? Build it:
-`cargo install --git https://github.com/doedja/warren warren`.
-
-### On a phone (Android, via Termux)
-
-A spare Android phone can be a node. Install [Termux](https://termux.dev) from
-F-Droid (not the Play Store version, which is outdated), then run the installer
-with your join code:
-
-```bash
-pkg install curl
-curl -fsSL https://raw.githubusercontent.com/doedja/warren/main/install.sh | sh -s -- --join warren1.YOUR_JOIN_CODE
-```
-
-The installer drops the arm64 binary, **starts the node, takes a CPU wake lock,
-writes a boot-restart script, and opens the battery-optimization screen** for you.
-Two one-time taps finish it (Android requires these by hand, no script can do them):
-
-- Install **Termux:Boot** and **Termux:API** from F-Droid and open each once. They
-  enable the boot-restart and the wake lock the installer set up.
-- Accept the **battery-optimization exemption** dialog the installer opened.
-
-After that the node survives sleep and reboot with no further steps. Logs are in
-`~/warren-node.log`; a phone kept on power is steadiest, and the node reconnects on
-its own when the link drops. (Termux has no systemd, so `warren node install`
-does not apply; this path replaces it.)
-
-### Managing the node
-
-The installer registers a boot service, so the node **starts on reboot** and
-restarts if it crashes (systemd `Restart=always`, launchd `KeepAlive`). It also
-reconnects to the hub on its own if the link drops. To control it by hand:
-
-| OS | start / restart | status / logs |
-|----|-----------------|---------------|
-| Linux | `systemctl restart warren-node` | `journalctl -u warren-node -f` |
-| macOS | `launchctl kickstart -k gui/$(id -u)/com.warren.node` | `log show --predicate 'process == "warren"'` |
-| Windows | `schtasks /Run /TN warren-node` (runs at startup; not auto-restarted on crash) | Task Scheduler |
-| Termux | re-run `warren node run --join <code>` | terminal output |
-
-Or just run it in the foreground anywhere: `warren node run --join <code>`.
-
-**Auto-update (opt-in, off by default).** Append `--auto-update` to the install
-line and the node will re-run the installer to upgrade itself when the hub
-reports a newer version (Unix only; on Windows the running exe is locked):
-
-```sh
-curl -fsSL https://raw.githubusercontent.com/doedja/warren/main/install.sh | sh -s -- --join <code> --auto-update
-```
-
-It is off by default on purpose: a silent binary swap across a fleet means the
-hub (and this repo) effectively gets to run code on every node, and a bad
-release would propagate everywhere at once with no canary. Version tolerance
-means a node that is a version behind keeps serving, so leaving it off and
-reinstalling by hand is the safe default. Turn it on per node once you trust the
-release flow.
-
-## Running the hub on the public internet
-
-**TLS is on by default.** The hub generates a self-signed cert (persisted next to
-the db, so the fingerprint stays stable across restarts) and devices pin its
-fingerprint, so a device can confirm it reached *your* real hub. The join code
-carries the fingerprint, so you never type it. Only drop TLS with `--no-tls` for a
-hub reached only over localhost or a tailnet.
-
-A device makes an ed25519 key on first run and proves it owns that key when it
-connects. With a token (in the join code) the hub trusts the device right away;
-without one it appears as **pending** and you approve it in the dashboard. You can
-revoke any device's key later, and no key material travels over the wire (the
-enrollment token does; under the default TLS it is encrypted, so treat it as a
-secret either way).
-
-### As a container
-
-A [`Dockerfile`](Dockerfile) is at the repo root (it builds the hub and runs it
-with TLS, a `/data` volume for the cert and state, and the device, proxy, and
-admin ports). [`examples/docker-compose.yml`](examples/docker-compose.yml) wires
-it up end to end:
-
-```bash
-WARREN_PROXY_USER=me WARREN_PROXY_PASS=secret WARREN_ADMIN_TOKEN=admin \
-  docker compose -f examples/docker-compose.yml up --build
-```
-
-Set `WARREN_PROXY_USER`, `WARREN_PROXY_PASS`, and `WARREN_ADMIN_TOKEN` in the
-environment. Optionally set `WARREN_ENROLL_TOKEN`; when unset or empty, the hub
-mints a token if none is stored and prints it in the logs.
-
-Optionally set `WARREN_PUBLIC_NODE_ADDR` to the host:port devices can reach (for
-example `WARREN_PUBLIC_NODE_ADDR=203.0.113.7:7000`) to also print a
-ready-to-paste `warren node run --join ...` command. When unset or empty, no join
-command is printed. This setting is also available as
-`warren hub --public-node-addr`.
-
-Empty enrollment tokens saved by older versions are removed when the hub starts;
-devices that already joined keep working.
-
-## Good to know
+### Good to know
 
 - **What is proxied:** HTTP CONNECT, SOCKS5, and plain HTTP, auto-detected on one
-  port. HTTPS over CONNECT is end to end: the target sees the device's IP, the hub
-  only relays encrypted bytes, and the device resolves DNS (no DNS leak). It is
-  per-app, not whole-machine, so only what you point at the proxy uses it.
-- **UDP, too.** SOCKS5 UDP ASSOCIATE is supported, so UDP datagrams (DNS, QUIC /
-  HTTP3, and WebRTC media) egress through a device as well. The relay shares the
-  proxy's host:port on UDP, so a client points at the same address. Caveats: the
-  client must actually route its UDP through the proxy (native SOCKS5-UDP apps or
-  a system tun2socks do; browsers bypass SOCKS for WebRTC by default, the usual
-  "WebRTC leak"); egress targets may be IPv4 or IPv6; one association per client IP.
-- **How a device is chosen:** round-robin across the pool, biased toward devices
-  that are healthy, least-loaded, and recently succeeded on the target host. A
-  device that fails three dials in a row is skipped until it recovers. `user+name`
-  overrides this and pins one named device.
-- **Failover:** the hub tries the freshest device first and retries another if one
-  fails. If no device can serve, it errors out; it never quietly falls back to
-  your real IP. (A pinned `user+name` request fails rather than using a different
-  device.)
+  port. HTTPS over CONNECT is end to end: the target sees the exit's IP, the hub
+  relays encrypted bytes, and the device resolves DNS (no DNS leak).
+- **UDP, too.** SOCKS5 UDP ASSOCIATE egresses UDP datagrams (DNS, QUIC/HTTP3,
+  WebRTC media) through devices. The relay shares the proxy's host:port on UDP.
+  Caveats: the client must route UDP through the proxy (native SOCKS5-UDP apps or
+  tun2socks do; browsers bypass SOCKS for WebRTC by default, the usual "WebRTC
+  leak"); one association per client IP; UDP is not supported through external
+  proxies.
+- **How an exit is chosen:** round-robin across the pool, biased toward healthy,
+  low-latency exits. An exit that fails three dials in a row is skipped until it
+  recovers. Routing suffixes override this.
+- **Failover:** the hub tries the best exit first and retries another if one
+  fails. If no exit can serve, it errors out; it never quietly falls back to your
+  real IP. A pinned `user+name` request fails rather than using a different exit.
 
-## Commands
+### Prometheus metrics
 
-One binary, three subcommands. Run any with `--help` for the full list.
-
-**`warren hub`** runs the control plane and the client-facing proxy.
-
-| flag | default | what it does |
-|------|---------|--------------|
-| `--listen` | `0.0.0.0:7000` | address devices dial in on (one multiplexed link) |
-| `--proxy-listen` | `0.0.0.0:8000` | address apps send proxy traffic to |
-| `--public-node-addr` | none | the address devices reach the hub on; set it so the printed/dashboard join code is complete |
-| `--enroll-token` | auto | join secret; if omitted and none exists, one is generated and printed |
-| `--proxy-user` / `--proxy-pass` | auto | a proxy login; if omitted and none exists, one is generated and printed |
-| `--admin-listen` / `--admin-token` | off | serve the dashboard; log in with any username + the token |
-| `--no-tls` | off | turn TLS OFF (plaintext); only for localhost or a tailnet |
-| `--tls-cert-dir` | next to `--db` | where the TLS cert lives (so the fingerprint is stable) |
-| `--db` | `warren.db` | SQLite file (tokens + proxy users + device keys) |
-| `--public-proxy-addr` | none | proxy address shown in the dashboard's commands |
-
-Most of these also read an env var (`WARREN_ENROLL_TOKEN`, `WARREN_PROXY_USER`,
-`WARREN_PROXY_PASS`, `WARREN_ADMIN_LISTEN`, `WARREN_ADMIN_TOKEN`, `WARREN_DB`,
-`WARREN_TLS_CERT_DIR`, `WARREN_PUBLIC_NODE_ADDR`, `WARREN_PUBLIC_PROXY_ADDR`),
-which is how the container image is configured. An empty or blank value counts as
-unset. `--listen`, `--proxy-listen`, and `--no-tls` are flags only.
-
-**`warren node run --join <code>`** runs the agent on a device. The join code (from
-the hub's startup output or the dashboard) fills in everything below; or pass the
-flags yourself.
-
-| flag | what it does |
-|------|--------------|
-| `--join` | one-paste join code; fills in hub address, token, TLS, and fingerprint |
-| `--hub HOST:7000` | the hub address, if you are not using `--join` |
-| `--token` | join automatically (Mode B); omit to wait for dashboard approval (Mode A) |
-| `--name` | the device's name in the pool (defaults to its hostname); this is the name used in `user+name`, and must be unique (a second device claiming a name already in use is rejected) |
-| `--tls` `--hub-fingerprint FP` | use TLS and pin the hub (carried by `--join`) |
-| `--insecure` | with `--tls`, skip fingerprint pinning. Dev only; do not use against a real hub |
-| `--key-file` | where the device keeps its identity key (default `~/.warren/node.key`) |
-| `--auto-update` | when the hub reports a newer version, re-run the installer to upgrade this node (Unix only; off by default, a notice is logged instead) |
-
-**`warren node install ...`** takes the same flags as `node run` and registers a
-boot service (systemd / launchd / Windows task) so the device rejoins on reboot.
-**`warren node uninstall`** does a clean removal: stops the service, deletes the
-key, removes the binary.
-
-**`warren enroll --name device`** (on the hub) mints a fresh enrollment token and
-prints it. Use it to rotate: mint a new one, hand it out, then delete the old
-token in the dashboard.
+The dashboard exposes Prometheus metrics at `/metrics` (HTTP Basic, any username +
+the admin token). Metrics include nodes online, bytes per node and per user, dial
+counts, and active UDP associations, for Grafana or alerting.
 
 ## Build from source
 
 ```bash
-# needs rustup, stable >= 1.88; binary lands at target/release/warren
+# needs rustup, stable >= 1.89; binary lands at target/release/warren
 cargo build --release
 # unit + end-to-end tests
 cargo test

@@ -27,7 +27,11 @@ impl Identity {
                 signing: SigningKey::from_bytes(&arr),
             })
         } else {
-            let signing = SigningKey::generate(&mut rand::rngs::OsRng);
+            // A signing key is just 32 random bytes; seeding it from the OS RNG
+            // directly keeps us independent of ed25519-dalek's rand_core version.
+            let mut seed = [0u8; 32];
+            rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut seed);
+            let signing = SigningKey::from_bytes(&seed);
             if let Some(dir) = std::path::Path::new(path).parent() {
                 std::fs::create_dir_all(dir).ok();
             }

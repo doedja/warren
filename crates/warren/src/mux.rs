@@ -54,6 +54,21 @@ impl InFlightGuard {
         c.fetch_add(1, Ordering::Relaxed);
         InFlightGuard(c)
     }
+
+    /// Atomically reserve a slot without exceeding `limit` under concurrent dials.
+    pub fn try_new(c: Arc<AtomicU32>, limit: u32) -> Option<Self> {
+        let mut current = c.load(Ordering::Relaxed);
+        loop {
+            if current >= limit {
+                return None;
+            }
+            match c.compare_exchange_weak(current, current + 1, Ordering::AcqRel, Ordering::Relaxed)
+            {
+                Ok(_) => return Some(InFlightGuard(c)),
+                Err(actual) => current = actual,
+            }
+        }
+    }
 }
 impl Drop for InFlightGuard {
     fn drop(&mut self) {

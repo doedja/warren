@@ -13,5 +13,5 @@ COPY --from=build /src/target/release/warren /usr/local/bin/warren
 # Volume holds the TLS cert and the SQLite state file.
 VOLUME ["/data"]
 ENTRYPOINT ["warren"]
-CMD ["hub", "--tls", "--tls-cert-dir", "/data", "--db", "/data/warren.db", \
-     "--listen", "0.0.0.0:7000", "--proxy-listen", "0.0.0.0:8000", "--admin-listen", "0.0.0.0:9000"]
+CMD ["hub", "--tls-cert-dir", "/data", "--db", "/data/warren.db", \
+     "--listen", "0.0.0.0:7000", "--proxy-listen", "0.0.0.0:8000"]
