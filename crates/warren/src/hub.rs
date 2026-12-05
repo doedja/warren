@@ -12,7 +12,7 @@
 
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
-use std::sync::atomic::{AtomicI64, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Instant;
 use std::{future::Future, pin::Pin};
@@ -80,6 +80,9 @@ const HOST_FAIL_CAP: usize = 256;
 const SESSION_TTL: Duration = Duration::from_secs(600);
 /// Cap on tracked sessions before expired ones are swept.
 const SESSION_CAP: usize = 10_000;
+/// Cap on cached exit-IP geo lookups so rotating residential IPs cannot grow
+/// hub memory without bound.
+const GEO_CACHE_CAP: usize = 10_000;
 
 /// Bound on enrollment (control stream open + Hello) so a peer that finishes TLS
 /// then stalls cannot pin a connection + driver task indefinitely.
@@ -381,8 +384,13 @@ struct Hub {
     probe: ProbeFn,
     probe_target: ProbeTarget,
     geo_lookup: GeoLookupFn,
-    geo_cache: Mutex<HashMap<String, GeoLocation>>,
+    /// Exit-IP -> (country/city, last access), capped at [`GEO_CACHE_CAP`].
+    geo_cache: Mutex<HashMap<String, (GeoLocation, Instant)>>,
     probe_slots: Arc<tokio::sync::Semaphore>,
+    /// Serializes background probe tasks waiting for a `probe_slots` permit so
+    /// a bulk import puts at most one background waiter ahead of an interactive
+    /// `probe_one` in the FIFO semaphore queue.
+    bg_probe_gate: Mutex<()>,
     /// conn_id -> (expected data-conn nonce, waker for the client). The nonce
     /// authenticates the data connection: only the node we sent the Dial to
     /// knows it, so a guessed conn_id alone cannot hijack the splice. The waker
@@ -436,6 +444,10 @@ struct UpstreamRuntime {
     probe_fails: AtomicU32,
     next_probe_at: AtomicI64,
     probe_lock: Arc<Mutex<()>>,
+    /// True while a background probe task is already queued or running for this
+    /// upstream, preventing duplicate background tasks without holding
+    /// `probe_lock` while waiting for a `probe_slots` permit.
+    probe_queued: Arc<AtomicBool>,
     generation: AtomicU64,
     fails: Arc<AtomicU32>,
     last_fail: Arc<AtomicI64>,
@@ -462,6 +474,7 @@ impl UpstreamRuntime {
             probe_fails: AtomicU32::new(0),
             next_probe_at: AtomicI64::new(0),
             probe_lock: Arc::new(Mutex::new(())),
+            probe_queued: Arc::new(AtomicBool::new(false)),
             generation: AtomicU64::new(0),
             fails: Arc::new(AtomicU32::new(0)),
             last_fail: Arc::new(AtomicI64::new(0)),
@@ -541,6 +554,47 @@ fn upstream_snap(
     }
 }
 
+/// RAII guard for [`UpstreamRuntime::probe_queued`], ensuring cancellation or
+/// early returns never leave an upstream stuck un-probeable.
+struct ProbeQueueGuard(Arc<AtomicBool>);
+
+impl ProbeQueueGuard {
+    fn try_acquire(flag: &Arc<AtomicBool>) -> Option<Self> {
+        flag.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .ok()
+            .map(|_| Self(flag.clone()))
+    }
+}
+
+impl Drop for ProbeQueueGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+/// Insert an exit-IP geo entry, evicting oldest-used entries first so the cache
+/// stays bounded at `cap` (same oldest-first policy as sticky sessions).
+fn insert_geo_cache(
+    cache: &mut HashMap<String, (GeoLocation, Instant)>,
+    ip: String,
+    geo: GeoLocation,
+    cap: usize,
+) {
+    let now = Instant::now();
+    if !cache.contains_key(&ip) && cache.len() >= cap {
+        let mut by_age: Vec<(String, Instant)> = cache
+            .iter()
+            .map(|(k, (_, seen))| (k.clone(), *seen))
+            .collect();
+        by_age.sort_by_key(|(_, seen)| *seen);
+        let evict = cache.len() - cap + 1;
+        for (k, _) in by_age.iter().take(evict) {
+            cache.remove(k);
+        }
+    }
+    cache.insert(ip, (geo, now));
+}
+
 impl Hub {
     fn next_conn_id(&self) -> u64 {
         self.conn_seq.fetch_add(1, Ordering::Relaxed)
@@ -553,7 +607,13 @@ impl Hub {
         if info.country.is_some() && info.city.is_some() {
             return;
         }
-        let cached = self.geo_cache.lock().await.get(ip).cloned();
+        let cached = {
+            let mut cache = self.geo_cache.lock().await;
+            cache.get_mut(ip).map(|(geo, seen)| {
+                *seen = Instant::now();
+                geo.clone()
+            })
+        };
         let geo = match cached {
             Some(geo) => Some(geo),
             None => {
@@ -564,10 +624,13 @@ impl Hub {
                 .await
                 .ok()
                 .flatten();
-                self.geo_cache
-                    .lock()
-                    .await
-                    .insert(ip.to_string(), geo.clone().unwrap_or_default());
+                let mut cache = self.geo_cache.lock().await;
+                insert_geo_cache(
+                    &mut cache,
+                    ip.to_string(),
+                    geo.clone().unwrap_or_default(),
+                    GEO_CACHE_CAP,
+                );
                 geo
             }
         };
@@ -590,6 +653,14 @@ impl Hub {
         self.apply_probe_result(&runtime, generation, result).await;
     }
 
+    /// Apply a finished probe's outcome to `runtime` if it is still the live
+    /// entry at the same generation and remains enabled.
+    ///
+    /// A `pending` upstream has never passed a probe, so there is no healthy
+    /// state to protect from flapping — its first failure marks it `down`
+    /// immediately so Prune can clear dead imports right away. A previously
+    /// healthy or degraded upstream still requires `UNHEALTHY_AT` (3)
+    /// consecutive probe failures before transitioning to `down`.
     async fn apply_probe_result(
         &self,
         runtime: &Arc<UpstreamRuntime>,
@@ -643,8 +714,9 @@ impl Hub {
                     .next_probe_at
                     .store(unix_now() + retry_minutes * 60, Ordering::Relaxed);
                 *runtime.last_error.lock().unwrap() = Some(error);
-                if failures >= UNHEALTHY_AT {
-                    *runtime.status.lock().unwrap() = "down".to_string();
+                let mut status = runtime.status.lock().unwrap();
+                if *status == "pending" || failures >= UNHEALTHY_AT {
+                    *status = "down".to_string();
                 }
             }
         }
@@ -657,9 +729,15 @@ impl Hub {
             .unwrap_or(false)
     }
 
+    /// Synchronize in-memory upstream runtimes with SQLite while preserving
+    /// live counters and probe state for unchanged rows.
+    ///
+    /// Acquires `self.upstreams` before reading SQLite so a concurrent reload
+    /// (such as the 30 s refresh timer) cannot apply an older DB snapshot after
+    /// a newer mutation has already committed and reloaded.
     async fn reload_upstreams(&self) -> Result<()> {
-        let rows = self.store.list_upstreams()?;
         let mut current = self.upstreams.lock().await;
+        let rows = self.store.list_upstreams()?;
         let mut seen = std::collections::HashSet::new();
         for stored in rows {
             let id = stored.id;
@@ -688,13 +766,23 @@ impl Hub {
         Ok(())
     }
 
+    /// Re-verify that `runtime` is still the live entry in `self.upstreams` and
+    /// enabled before dialing, so queued probes for deleted or pruned upstreams
+    /// never open network connections.
     async fn execute_probe(
         &self,
         runtime: &Arc<UpstreamRuntime>,
         deadline: tokio::time::Instant,
     ) -> Result<ProbeOk, String> {
         let (spec, generation) = {
+            let current = self.upstreams.lock().await;
             let stored = runtime.stored.lock().unwrap();
+            if !current
+                .get(&stored.id)
+                .is_some_and(|entry| Arc::ptr_eq(entry, runtime))
+            {
+                return Err("upstream was removed".to_string());
+            }
             if !stored.enabled {
                 return Err("upstream is disabled".to_string());
             }
@@ -714,16 +802,20 @@ impl Hub {
         result
     }
 
+    /// Interactive single-upstream probe (used by `/api/upstreams/:id/test` and
+    /// `/api/test-route`). Acquires `probe_slots` before `probe_lock` (matching
+    /// background probes' lock order and bypassing `bg_probe_gate`) so it is
+    /// not starved behind a bulk import.
     async fn probe_one(&self, runtime: &Arc<UpstreamRuntime>) -> Result<ProbeOk, String> {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
-        let (_running, _slot) = tokio::time::timeout_at(deadline, async {
-            let running = runtime.probe_lock.lock().await;
+        let (_slot, _running) = tokio::time::timeout_at(deadline, async {
             let slot = self
                 .probe_slots
                 .acquire()
                 .await
                 .map_err(|error| error.to_string())?;
-            Ok::<_, String>((running, slot))
+            let running = runtime.probe_lock.lock().await;
+            Ok::<_, String>((slot, running))
         })
         .await
         .map_err(|_| "probe timed out".to_string())??;
@@ -744,16 +836,33 @@ impl Hub {
             {
                 continue;
             }
-            let Ok(running) = runtime.probe_lock.clone().try_lock_owned() else {
+            // Deduplicate queued background tasks via `probe_queued` rather than
+            // holding `probe_lock` across the `probe_slots` wait, so interactive
+            // `probe_one` calls on queued upstreams are never blocked on it.
+            let Some(queued) = ProbeQueueGuard::try_acquire(&runtime.probe_queued) else {
                 continue;
             };
             let hub = self.clone();
             started += 1;
             tokio::spawn(async move {
-                let _running = running;
-                let Ok(_slot) = hub.probe_slots.acquire().await else {
+                let _queued = queued;
+                let slot = {
+                    let _gate = hub.bg_probe_gate.lock().await;
+                    let Ok(slot) = hub.probe_slots.acquire().await else {
+                        return;
+                    };
+                    slot
+                };
+                let _slot = slot;
+                // Acquire `probe_lock` only after holding a slot (same order as
+                // `probe_one`); if an interactive probe is already running for
+                // this upstream, let it own the result instead of queuing.
+                let Ok(_running) = runtime.probe_lock.try_lock() else {
                     return;
                 };
+                if !force && runtime.next_probe_at.load(Ordering::Relaxed) > unix_now() {
+                    return;
+                }
                 let _ = hub
                     .execute_probe(
                         &runtime,
@@ -773,17 +882,17 @@ impl Hub {
                     runtime.dial_total.fetch_add(1, Ordering::Relaxed);
                     if ok {
                         runtime.dial_ok.fetch_add(1, Ordering::Relaxed);
+                        // Hold a single status guard across check-and-write so a
+                        // concurrent `disabled`/`down` transition cannot be clobbered.
+                        let mut status = runtime.status.lock().unwrap();
                         if runtime.probe_fails.load(Ordering::Relaxed) == 0
-                            && matches!(
-                                runtime.status.lock().unwrap().as_str(),
-                                "healthy" | "degraded"
-                            )
+                            && matches!(status.as_str(), "healthy" | "degraded")
                         {
-                            *runtime.status.lock().unwrap() = "healthy".to_string();
+                            *status = "healthy".to_string();
                         }
                     } else {
                         *runtime.last_error.lock().unwrap() = reason.map(str::to_string);
-                        let status = runtime.status.lock().unwrap().clone();
+                        let mut status = runtime.status.lock().unwrap();
                         if matches!(status.as_str(), "healthy" | "degraded")
                             && effective_fails(
                                 runtime.fails.load(Ordering::Relaxed),
@@ -791,7 +900,7 @@ impl Hub {
                                 unix_now(),
                             ) >= UNHEALTHY_AT
                         {
-                            *runtime.status.lock().unwrap() = "degraded".to_string();
+                            *status = "degraded".to_string();
                         }
                     }
                 }
@@ -945,13 +1054,33 @@ impl Hub {
         exits
     }
 
+    /// Resolve eligible exits for a client route.
+    ///
+    /// Source-of-truth open-relay guard: external proxies are never returned
+    /// when proxy authentication is off (no proxy users in the store, or a
+    /// store read error), including explicit `+name` pins.
     async fn route_exits(&self, route: Route) -> (Vec<ExitSnap>, Option<String>) {
+        let allow_upstreams = self.store.auth_required().unwrap_or(false);
+        self.route_exits_with_policy(route, allow_upstreams).await
+    }
+
+    async fn route_exits_with_policy(
+        &self,
+        route: Route,
+        allow_upstreams: bool,
+    ) -> (Vec<ExitSnap>, Option<String>) {
+        let filter = |mut exits: Vec<ExitSnap>| {
+            if !allow_upstreams {
+                exits.retain(|exit| !matches!(exit.id, ExitId::Upstream(_)));
+            }
+            exits
+        };
         match route {
-            Route::Device(name) => (self.snapshot_named(&name).await, None),
-            Route::Region(country) => (self.snapshot_region(&country).await, None),
-            Route::Group(group) => (self.snapshot_group(&group).await, None),
+            Route::Device(name) => (filter(self.snapshot_named(&name).await), None),
+            Route::Region(country) => (filter(self.snapshot_region(&country).await), None),
+            Route::Group(group) => (filter(self.snapshot_group(&group).await), None),
             Route::Session(key) => {
-                let pool = self.snapshot().await;
+                let pool = filter(self.snapshot().await);
                 let sticky = self.session_node(&key).await;
                 let exits = match sticky {
                     Some(name)
@@ -967,10 +1096,9 @@ impl Hub {
                 };
                 (exits, Some(key))
             }
-            Route::Pool => (self.snapshot().await, None),
+            Route::Pool => (filter(self.snapshot().await), None),
             Route::ExitType(external) => (
-                self.snapshot()
-                    .await
+                filter(self.snapshot().await)
                     .into_iter()
                     .filter(|exit| matches!(exit.id, ExitId::Upstream(_)) == external)
                     .collect(),
@@ -1525,22 +1653,6 @@ pub async fn run(mut args: HubArgs) -> Result<()> {
         store.set_setting("public_proxy_addr", addr)?;
     }
 
-    // Start proxy file watcher if configured
-    if let Some(proxy_file) = args.proxy_file.clone() {
-        let db_path = args.db.clone();
-        tokio::spawn(async move {
-            if let Err(e) = crate::proxy_cli::spawn_proxy_file_watch(
-                db_path,
-                proxy_file,
-                crate::upstream::Scheme::Http,
-            )
-            .await
-            {
-                tracing::error!(error = %e, "proxy file watcher failed");
-            }
-        });
-    }
-
     // The token printed at startup: the one supplied, else one already stored.
     let enroll_token = match args.enroll_token.take() {
         Some(tok) => {
@@ -1569,6 +1681,24 @@ pub async fn run(mut args: HubArgs) -> Result<()> {
             printed_login = Some((u, p));
         }
         _ => {}
+    }
+
+    // Start proxy file watcher AFTER seeding the proxy login above so a fresh
+    // zero-flag or --proxy-user/--proxy-pass hub has a user in SQLite before
+    // the initial import checks the open-relay guard.
+    if let Some(proxy_file) = args.proxy_file.clone() {
+        let db_path = args.db.clone();
+        tokio::spawn(async move {
+            if let Err(e) = crate::proxy_cli::spawn_proxy_file_watch(
+                db_path,
+                proxy_file,
+                crate::upstream::Scheme::Http,
+            )
+            .await
+            {
+                tracing::error!(error = %e, "proxy file watcher failed");
+            }
+        });
     }
 
     // Dashboard on by default: generate and persist admin token if not provided.
@@ -1713,6 +1843,7 @@ pub async fn run_with_listeners(
             .unwrap_or_else(|| Arc::new(|ip| Box::pin(async move { geo_lookup_real(&ip).await }))),
         geo_cache: Mutex::new(HashMap::new()),
         probe_slots: Arc::new(tokio::sync::Semaphore::new(8)),
+        bg_probe_gate: Mutex::new(()),
         pending: Mutex::new(HashMap::new()),
         rr: AtomicUsize::new(0),
         conn_seq: AtomicU64::new(1),
@@ -2488,7 +2619,11 @@ async fn handle_client(mut client: TcpStream, hub: Arc<Hub>) -> Result<()> {
     let route = std::mem::take(&mut *route_cell.lock().unwrap());
     let base_user = std::mem::take(&mut *user_cell.lock().unwrap());
     // Resolve both exit kinds together, then apply selector-specific eligibility.
-    let (mut exits, session_key) = hub.route_exits(route).await;
+    // An unauthenticated client (`!need_auth`) must never reach external proxies
+    // even if a proxy user was added mid-handshake; likewise re-check the store
+    // so a concurrent user deletion cannot open a relay.
+    let allow_upstreams = need_auth && hub.store.auth_required().unwrap_or(false);
+    let (mut exits, session_key) = hub.route_exits_with_policy(route, allow_upstreams).await;
     if exits.is_empty() {
         reject(&mut client, &mode).await?;
         return Ok(());
@@ -2954,7 +3089,7 @@ struct UpstreamInfo {
     country: Option<String>,
     city: Option<String>,
     latency_ms: Option<u32>,
-    last_checked: i64,
+    last_checked: Option<i64>,
     last_error: Option<String>,
     active: u32,
     dials: u64,
@@ -3241,18 +3376,17 @@ fn proxy_address(hub: &Hub) -> Option<String> {
 }
 
 fn upstream_info(
-    hub: &Hub,
     runtime: &UpstreamRuntime,
     stored: crate::store::StoredUpstream,
+    proxy_url: Option<&str>,
+    creds: Option<(&str, &str)>,
 ) -> UpstreamInfo {
     let status = upstream_routing_status(runtime);
     let exit = runtime.exit.lock().unwrap().clone();
     let total = runtime.dial_total.load(Ordering::Relaxed);
     let ok = runtime.dial_ok.load(Ordering::Relaxed);
-    let url = proxy_address(hub).map(|address| match hub.store.first_user().ok().flatten() {
-        Some((user, pass)) => format!("http://{user}+{}:{pass}@{address}", stored.name),
-        None => format!("http://+{}@{address}", stored.name),
-    });
+    let url = proxy_url.map(|address| proxy_pin_url(creds, &stored.name, address));
+    let last_checked = runtime.last_checked.load(Ordering::Relaxed);
     UpstreamInfo {
         id: stored.id,
         name: stored.name,
@@ -3268,7 +3402,7 @@ fn upstream_info(
         country: exit.country,
         city: exit.city,
         latency_ms: exit.latency_ms,
-        last_checked: runtime.last_checked.load(Ordering::Relaxed),
+        last_checked: (last_checked > 0).then_some(last_checked),
         last_error: runtime.last_error.lock().unwrap().clone(),
         active: runtime.in_flight.load(Ordering::Relaxed),
         dials: total,
@@ -3287,15 +3421,23 @@ async fn api_upstreams(
         return Err(StatusCode::UNAUTHORIZED);
     }
     ctx.hub.reload_upstreams().await.map_err(ise)?;
+    // Hoist address + first-user SQLite lookup before locking `upstreams` so
+    // polling never runs N synchronous DB queries under the map lock.
+    let proxy_url = proxy_address(&ctx.hub);
+    let creds = ctx.hub.store.first_user().ok().flatten();
+    let cred_ref = creds.as_ref().map(|(u, p)| (u.as_str(), p.as_str()));
     let runtimes = ctx.hub.upstreams.lock().await;
-    let mut rows = Vec::new();
+    let mut rows = Vec::with_capacity(runtimes.len());
     for runtime in runtimes.values() {
         rows.push(upstream_info(
-            &ctx.hub,
             runtime,
             runtime.stored.lock().unwrap().clone(),
+            proxy_url.as_deref(),
+            cred_ref,
         ));
     }
+    drop(runtimes);
+    rows.sort_by_key(|row| row.id);
     Ok(Json(serde_json::json!({"upstreams": rows})))
 }
 
@@ -3305,6 +3447,9 @@ async fn api_import_upstreams(
     Json(req): Json<ImportReq>,
 ) -> Result<Json<ImportResponse>, StatusCode> {
     admin_mutate_ok(&headers, &ctx.token)?;
+    if !ctx.hub.store.auth_required().map_err(ise)? {
+        return Err(StatusCode::CONFLICT);
+    }
     if req.text.len() > 256 * 1024 || req.text.lines().count() > 2000 {
         return Err(StatusCode::PAYLOAD_TOO_LARGE);
     }
@@ -3424,7 +3569,13 @@ async fn api_import_upstreams(
             .iter()
             .map(|(_, name, spec, group)| (name.clone(), spec.clone(), group.clone()))
             .collect();
-        let outcomes = ctx.hub.store.add_upstreams(&rows).map_err(ise)?;
+        let outcomes = match ctx.hub.store.add_upstreams(&rows) {
+            Ok(outcomes) => outcomes,
+            Err(error) if error.to_string().contains(crate::store::NO_PROXY_USERS_ERR) => {
+                return Err(StatusCode::CONFLICT);
+            }
+            Err(error) => return Err(ise(error)),
+        };
         for ((index, _, spec, _), outcome) in batch.into_iter().zip(outcomes) {
             let result = &mut results[index];
             match outcome {
@@ -3519,8 +3670,15 @@ async fn api_patch_upstream(
         .get(&id)
         .cloned()
         .ok_or(StatusCode::NOT_FOUND)?;
+    let proxy_url = proxy_address(&ctx.hub);
+    let creds = ctx.hub.store.first_user().ok().flatten();
     let stored = runtime.stored.lock().unwrap().clone();
-    Ok(Json(upstream_info(&ctx.hub, &runtime, stored)))
+    Ok(Json(upstream_info(
+        &runtime,
+        stored,
+        proxy_url.as_deref(),
+        creds.as_ref().map(|(u, p)| (u.as_str(), p.as_str())),
+    )))
 }
 
 async fn api_test_upstream(
@@ -3539,8 +3697,15 @@ async fn api_test_upstream(
         .cloned()
         .ok_or(StatusCode::NOT_FOUND)?;
     let _ = ctx.hub.probe_one(&runtime).await;
+    let proxy_url = proxy_address(&ctx.hub);
+    let creds = ctx.hub.store.first_user().ok().flatten();
     let stored = runtime.stored.lock().unwrap().clone();
-    Ok(Json(upstream_info(&ctx.hub, &runtime, stored)))
+    Ok(Json(upstream_info(
+        &runtime,
+        stored,
+        proxy_url.as_deref(),
+        creds.as_ref().map(|(u, p)| (u.as_str(), p.as_str())),
+    )))
 }
 
 async fn api_test_upstreams(
@@ -3558,16 +3723,17 @@ async fn api_prune_upstreams(
     headers: HeaderMap,
 ) -> Result<Json<serde_json::Value>, StatusCode> {
     admin_mutate_ok(&headers, &ctx.token)?;
-    let ids: Vec<i64> = ctx
-        .hub
-        .upstreams
-        .lock()
-        .await
+    // Hold `upstreams` across status selection, SQLite deletion, and map
+    // eviction so an in-flight probe recovery or reload cannot race with prune.
+    let mut current = ctx.hub.upstreams.lock().await;
+    let ids: Vec<i64> = current
         .iter()
         .filter_map(|(id, runtime)| (*runtime.status.lock().unwrap() == "down").then_some(*id))
         .collect();
     let removed = ctx.hub.store.prune_upstreams(&ids).map_err(ise)?;
-    ctx.hub.reload_upstreams().await.map_err(ise)?;
+    for id in &ids {
+        current.remove(id);
+    }
     Ok(Json(serde_json::json!({"removed": removed})))
 }
 
@@ -3648,6 +3814,7 @@ async fn api_pool(
     drop(stats);
     drop(bytes);
     drop(nodes);
+    let mut upstream_exits: Vec<(i64, PoolExit)> = Vec::new();
     for runtime in ctx.hub.upstreams.lock().await.values() {
         let stored = runtime.stored.lock().unwrap().clone();
         let report = runtime.exit.lock().unwrap().clone();
@@ -3660,45 +3827,52 @@ async fn api_pool(
         } else {
             status
         };
-        exits.push(PoolExit {
-            id: format!("up:{}", stored.id),
-            kind: "external".into(),
-            name: stored.name.clone(),
-            protocol: stored.spec.scheme.to_string(),
-            group: stored.group.clone(),
-            status,
-            enabled: stored.enabled,
-            ip: report.exit_ip,
-            country: report.country,
-            city: report.city,
-            latency_ms: report.latency_ms,
-            success_rate: {
-                let total = runtime.dial_total.load(Ordering::Relaxed);
-                (total > 0)
-                    .then(|| runtime.dial_ok.load(Ordering::Relaxed) as f64 * 100.0 / total as f64)
+        let id = stored.id;
+        upstream_exits.push((
+            id,
+            PoolExit {
+                id: format!("up:{id}"),
+                kind: "external".into(),
+                name: stored.name.clone(),
+                protocol: stored.spec.scheme.to_string(),
+                group: stored.group.clone(),
+                status,
+                enabled: stored.enabled,
+                ip: report.exit_ip,
+                country: report.country,
+                city: report.city,
+                latency_ms: report.latency_ms,
+                success_rate: {
+                    let total = runtime.dial_total.load(Ordering::Relaxed);
+                    (total > 0).then(|| {
+                        runtime.dial_ok.load(Ordering::Relaxed) as f64 * 100.0 / total as f64
+                    })
+                },
+                dials: runtime.dial_total.load(Ordering::Relaxed),
+                fails: effective_fails(
+                    runtime.fails.load(Ordering::Relaxed),
+                    runtime.last_fail.load(Ordering::Relaxed),
+                    unix_now(),
+                ),
+                last_error: runtime.last_error.lock().unwrap().clone(),
+                bytes: runtime.bytes.load(Ordering::Relaxed),
+                active: runtime.in_flight.load(Ordering::Relaxed),
+                since: None,
+                version: None,
+                endpoint: Some(endpoint.to_url(true)),
+                url: proxy_url.as_deref().map(|proxy| {
+                    proxy_pin_url(
+                        creds.as_ref().map(|(u, p)| (u.as_str(), p.as_str())),
+                        &stored.name,
+                        proxy,
+                    )
+                }),
+                pubkey: None,
             },
-            dials: runtime.dial_total.load(Ordering::Relaxed),
-            fails: effective_fails(
-                runtime.fails.load(Ordering::Relaxed),
-                runtime.last_fail.load(Ordering::Relaxed),
-                unix_now(),
-            ),
-            last_error: runtime.last_error.lock().unwrap().clone(),
-            bytes: runtime.bytes.load(Ordering::Relaxed),
-            active: runtime.in_flight.load(Ordering::Relaxed),
-            since: None,
-            version: None,
-            endpoint: Some(endpoint.to_url(true)),
-            url: proxy_url.as_deref().map(|proxy| {
-                proxy_pin_url(
-                    creds.as_ref().map(|(u, p)| (u.as_str(), p.as_str())),
-                    &stored.name,
-                    proxy,
-                )
-            }),
-            pubkey: None,
-        });
+        ));
     }
+    upstream_exits.sort_by_key(|(id, _)| *id);
+    exits.extend(upstream_exits.into_iter().map(|(_, exit)| exit));
     Ok(Json(serde_json::json!({"exits": exits})))
 }
 
@@ -4323,6 +4497,7 @@ mod tests {
             geo_lookup: Arc::new(|_| Box::pin(async { None })),
             geo_cache: tokio::sync::Mutex::new(HashMap::new()),
             probe_slots: Arc::new(tokio::sync::Semaphore::new(8)),
+            bg_probe_gate: tokio::sync::Mutex::new(()),
             pending: tokio::sync::Mutex::new(HashMap::new()),
             rr: std::sync::atomic::AtomicUsize::new(0),
             conn_seq: std::sync::atomic::AtomicU64::new(1),
@@ -4732,6 +4907,7 @@ mod tests {
     #[tokio::test]
     async fn upstream_import_validates_limits_redacts_and_deduplicates_by_identity() {
         let store = Arc::new(crate::store::Store::open(":memory:").unwrap());
+        store.add_user("u", "p").unwrap();
         store
             .approve_node("key", "http-proxy-example-8080")
             .unwrap();
@@ -4814,6 +4990,7 @@ mod tests {
     #[tokio::test]
     async fn upstream_route_test_honors_pins_sticky_failover_and_open_user_selectors() {
         let store = Arc::new(crate::store::Store::open(":memory:").unwrap());
+        store.add_user("u", "p").unwrap();
         let dead = add_test_upstream(&store, "dead", 8080);
         let live = add_test_upstream(&store, "live", 8081);
         let hub = test_hub(
@@ -4847,13 +5024,13 @@ mod tests {
         hub.set_session("sticky", "dead").await;
         let address = start_admin(hub.clone()).await;
         for (username, expected_ok, expected_exit) in [
-            ("+dead", false, "dead"),
-            ("-session-sticky", false, "dead"),
-            ("", true, "live"),
-            ("-type-external", true, "live"),
-            ("-group-VENDOR", true, "live"),
-            ("-region-us", true, "live"),
-            ("-session-sticky", true, "live"),
+            ("u+dead", false, "dead"),
+            ("u-session-sticky", false, "dead"),
+            ("u", true, "live"),
+            ("u-type-external", true, "live"),
+            ("u-group-VENDOR", true, "live"),
+            ("u-region-us", true, "live"),
+            ("u-session-sticky", true, "live"),
         ] {
             let (status, _, body) = admin_request(
                 address,
@@ -4875,7 +5052,7 @@ mod tests {
             address,
             "POST",
             "/api/test-route",
-            r#"{"username":"-type-device"}"#,
+            r#"{"username":"u-type-device"}"#,
             true,
             true,
         )
@@ -4884,7 +5061,6 @@ mod tests {
             serde_json::from_str::<serde_json::Value>(&body).unwrap()["ok"],
             false
         );
-        store.add_user("u", "p").unwrap();
         assert_eq!(
             admin_request(
                 address,
@@ -4933,11 +5109,13 @@ mod tests {
     #[tokio::test]
     async fn upstream_probe_health_transitions_and_geo_cache() {
         let store = Arc::new(crate::store::Store::open(":memory:").unwrap());
+        store.add_user("u", "p").unwrap();
         let id = add_test_upstream(&store, "probe", 8080);
+        let dead_import = add_test_upstream(&store, "dead-import", 8081);
         let geo_calls = Arc::new(AtomicUsize::new(0));
         let hook_calls = geo_calls.clone();
         let mut hub = test_hub(
-            store,
+            store.clone(),
             Arc::new(|_| Box::pin(async { Err("unused".into()) })),
         );
         Arc::get_mut(&mut hub).unwrap().geo_lookup = Arc::new(move |ip| {
@@ -4949,9 +5127,26 @@ mod tests {
         });
         hub.reload_upstreams().await.unwrap();
         let runtime = hub.upstreams.lock().await[&id].clone();
+        let dead_runtime = hub.upstreams.lock().await[&dead_import].clone();
         assert_eq!(*runtime.status.lock().unwrap(), "pending");
         assert!(hub.snapshot().await.is_empty());
         assert_eq!(hub.snapshot_named("PROBE").await.len(), 1);
+
+        // A `pending` upstream has never been healthy, so a single failed probe
+        // marks it `down` immediately (letting Prune remove dead imports).
+        hub.record_probe(dead_import, Err("connection refused".into()))
+            .await;
+        assert_eq!(*dead_runtime.status.lock().unwrap(), "down");
+        assert_eq!(dead_runtime.probe_fails.load(Ordering::Relaxed), 1);
+        let address = start_admin(hub.clone()).await;
+        let (status, _, body) =
+            admin_request(address, "POST", "/api/upstreams/prune", "", true, true).await;
+        assert_eq!(status, 200);
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&body).unwrap()["removed"],
+            1
+        );
+        assert!(store.get_upstream(dead_import).unwrap().is_none());
 
         let probe = ProbeOk {
             exit_ip: Some("198.51.100.9".into()),
@@ -5035,6 +5230,7 @@ mod tests {
     #[tokio::test]
     async fn upstream_probes_obey_global_limit_force_tests_and_release_cancelled_slots() {
         let store = Arc::new(crate::store::Store::open(":memory:").unwrap());
+        store.add_user("u", "p").unwrap();
         let ids: Vec<_> = (0..12)
             .map(|index| add_test_upstream(&store, &format!("probe-{index}"), 8000 + index))
             .collect();
@@ -5191,6 +5387,7 @@ mod tests {
         );
         assert_eq!(started.elapsed(), std::time::Duration::from_secs(3));
         let store = Arc::new(crate::store::Store::open(":memory:").unwrap());
+        store.add_user("u", "p").unwrap();
         let id = add_test_upstream(&store, "slow-geo", 8080);
         let mut hub = test_hub(
             store,
@@ -5219,6 +5416,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn upstream_probe_timeout_updates_health_and_bounds_queue_wait() {
         let store = Arc::new(crate::store::Store::open(":memory:").unwrap());
+        store.add_user("u", "p").unwrap();
         let id = add_test_upstream(&store, "timeout", 8080);
         let hub = test_hub(store, Arc::new(|_| Box::pin(std::future::pending())));
         hub.reload_upstreams().await.unwrap();
@@ -5253,6 +5451,7 @@ mod tests {
         use crate::store::UpstreamUpdate;
         for mutation in ["edit", "disable", "delete"] {
             let store = Arc::new(crate::store::Store::open(":memory:").unwrap());
+            store.add_user("u", "p").unwrap();
             let id = add_test_upstream(&store, "edited", 8080);
             let gate = Arc::new(tokio::sync::Semaphore::new(0));
             let hook_gate = gate.clone();
@@ -5337,6 +5536,7 @@ mod tests {
         std::fs::create_dir(&directory).unwrap();
         let path = directory.join("warren.db");
         let store = Arc::new(crate::store::Store::open(path.to_str().unwrap()).unwrap());
+        store.add_user("u", "p").unwrap();
         let id = add_test_upstream(&store, "external", 8080);
         let hub = test_hub(
             store,
@@ -5494,6 +5694,461 @@ mod tests {
         store.add_upstream("test", &spec, None).unwrap();
         assert!(store.delete_user("u").is_err());
         assert!(store.check_user("u", "p").unwrap());
+    }
+
+    #[tokio::test]
+    async fn reload_upstreams_serializes_against_concurrent_delete() {
+        let store = Arc::new(crate::store::Store::open(":memory:").unwrap());
+        store.add_user("u", "p").unwrap();
+        let keep = add_test_upstream(&store, "keep", 8080);
+        let doomed = add_test_upstream(&store, "doomed", 8081);
+        let hub = test_hub(
+            store.clone(),
+            Arc::new(|_| Box::pin(async { Err("unused".into()) })),
+        );
+        hub.reload_upstreams().await.unwrap();
+
+        // Hold `upstreams` while a concurrent `reload_upstreams` starts. If
+        // `reload_upstreams` read SQLite before acquiring the lock, it would
+        // snapshot `doomed` and resurrect it after we delete it below.
+        let guard = hub.upstreams.lock().await;
+        let reload_hub = hub.clone();
+        let reload_task = tokio::spawn(async move { reload_hub.reload_upstreams().await });
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+        }
+        store.delete_upstream(doomed).unwrap();
+        let added = add_test_upstream(&store, "added", 8082);
+        drop(guard);
+
+        reload_task.await.unwrap().unwrap();
+        let map = hub.upstreams.lock().await;
+        assert!(map.contains_key(&keep));
+        assert!(
+            !map.contains_key(&doomed),
+            "stale reload must not resurrect a deleted upstream"
+        );
+        assert!(
+            map.contains_key(&added),
+            "reload must observe rows committed while waiting for the lock"
+        );
+    }
+
+    #[tokio::test]
+    async fn prune_upstreams_serializes_against_concurrent_probe_recovery() {
+        let store = Arc::new(crate::store::Store::open(":memory:").unwrap());
+        store.add_user("u", "p").unwrap();
+        let id = add_test_upstream(&store, "recovering", 8080);
+        let hub = test_hub(
+            store.clone(),
+            Arc::new(|_| Box::pin(async { Err("unused".into()) })),
+        );
+        hub.reload_upstreams().await.unwrap();
+        hub.record_probe(id, Err("initial failure".into())).await;
+        let runtime = hub.upstreams.lock().await[&id].clone();
+        assert_eq!(*runtime.status.lock().unwrap(), "down");
+
+        let address = start_admin(hub.clone()).await;
+        // Hold `upstreams` while `/api/upstreams/prune` arrives, flip the
+        // runtime back to healthy (simulating an in-flight probe recovery that
+        // won the lock first), then release. Prune must not delete it.
+        let guard = hub.upstreams.lock().await;
+        let prune_task = tokio::spawn(async move {
+            admin_request(address, "POST", "/api/upstreams/prune", "", true, true).await
+        });
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+        }
+        *runtime.status.lock().unwrap() = "healthy".to_string();
+        drop(guard);
+
+        let (status, _, body) = prune_task.await.unwrap();
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&body).unwrap()["removed"],
+            0
+        );
+        assert!(store.get_upstream(id).unwrap().is_some());
+        assert!(hub.upstreams.lock().await.contains_key(&id));
+    }
+
+    #[tokio::test]
+    async fn queued_probe_skips_deleted_upstream_after_acquiring_slot() {
+        let store = Arc::new(crate::store::Store::open(":memory:").unwrap());
+        store.add_user("u", "p").unwrap();
+        let mut ids = Vec::new();
+        for index in 0..10u16 {
+            ids.push(add_test_upstream(
+                &store,
+                &format!("queued-{index}"),
+                8100 + index,
+            ));
+        }
+        let probed_ports = Arc::new(Mutex::new(Vec::<u16>::new()));
+        let seen_ports = probed_ports.clone();
+        let gate = Arc::new(tokio::sync::Semaphore::new(0));
+        let hook_gate = gate.clone();
+        let hub = test_hub(
+            store.clone(),
+            Arc::new(move |spec| {
+                let seen_ports = seen_ports.clone();
+                let gate = hook_gate.clone();
+                Box::pin(async move {
+                    seen_ports.lock().unwrap().push(spec.port);
+                    gate.acquire().await.unwrap().forget();
+                    Ok(ProbeOk::default())
+                })
+            }),
+        );
+        hub.reload_upstreams().await.unwrap();
+        assert_eq!(hub.probe_due().await, 10);
+        for _ in 0..20 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(probed_ports.lock().unwrap().len(), 8);
+
+        // Pick one of the two still-queued upstreams (not yet dialed), delete
+        // it from SQLite and reload, then release the gate.
+        let dialed: std::collections::HashSet<u16> =
+            probed_ports.lock().unwrap().iter().copied().collect();
+        let (deleted_id, deleted_port) = ids
+            .iter()
+            .enumerate()
+            .find_map(|(idx, &id)| {
+                let port = 8100 + idx as u16;
+                (!dialed.contains(&port)).then_some((id, port))
+            })
+            .expect("two upstreams must still be queued");
+        store.delete_upstream(deleted_id).unwrap();
+        hub.reload_upstreams().await.unwrap();
+
+        gate.add_permits(10);
+        for _ in 0..40 {
+            tokio::task::yield_now().await;
+        }
+        let ports = probed_ports.lock().unwrap();
+        assert_eq!(ports.len(), 9, "deleted upstream must not be dialed");
+        assert!(!ports.contains(&deleted_port));
+    }
+
+    #[tokio::test]
+    async fn probe_one_is_not_starved_behind_bulk_import() {
+        let store = Arc::new(crate::store::Store::open(":memory:").unwrap());
+        store.add_user("u", "p").unwrap();
+        let mut ids = Vec::new();
+        for index in 0..20u16 {
+            ids.push(add_test_upstream(
+                &store,
+                &format!("bulk-{index}"),
+                8200 + index,
+            ));
+        }
+        let dialed_ports = Arc::new(Mutex::new(Vec::<u16>::new()));
+        let seen_ports = dialed_ports.clone();
+        let gate = Arc::new(tokio::sync::Semaphore::new(0));
+        let hook_gate = gate.clone();
+        let target_port = Arc::new(std::sync::atomic::AtomicU16::new(0));
+        let hook_target = target_port.clone();
+        let hub = test_hub(
+            store.clone(),
+            Arc::new(move |spec| {
+                let seen_ports = seen_ports.clone();
+                let gate = hook_gate.clone();
+                let hook_target = hook_target.clone();
+                Box::pin(async move {
+                    seen_ports.lock().unwrap().push(spec.port);
+                    if spec.port != hook_target.load(Ordering::Relaxed) {
+                        gate.acquire().await.unwrap().forget();
+                    }
+                    Ok(ProbeOk {
+                        exit_ip: Some("198.51.100.42".into()),
+                        ..ProbeOk::default()
+                    })
+                })
+            }),
+        );
+        hub.reload_upstreams().await.unwrap();
+        assert_eq!(hub.probe_due().await, 20);
+        for _ in 0..20 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(dialed_ports.lock().unwrap().len(), 8);
+
+        // Choose a queued upstream that has not started dialing yet.
+        let already_dialed: std::collections::HashSet<u16> =
+            dialed_ports.lock().unwrap().iter().copied().collect();
+        let (queued_id, queued_port) = ids
+            .iter()
+            .enumerate()
+            .find_map(|(idx, &id)| {
+                let port = 8200 + idx as u16;
+                (!already_dialed.contains(&port)).then_some((id, port))
+            })
+            .expect("queued upstream must exist");
+        target_port.store(queued_port, Ordering::Relaxed);
+        let queued_runtime = hub.upstreams.lock().await[&queued_id].clone();
+        assert!(
+            queued_runtime.probe_lock.try_lock().is_ok(),
+            "queued background probes must not hold probe_lock while waiting for probe_slots"
+        );
+
+        let interactive_hub = hub.clone();
+        let interactive_rt = queued_runtime.clone();
+        let interactive =
+            tokio::spawn(async move { interactive_hub.probe_one(&interactive_rt).await });
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+        }
+        // Releasing just 2 of the 8 running probes is enough for `probe_one` to
+        // run immediately (at most one background waiter sits ahead of it).
+        gate.add_permits(2);
+        let result = tokio::time::timeout(std::time::Duration::from_secs(2), interactive)
+            .await
+            .expect("interactive probe_one must not starve behind bulk queue")
+            .unwrap()
+            .unwrap();
+        assert_eq!(result.exit_ip.as_deref(), Some("198.51.100.42"));
+        assert!(
+            dialed_ports.lock().unwrap().len() <= 11,
+            "interactive probe jumped ahead of bulk queue"
+        );
+        gate.add_permits(20);
+    }
+
+    #[tokio::test]
+    async fn open_relay_guard_blocks_import_and_upstream_routing_without_users() {
+        let dir = std::env::temp_dir().join(format!("warren-open-relay-{}", rand::random::<u64>()));
+        std::fs::create_dir(&dir).unwrap();
+        let db_path = dir.join("warren.db");
+        let store = Arc::new(crate::store::Store::open(db_path.to_str().unwrap()).unwrap());
+        let hub = test_hub(
+            store.clone(),
+            Arc::new(|_| Box::pin(async { Ok(ProbeOk::default()) })),
+        );
+        let address = start_admin(hub.clone()).await;
+
+        // Without any proxy users, POST /api/upstreams/import must return 409.
+        for dry_run in [false, true] {
+            let body = serde_json::json!({"text": "http://127.0.0.1:8080", "dry_run": dry_run})
+                .to_string();
+            let (status, _, _) =
+                admin_request(address, "POST", "/api/upstreams/import", &body, true, true).await;
+            assert_eq!(status, 409, "dry_run={dry_run}");
+        }
+
+        // Simulate a legacy DB that already contains an upstream row with 0 proxy users.
+        rusqlite::Connection::open(&db_path)
+            .unwrap()
+            .execute(
+                "INSERT INTO upstreams (name, scheme, host, port, group_name, enabled, created)
+                 VALUES ('ext', 'http', '127.0.0.1', 8080, 'vendor', 1, 0)",
+                [],
+            )
+            .unwrap();
+        hub.reload_upstreams().await.unwrap();
+        let ext_id = store.list_upstreams().unwrap()[0].id;
+        hub.record_probe(
+            ext_id,
+            Ok(ProbeOk {
+                country: Some("United States".into()),
+                ..ProbeOk::default()
+            }),
+        )
+        .await;
+        let mut dev = entry("dev-1", 1);
+        dev.name = "dev".into();
+        hub.add_node(dev).await;
+
+        // Routing source of truth: no route may return the upstream when auth is off.
+        let (pool, _) = hub.route_exits(Route::Pool).await;
+        assert_eq!(pool.len(), 1);
+        assert!(matches!(pool[0].id, super::ExitId::Node(_)));
+        assert!(hub
+            .route_exits(Route::Device("ext".into()))
+            .await
+            .0
+            .is_empty());
+        assert!(hub.route_exits(Route::ExitType(true)).await.0.is_empty());
+        assert!(hub
+            .route_exits(Route::Region("United States".into()))
+            .await
+            .0
+            .is_empty());
+        assert!(hub
+            .route_exits(Route::Group("vendor".into()))
+            .await
+            .0
+            .is_empty());
+        assert_eq!(
+            hub.route_exits(Route::Device("dev".into())).await.0.len(),
+            1
+        );
+
+        // Adding a proxy user enables both upstream routing and imports.
+        store.add_user("u", "p").unwrap();
+        assert_eq!(
+            hub.route_exits(Route::Device("ext".into())).await.0.len(),
+            1
+        );
+        assert_eq!(hub.route_exits(Route::ExitType(true)).await.0.len(), 1);
+        let (status, _, _) = admin_request(
+            address,
+            "POST",
+            "/api/upstreams/import",
+            r#"{"text":"http://127.0.0.1:8081"}"#,
+            true,
+            true,
+        )
+        .await;
+        assert_eq!(status, 200);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn record_exit_dial_preserves_disabled_and_down_status() {
+        let store = Arc::new(crate::store::Store::open(":memory:").unwrap());
+        store.add_user("u", "p").unwrap();
+        let id = add_test_upstream(&store, "guarded", 8080);
+        let hub = test_hub(
+            store.clone(),
+            Arc::new(|_| Box::pin(async { Err("unused".into()) })),
+        );
+        hub.reload_upstreams().await.unwrap();
+        let runtime = hub.upstreams.lock().await[&id].clone();
+        let stored = runtime.stored.lock().unwrap().clone();
+        let exit = super::upstream_snap(&runtime, stored, None);
+
+        for terminal in ["disabled", "down"] {
+            *runtime.status.lock().unwrap() = terminal.to_string();
+            runtime.probe_fails.store(0, Ordering::Relaxed);
+            hub.record_exit_dial(&exit, true, None).await;
+            assert_eq!(*runtime.status.lock().unwrap(), terminal);
+
+            runtime.fails.store(UNHEALTHY_AT, Ordering::Relaxed);
+            runtime.last_fail.store(unix_now(), Ordering::Relaxed);
+            hub.record_exit_dial(&exit, false, Some("dial failed"))
+                .await;
+            assert_eq!(*runtime.status.lock().unwrap(), terminal);
+        }
+
+        // Healthy <-> degraded transitions still work normally.
+        *runtime.status.lock().unwrap() = "healthy".to_string();
+        runtime.fails.store(UNHEALTHY_AT, Ordering::Relaxed);
+        runtime.last_fail.store(unix_now(), Ordering::Relaxed);
+        hub.record_exit_dial(&exit, false, Some("dial failed"))
+            .await;
+        assert_eq!(*runtime.status.lock().unwrap(), "degraded");
+
+        runtime.fails.store(0, Ordering::Relaxed);
+        hub.record_exit_dial(&exit, true, None).await;
+        assert_eq!(*runtime.status.lock().unwrap(), "healthy");
+    }
+
+    #[tokio::test]
+    async fn last_checked_is_null_before_first_probe_and_geo_cache_is_capped() {
+        let store = Arc::new(crate::store::Store::open(":memory:").unwrap());
+        store.add_user("u", "p").unwrap();
+        let id = add_test_upstream(&store, "fresh", 8080);
+        let hub = test_hub(
+            store,
+            Arc::new(|_| {
+                Box::pin(async {
+                    Ok(ProbeOk {
+                        exit_ip: Some("198.51.100.1".into()),
+                        ..ProbeOk::default()
+                    })
+                })
+            }),
+        );
+        hub.reload_upstreams().await.unwrap();
+        let address = start_admin(hub.clone()).await;
+
+        let (status, _, body) =
+            admin_request(address, "GET", "/api/upstreams", "", true, false).await;
+        assert_eq!(status, 200);
+        let before: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert!(
+            before["upstreams"][0]["last_checked"].is_null(),
+            "never-probed upstream must serialize last_checked as null: {body}"
+        );
+
+        hub.record_probe(
+            id,
+            Ok(ProbeOk {
+                exit_ip: Some("198.51.100.1".into()),
+                ..ProbeOk::default()
+            }),
+        )
+        .await;
+        let (status, _, body) =
+            admin_request(address, "GET", "/api/upstreams", "", true, false).await;
+        assert_eq!(status, 200);
+        let after: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert!(
+            after["upstreams"][0]["last_checked"].as_i64().unwrap() > 0,
+            "probed upstream must serialize non-null last_checked: {body}"
+        );
+
+        // Verify geo_cache oldest-first eviction respects the cap.
+        let mut cache = HashMap::new();
+        for i in 0..10 {
+            super::insert_geo_cache(&mut cache, format!("198.51.100.{i}"), (None, None), 4);
+        }
+        assert_eq!(cache.len(), 4);
+        assert!(cache.contains_key("198.51.100.9"));
+        assert!(!cache.contains_key("198.51.100.0"));
+    }
+
+    #[tokio::test]
+    async fn api_upstreams_and_api_pool_return_deterministic_order() {
+        let store = Arc::new(crate::store::Store::open(":memory:").unwrap());
+        store.add_user("u", "p").unwrap();
+        // Insert 12 upstreams so numeric ordering (2 < 10) differs from string ordering.
+        let mut expected_ids = Vec::new();
+        for idx in 0..12u16 {
+            expected_ids.push(add_test_upstream(
+                &store,
+                &format!("up-order-{idx}"),
+                8300 + idx,
+            ));
+        }
+        let hub = test_hub(
+            store,
+            Arc::new(|_| Box::pin(async { Err("unused".into()) })),
+        );
+        hub.reload_upstreams().await.unwrap();
+        let mut dev_a = entry("dev-b-id", 1);
+        dev_a.name = "dev-first".into();
+        let mut dev_b = entry("dev-a-id", 2);
+        dev_b.name = "dev-second".into();
+        hub.add_node(dev_a).await;
+        hub.add_node(dev_b).await;
+
+        let address = start_admin(hub).await;
+        let (status, _, body) =
+            admin_request(address, "GET", "/api/upstreams", "", true, false).await;
+        assert_eq!(status, 200);
+        let got_ids: Vec<i64> = serde_json::from_str::<serde_json::Value>(&body).unwrap()
+            ["upstreams"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| row["id"].as_i64().unwrap())
+            .collect();
+        assert_eq!(got_ids, expected_ids);
+
+        let (status, _, body) = admin_request(address, "GET", "/api/pool", "", true, false).await;
+        assert_eq!(status, 200);
+        let pool_ids: Vec<String> = serde_json::from_str::<serde_json::Value>(&body).unwrap()
+            ["exits"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| row["id"].as_str().unwrap().to_string())
+            .collect();
+        let mut expected_pool = vec!["node:dev-b-id".to_string(), "node:dev-a-id".to_string()];
+        expected_pool.extend(expected_ids.iter().map(|id| format!("up:{id}")));
+        assert_eq!(pool_ids, expected_pool);
     }
 
     // The /api/proxies URL-building decision across its input space: proxy user

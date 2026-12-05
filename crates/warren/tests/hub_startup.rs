@@ -332,3 +332,75 @@ fn info_flag_shows_stored_values() {
     // Should show the banner header
     assert!(stdout.contains("warren hub is ready"), "should show banner");
 }
+
+#[test]
+fn proxy_file_imports_on_fresh_zero_flag_hub() {
+    let dir = TestDir::new();
+    let proxy_file = dir.0.join("proxies.txt");
+    std::fs::write(&proxy_file, "http://127.0.0.1:18081\n").unwrap();
+
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_warren"));
+    cmd.args([
+        "hub",
+        "--listen",
+        "127.0.0.1:0",
+        "--proxy-listen",
+        "127.0.0.1:0",
+        "--no-dashboard",
+    ])
+    .arg("--db")
+    .arg(dir.0.join("warren.db"))
+    .arg("--tls-cert-dir")
+    .arg(&dir.0)
+    .arg("--proxy-file")
+    .arg(&proxy_file)
+    .env_remove("WARREN_ENROLL_TOKEN")
+    .env_remove("WARREN_ADMIN_LISTEN")
+    .env_remove("WARREN_ADMIN_TOKEN")
+    .env_remove("WARREN_PROXY_USER")
+    .env_remove("WARREN_PROXY_PASS")
+    .env("WARREN_PUBLIC_NODE_ADDR", "127.0.0.1:7000")
+    .env("WARREN_PUBLIC_PROXY_ADDR", "127.0.0.1:8000")
+    .env("RUST_LOG", "info")
+    .stdout(Stdio::piped())
+    .stderr(Stdio::inherit());
+    let mut hub = Hub(cmd.spawn().unwrap());
+    let stdout = hub.0.stdout.take().unwrap();
+    let (tx, rx) = mpsc::channel();
+    let reader = std::thread::spawn(move || {
+        for line in BufReader::new(stdout).lines() {
+            if tx.send(line.unwrap()).is_err() {
+                break;
+            }
+        }
+    });
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    let mut output = String::new();
+    let mut hub_up = false;
+    let mut imported = false;
+    while !(hub_up && imported) {
+        let line = rx
+            .recv_timeout(deadline.saturating_duration_since(std::time::Instant::now()))
+            .unwrap_or_else(|err| {
+                panic!("hub proxy-file startup failed: {err}; output:\n{output}")
+            });
+        output.push_str(&line);
+        output.push('\n');
+        if line.contains("warren hub up") {
+            hub_up = true;
+        }
+        if line.contains("imported proxy file") {
+            imported = true;
+        }
+    }
+    drop(hub);
+    reader.join().unwrap();
+
+    assert!(output.contains("warren:"), "auto-generated user expected");
+    assert!(
+        !output.contains("add a proxy user first"),
+        "zero-flag hub should seed proxy user before --proxy-file import:\n{output}"
+    );
+    let store = warren::store::Store::open(&db_path(&dir)).unwrap();
+    assert_eq!(store.list_upstreams().unwrap().len(), 1);
+}
