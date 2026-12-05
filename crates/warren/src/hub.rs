@@ -6077,9 +6077,20 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(result.exit_ip.as_deref(), Some("198.51.100.42"));
+        // Judge by dial order, not by the total count: once `probe_one` returns
+        // its slot is free and more background probes may start before this
+        // line runs, depending on scheduling. What matters is that at most a
+        // couple of background probes dialed between the first 8 and ours.
+        let position = dialed_ports
+            .lock()
+            .unwrap()
+            .iter()
+            .position(|&port| port == queued_port)
+            .expect("interactive probe must have dialed");
         assert!(
-            dialed_ports.lock().unwrap().len() <= 11,
-            "interactive probe jumped ahead of bulk queue"
+            position <= 10,
+            "interactive probe waited behind {} queued background probes",
+            position.saturating_sub(8)
         );
         gate.add_permits(20);
     }
