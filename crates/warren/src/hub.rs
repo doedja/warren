@@ -715,12 +715,28 @@ pub async fn run(mut args: HubArgs) -> Result<()> {
     args.proxy_pass = non_blank(args.proxy_pass);
     args.admin_token = non_blank(args.admin_token);
 
-    let node_listener = TcpListener::bind(&args.listen)
-        .await
-        .with_context(|| format!("bind node listener {}", args.listen))?;
+    let node_listener = TcpListener::bind(&args.listen).await.map_err(|e| {
+        if e.kind() == std::io::ErrorKind::AddrInUse {
+            anyhow::anyhow!(
+                "Port {} already in use. Change with --listen",
+                args.listen.split(':').last().unwrap_or("?")
+            )
+        } else {
+            anyhow::anyhow!("Failed to bind node listener {}: {}", args.listen, e)
+        }
+    })?;
     let proxy_listener = TcpListener::bind(&args.proxy_listen)
         .await
-        .with_context(|| format!("bind proxy listener {}", args.proxy_listen))?;
+        .map_err(|e| {
+            if e.kind() == std::io::ErrorKind::AddrInUse {
+                anyhow::anyhow!(
+                    "Port {} already in use. Change with --proxy-listen",
+                    args.proxy_listen.split(':').last().unwrap_or("?")
+                )
+            } else {
+                anyhow::anyhow!("Failed to bind proxy listener {}: {}", args.proxy_listen, e)
+            }
+        })?;
 
     // TLS is on by default; --no-tls drops to plaintext for localhost/tailnet.
     // The cert is persisted (next to the db unless --tls-cert-dir is given) so
@@ -739,7 +755,20 @@ pub async fn run(mut args: HubArgs) -> Result<()> {
         (None, None)
     };
 
-    let store = Arc::new(Store::open(&args.db).with_context(|| format!("open db {}", args.db))?);
+    let store = Arc::new(
+        Store::open(&args.db).map_err(|e| {
+            // Check if it's a permission/write error
+            let err_str = e.to_string().to_lowercase();
+            if err_str.contains("permission") || err_str.contains("read-only") || err_str.contains("unable to open") {
+                anyhow::anyhow!(
+                    "Cannot write to database at {}. Check directory permissions or use --db with a writable path",
+                    args.db
+                )
+            } else {
+                anyhow::anyhow!("Failed to open database {}: {}", args.db, e)
+            }
+        })?
+    );
 
     // Extract actual bound ports for API introspection.
     let node_port = node_listener.local_addr()?.port();
