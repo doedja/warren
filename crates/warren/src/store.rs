@@ -392,11 +392,24 @@ impl Store {
     }
 
     pub fn delete_user(&self, username: &str) -> Result<bool> {
-        let conn = self.conn.lock().unwrap();
-        let removed = conn.execute(
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let users: i64 = tx.query_row("SELECT COUNT(*) FROM proxy_users", [], |row| row.get(0))?;
+        let upstreams: i64 =
+            tx.query_row("SELECT COUNT(*) FROM upstreams", [], |row| row.get(0))?;
+        let exists: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM proxy_users WHERE username = ?1)",
+            [username],
+            |row| row.get(0),
+        )?;
+        if users == 1 && upstreams > 0 && exists {
+            anyhow::bail!("cannot delete the final proxy user while upstreams exist");
+        }
+        let removed = tx.execute(
             "DELETE FROM proxy_users WHERE username = ?1",
             rusqlite::params![username],
         )?;
+        tx.commit()?;
         Ok(removed > 0)
     }
 
@@ -545,6 +558,69 @@ impl Store {
         )?;
         tx.commit()?;
         Ok(true)
+    }
+
+    /// Remove every currently-down upstream in one transaction.
+    pub fn prune_upstreams(&self, ids: &[i64]) -> Result<usize> {
+        if ids.is_empty() {
+            return Ok(0);
+        }
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut removed = 0;
+        for id in ids {
+            removed += tx.execute("DELETE FROM upstreams WHERE id = ?1", [id])?;
+        }
+        tx.commit()?;
+        Ok(removed)
+    }
+
+    /// Import valid proxy rows atomically after the API has checked parser-level errors.
+    pub fn add_upstreams(
+        &self,
+        rows: &[(String, UpstreamSpec, Option<String>)],
+    ) -> Result<Vec<std::result::Result<AddUpstream, String>>> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut outcomes = Vec::with_capacity(rows.len());
+        for (name, spec, group) in rows {
+            if let Some(id) = upstream_id(&tx, spec)? {
+                outcomes.push(Ok(AddUpstream::Duplicate(id)));
+                continue;
+            }
+            if let Err(error) = validate_upstream_name(name) {
+                outcomes.push(Err(error.to_string()));
+                continue;
+            }
+            if let Some(group) = group {
+                if let Err(error) = Self::validate_token_name(group) {
+                    outcomes.push(Err(error.to_string()));
+                    continue;
+                }
+            }
+            if name_taken(&tx, name, None, None)? {
+                outcomes.push(Err("exit name is already in use".to_string()));
+                continue;
+            }
+            tx.execute(
+                "INSERT INTO upstreams
+                 (name, scheme, host, port, username, password, group_name, enabled, created)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 1, ?8)",
+                rusqlite::params![
+                    name,
+                    spec.scheme.as_str(),
+                    spec.host,
+                    spec.port,
+                    spec.username,
+                    spec.password,
+                    group,
+                    Self::now()
+                ],
+            )?;
+            outcomes.push(Ok(AddUpstream::Inserted(tx.last_insert_rowid())));
+        }
+        tx.commit()?;
+        Ok(outcomes)
     }
 
     pub fn delete_upstream(&self, id: i64) -> Result<bool> {
@@ -783,6 +859,62 @@ mod tests {
             )
             .is_err());
         assert!(store.node_name_taken_by_other("device", "other-node-key")?);
+        Ok(())
+    }
+
+    #[test]
+    fn upstream_batch_rolls_back_on_database_failure() -> Result<()> {
+        let store = Store::open(":memory:")?;
+        store.conn.lock().unwrap().execute_batch(
+            "CREATE TRIGGER reject_second_upstream BEFORE INSERT ON upstreams
+             WHEN NEW.name = 'second' BEGIN SELECT RAISE(ABORT, 'fixture disk failure'); END;",
+        )?;
+        let first =
+            crate::upstream::parse_line("proxy.example:8080", crate::upstream::Scheme::Http)
+                .unwrap();
+        let second =
+            crate::upstream::parse_line("proxy.example:8081", crate::upstream::Scheme::Http)
+                .unwrap();
+        assert!(store
+            .add_upstreams(&[
+                ("first".into(), first, None),
+                ("second".into(), second, None)
+            ])
+            .is_err());
+        assert!(
+            store.list_upstreams()?.is_empty(),
+            "the first row must roll back when the batch fails"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn concurrent_user_deletions_preserve_one_login_with_upstreams() -> Result<()> {
+        let directory =
+            std::env::temp_dir().join(format!("warren-final-user-{}", rand::random::<u64>()));
+        std::fs::create_dir(&directory)?;
+        let path = directory.join("warren.db");
+        let store = Store::open(path.to_str().unwrap())?;
+        store.add_user("first", "p")?;
+        store.add_user("second", "p")?;
+        let spec = crate::upstream::parse_line("proxy.example:8080", crate::upstream::Scheme::Http)
+            .unwrap();
+        store.add_upstream("external", &spec, None)?;
+        let other = Store::open(path.to_str().unwrap())?;
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let other_barrier = barrier.clone();
+        let deletion = std::thread::spawn(move || {
+            other_barrier.wait();
+            other.delete_user("first")
+        });
+        barrier.wait();
+        let second = store.delete_user("second");
+        let first = deletion.join().unwrap();
+        assert_eq!(usize::from(first.is_ok()) + usize::from(second.is_ok()), 1);
+        assert_eq!(store.list_users()?.len(), 1);
+        assert!(store.auth_required()?);
+        drop(store);
+        std::fs::remove_dir_all(directory)?;
         Ok(())
     }
 

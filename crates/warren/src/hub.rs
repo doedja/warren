@@ -15,12 +15,14 @@ use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicI64, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Instant;
+use std::{future::Future, pin::Pin};
 
 use anyhow::{Context, Result};
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
-use axum::response::Html;
-use axum::routing::{delete, get, post};
+use axum::middleware::{self, Next};
+use axum::response::{Html, Response};
+use axum::routing::{delete, get, patch, post};
 use axum::{Json, Router};
 use clap::Args;
 use serde::{Deserialize, Serialize};
@@ -40,6 +42,7 @@ use crate::mux::{self, MuxStream};
 use crate::proxy;
 use crate::socks5;
 use crate::store::Store;
+use crate::store::{AddUpstream, UpstreamUpdate};
 use crate::tls;
 use crate::upstream::{self, UpstreamSpec};
 use crate::wire::{read_msg, write_msg};
@@ -228,9 +231,25 @@ pub struct HubConfig {
     /// Pre-bound UDP socket for the SOCKS5 UDP relay (shared across associations,
     /// demuxed by client IP). `None` disables UDP ASSOCIATE.
     pub udp_relay: Option<UdpSocket>,
-    /// Optional health-result channel, primarily useful for the probe worker and tests.
+    /// Optional health-result channel, primarily useful for tests and integrations.
     pub probe_results: Option<mpsc::UnboundedReceiver<(i64, Result<ProbeOk, String>)>>,
+    /// Override the network probe for tests that must not access the public Internet.
+    pub probe: Option<ProbeFn>,
+    /// Override geo lookup for tests and deployments with a private geo database.
+    pub geo_lookup: Option<GeoLookupFn>,
 }
+
+/// Async hook used to probe an upstream through its own tunnel.
+pub type ProbeFn = Arc<
+    dyn Fn(UpstreamSpec) -> Pin<Box<dyn Future<Output = Result<ProbeOk, String>> + Send>>
+        + Send
+        + Sync,
+>;
+/// Async geo lookup hook; `None` means the address could not be located.
+pub type GeoLookupFn =
+    Arc<dyn Fn(String) -> Pin<Box<dyn Future<Output = Option<GeoLocation>> + Send>> + Send + Sync>;
+/// Country and city metadata associated with an exit IP.
+pub type GeoLocation = (Option<String>, Option<String>);
 
 /// A live UDP association: the channel that forwards client datagrams to the
 /// node's relay stream, and the client's source address for replies.
@@ -292,6 +311,7 @@ struct Hub {
     /// Actual ports bound by the hub for introspection/API.
     node_port: u16,
     proxy_port: u16,
+    proxy_bind_addr: SocketAddr,
     /// Shared UDP relay socket (SOCKS5 UDP ASSOCIATE) + live associations keyed
     /// by client IP. The relay is reachable at the proxy address on UDP.
     udp_relay: Option<Arc<UdpSocket>>,
@@ -299,6 +319,10 @@ struct Hub {
     nodes: Mutex<Vec<NodeEntry>>,
     /// Runtime metadata for imported exits; refreshes preserve counters by id.
     upstreams: Mutex<HashMap<i64, Arc<UpstreamRuntime>>>,
+    probe: ProbeFn,
+    geo_lookup: GeoLookupFn,
+    geo_cache: Mutex<HashMap<String, GeoLocation>>,
+    probe_slots: Arc<tokio::sync::Semaphore>,
     /// conn_id -> (expected data-conn nonce, waker for the client). The nonce
     /// authenticates the data connection: only the node we sent the Dial to
     /// knows it, so a guessed conn_id alone cannot hijack the splice. The waker
@@ -334,8 +358,7 @@ type NodeStats = HashMap<String, (u32, u32, Option<String>)>;
 /// of a generic "dial timed out").
 type DialOutcome = Result<MuxStream, String>;
 
-/// Metadata populated by the upcoming health-probe worker.
-#[allow(dead_code)]
+/// Exit metadata returned by a successful health probe.
 #[derive(Clone, Debug, Default)]
 pub struct ProbeOk {
     pub exit_ip: Option<String>,
@@ -344,7 +367,6 @@ pub struct ProbeOk {
     pub latency_ms: Option<u32>,
 }
 
-#[allow(dead_code)]
 struct UpstreamRuntime {
     stored: StdMutex<crate::store::StoredUpstream>,
     status: StdMutex<String>,
@@ -352,6 +374,9 @@ struct UpstreamRuntime {
     last_checked: AtomicI64,
     last_error: StdMutex<Option<String>>,
     probe_fails: AtomicU32,
+    next_probe_at: AtomicI64,
+    probe_lock: Arc<Mutex<()>>,
+    generation: AtomicU64,
     fails: Arc<AtomicU32>,
     last_fail: Arc<AtomicI64>,
     host_fails: Arc<StdMutex<HashMap<String, u32>>>,
@@ -375,6 +400,9 @@ impl UpstreamRuntime {
             last_checked: AtomicI64::new(0),
             last_error: StdMutex::new(None),
             probe_fails: AtomicU32::new(0),
+            next_probe_at: AtomicI64::new(0),
+            probe_lock: Arc::new(Mutex::new(())),
+            generation: AtomicU64::new(0),
             fails: Arc::new(AtomicU32::new(0)),
             last_fail: Arc::new(AtomicI64::new(0)),
             host_fails: Arc::new(StdMutex::new(HashMap::new())),
@@ -458,21 +486,74 @@ impl Hub {
         self.conn_seq.fetch_add(1, Ordering::Relaxed)
     }
 
-    /// Update a probe result without persisting transient health data. Probe
-    /// failures only mark an exit down after the third consecutive failure.
-    #[allow(dead_code)]
-    pub(crate) async fn record_probe(&self, id: i64, result: Result<ProbeOk, String>) {
+    async fn enrich_probe(&self, info: &mut ProbeOk, deadline: tokio::time::Instant) {
+        let Some(ip) = info.exit_ip.as_deref() else {
+            return;
+        };
+        if info.country.is_some() && info.city.is_some() {
+            return;
+        }
+        let cached = self.geo_cache.lock().await.get(ip).cloned();
+        let geo = match cached {
+            Some(geo) => Some(geo),
+            None => {
+                let geo = tokio::time::timeout_at(
+                    deadline.min(tokio::time::Instant::now() + Duration::from_secs(2)),
+                    (self.geo_lookup)(ip.to_string()),
+                )
+                .await
+                .ok()
+                .flatten();
+                self.geo_cache
+                    .lock()
+                    .await
+                    .insert(ip.to_string(), geo.clone().unwrap_or_default());
+                geo
+            }
+        };
+        if let Some((country, city)) = geo {
+            info.country = info.country.take().or(country);
+            info.city = info.city.take().or(city);
+        }
+    }
+
+    /// Update injected health results without persisting transient health data.
+    pub(crate) async fn record_probe(&self, id: i64, mut result: Result<ProbeOk, String>) {
         let Some(runtime) = self.upstreams.lock().await.get(&id).cloned() else {
             return;
         };
-        runtime.last_checked.store(unix_now(), Ordering::Relaxed);
-        if !runtime.stored.lock().unwrap().enabled {
-            *runtime.status.lock().unwrap() = "disabled".to_string();
+        let generation = runtime.generation.load(Ordering::Relaxed);
+        if let Ok(info) = &mut result {
+            self.enrich_probe(info, tokio::time::Instant::now() + Duration::from_secs(2))
+                .await;
+        }
+        self.apply_probe_result(&runtime, generation, result).await;
+    }
+
+    async fn apply_probe_result(
+        &self,
+        runtime: &Arc<UpstreamRuntime>,
+        generation: u64,
+        result: Result<ProbeOk, String>,
+    ) {
+        let current = self.upstreams.lock().await;
+        let stored = runtime.stored.lock().unwrap();
+        if !current
+            .get(&stored.id)
+            .is_some_and(|entry| Arc::ptr_eq(entry, runtime))
+            || runtime.generation.load(Ordering::Relaxed) != generation
+            || !stored.enabled
+        {
             return;
         }
+        runtime.last_checked.store(unix_now(), Ordering::Relaxed);
         match result {
             Ok(info) => {
                 runtime.probe_fails.store(0, Ordering::Relaxed);
+                runtime.next_probe_at.store(
+                    unix_now().saturating_add(270 + (rand::random::<u64>() % 61) as i64),
+                    Ordering::Relaxed,
+                );
                 *runtime.exit.lock().unwrap() = info;
                 *runtime.status.lock().unwrap() = if effective_fails(
                     runtime.fails.load(Ordering::Relaxed),
@@ -492,6 +573,15 @@ impl Hub {
                     .probe_fails
                     .fetch_add(1, Ordering::Relaxed)
                     .saturating_add(1);
+                let retry_minutes = match failures {
+                    1 => 5,
+                    2 => 10,
+                    3 => 20,
+                    _ => 30,
+                };
+                runtime
+                    .next_probe_at
+                    .store(unix_now() + retry_minutes * 60, Ordering::Relaxed);
                 *runtime.last_error.lock().unwrap() = Some(error);
                 if failures >= UNHEALTHY_AT {
                     *runtime.status.lock().unwrap() = "down".to_string();
@@ -515,15 +605,20 @@ impl Hub {
             let id = stored.id;
             seen.insert(id);
             if let Some(runtime) = current.get(&id) {
-                let previous = runtime.stored.lock().unwrap().clone();
-                *runtime.stored.lock().unwrap() = stored.clone();
-                if !stored.enabled {
-                    *runtime.status.lock().unwrap() = "disabled".to_string();
-                } else if !previous.enabled || previous.spec != stored.spec {
-                    *runtime.status.lock().unwrap() = "pending".to_string();
-                    runtime.probe_fails.store(0, Ordering::Relaxed);
-                    *runtime.exit.lock().unwrap() = ProbeOk::default();
-                    runtime.last_checked.store(0, Ordering::Relaxed);
+                let mut previous = runtime.stored.lock().unwrap();
+                if *previous != stored {
+                    runtime.generation.fetch_add(1, Ordering::Relaxed);
+                    runtime.next_probe_at.store(0, Ordering::Relaxed);
+                    if !stored.enabled {
+                        *runtime.status.lock().unwrap() = "disabled".to_string();
+                    } else if !previous.enabled || previous.spec != stored.spec {
+                        *runtime.status.lock().unwrap() = "pending".to_string();
+                        runtime.probe_fails.store(0, Ordering::Relaxed);
+                        *runtime.exit.lock().unwrap() = ProbeOk::default();
+                        *runtime.last_error.lock().unwrap() = None;
+                        runtime.last_checked.store(0, Ordering::Relaxed);
+                    }
+                    *previous = stored;
                 }
             } else {
                 current.insert(id, Arc::new(UpstreamRuntime::new(stored)));
@@ -531,6 +626,83 @@ impl Hub {
         }
         current.retain(|id, _| seen.contains(id));
         Ok(())
+    }
+
+    async fn execute_probe(
+        &self,
+        runtime: &Arc<UpstreamRuntime>,
+        deadline: tokio::time::Instant,
+    ) -> Result<ProbeOk, String> {
+        let (spec, generation) = {
+            let stored = runtime.stored.lock().unwrap();
+            if !stored.enabled {
+                return Err("upstream is disabled".to_string());
+            }
+            (
+                stored.spec.clone(),
+                runtime.generation.load(Ordering::Relaxed),
+            )
+        };
+        let mut result = tokio::time::timeout_at(deadline, (self.probe)(spec))
+            .await
+            .unwrap_or_else(|_| Err("probe timed out".to_string()));
+        if let Ok(info) = &mut result {
+            self.enrich_probe(info, deadline).await;
+        }
+        self.apply_probe_result(runtime, generation, result.clone())
+            .await;
+        result
+    }
+
+    async fn probe_one(&self, runtime: &Arc<UpstreamRuntime>) -> Result<ProbeOk, String> {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+        let (_running, _slot) = tokio::time::timeout_at(deadline, async {
+            let running = runtime.probe_lock.lock().await;
+            let slot = self
+                .probe_slots
+                .acquire()
+                .await
+                .map_err(|error| error.to_string())?;
+            Ok::<_, String>((running, slot))
+        })
+        .await
+        .map_err(|_| "probe timed out".to_string())??;
+        self.execute_probe(runtime, deadline).await
+    }
+
+    async fn probe_due(self: &Arc<Self>) -> usize {
+        self.start_probes(false).await
+    }
+
+    async fn start_probes(self: &Arc<Self>, force: bool) -> usize {
+        let now = unix_now();
+        let runtimes: Vec<_> = self.upstreams.lock().await.values().cloned().collect();
+        let mut started = 0;
+        for runtime in runtimes {
+            if !runtime.stored.lock().unwrap().enabled
+                || (!force && runtime.next_probe_at.load(Ordering::Relaxed) > now)
+            {
+                continue;
+            }
+            let Ok(running) = runtime.probe_lock.clone().try_lock_owned() else {
+                continue;
+            };
+            let hub = self.clone();
+            started += 1;
+            tokio::spawn(async move {
+                let _running = running;
+                let Ok(_slot) = hub.probe_slots.acquire().await else {
+                    return;
+                };
+                let _ = hub
+                    .execute_probe(
+                        &runtime,
+                        tokio::time::Instant::now() + Duration::from_secs(15),
+                    )
+                    .await;
+            });
+        }
+        started
     }
 
     async fn record_exit_dial(&self, exit: &ExitSnap, ok: bool, reason: Option<&str>) {
@@ -542,7 +714,10 @@ impl Hub {
                     if ok {
                         runtime.dial_ok.fetch_add(1, Ordering::Relaxed);
                         if runtime.probe_fails.load(Ordering::Relaxed) == 0
-                            && runtime.last_checked.load(Ordering::Relaxed) > 0
+                            && matches!(
+                                runtime.status.lock().unwrap().as_str(),
+                                "healthy" | "degraded"
+                            )
                         {
                             *runtime.status.lock().unwrap() = "healthy".to_string();
                         }
@@ -629,7 +804,7 @@ impl Hub {
             .lock()
             .await
             .iter()
-            .filter(|node| node.name == name)
+            .filter(|node| node.name.eq_ignore_ascii_case(name))
             .map(|node| ExitSnap {
                 id: ExitId::Node(node.id.clone()),
                 name: node.name.clone(),
@@ -708,6 +883,103 @@ impl Hub {
             }
         }
         exits
+    }
+
+    async fn route_exits(&self, route: Route) -> (Vec<ExitSnap>, Option<String>) {
+        match route {
+            Route::Device(name) => (self.snapshot_named(&name).await, None),
+            Route::Region(country) => (self.snapshot_region(&country).await, None),
+            Route::Group(group) => (self.snapshot_group(&group).await, None),
+            Route::Session(key) => {
+                let pool = self.snapshot().await;
+                let sticky = self.session_node(&key).await;
+                let exits = match sticky {
+                    Some(name)
+                        if pool
+                            .iter()
+                            .any(|exit| exit.name.eq_ignore_ascii_case(&name)) =>
+                    {
+                        pool.into_iter()
+                            .filter(|exit| exit.name.eq_ignore_ascii_case(&name))
+                            .collect()
+                    }
+                    _ => pool,
+                };
+                (exits, Some(key))
+            }
+            Route::Pool => (self.snapshot().await, None),
+            Route::ExitType(external) => (
+                self.snapshot()
+                    .await
+                    .into_iter()
+                    .filter(|exit| matches!(exit.id, ExitId::Upstream(_)) == external)
+                    .collect(),
+                None,
+            ),
+        }
+    }
+
+    fn rank_exits(&self, exits: &mut [ExitSnap], host: &str) {
+        if !exits.is_empty() {
+            let start = self.rr.fetch_add(1, Ordering::Relaxed) % exits.len();
+            exits.rotate_left(start);
+        }
+        let now = unix_now();
+        exits.sort_by_key(|exit| {
+            route_rank(
+                effective_fails(
+                    exit.fails.load(Ordering::Relaxed),
+                    exit.last_fail.load(Ordering::Relaxed),
+                    now,
+                ),
+                host_fail_count(&exit.host_fails, host),
+                exit.in_flight.load(Ordering::Relaxed),
+            )
+        });
+    }
+
+    async fn dial_exit(
+        &self,
+        exit: &ExitSnap,
+        host: &str,
+        port: u16,
+        node_timeout: Duration,
+    ) -> Result<BoxExitIo, String> {
+        match &exit.dialer {
+            ExitDialer::Node { tx, .. } => {
+                let conn_id = self.next_conn_id();
+                let nonce = rand::random::<u64>();
+                let (otx, orx) = oneshot::channel::<DialOutcome>();
+                self.insert_pending(conn_id, nonce, otx).await;
+                if tx
+                    .send(HubToNode::Dial {
+                        conn_id,
+                        nonce,
+                        host: host.to_string(),
+                        port,
+                    })
+                    .is_err()
+                {
+                    self.take_pending(conn_id).await;
+                    return Err("dial send failed".to_string());
+                }
+                match timeout(node_timeout, orx).await {
+                    Ok(Ok(Ok(stream))) => Ok(Box::new(stream)),
+                    outcome => {
+                        self.take_pending(conn_id).await;
+                        Err(match outcome {
+                            Ok(Ok(Err(reason))) => reason,
+                            Ok(Err(_)) => "node link lost during dial".to_string(),
+                            _ => "dial timed out".to_string(),
+                        })
+                    }
+                }
+            }
+            ExitDialer::Upstream(spec) => upstream::dial(spec, host, port, Duration::from_secs(10))
+                .await
+                .map(|stream| Box::new(stream) as BoxExitIo)
+                .map_err(|error| error.to_string()),
+        }
     }
 
     /// Look up the sticky exit name for a session key if it is still within TTL.
@@ -1321,6 +1593,8 @@ pub async fn run(mut args: HubArgs) -> Result<()> {
         fingerprint,
         udp_relay,
         probe_results: None,
+        probe: None,
+        geo_lookup: None,
     };
     run_with_listeners(node_listener, proxy_listener, cfg).await
 }
@@ -1332,7 +1606,8 @@ pub async fn run_with_listeners(
 ) -> Result<()> {
     // Derive actual bound ports from the listeners
     let node_port = node_listener.local_addr()?.port();
-    let proxy_port = proxy_listener.local_addr()?.port();
+    let proxy_bind_addr = proxy_listener.local_addr()?;
+    let proxy_port = proxy_bind_addr.port();
 
     let HubConfig {
         store,
@@ -1343,6 +1618,8 @@ pub async fn run_with_listeners(
         fingerprint,
         udp_relay,
         probe_results,
+        probe,
+        geo_lookup,
     } = cfg;
     let hub = Arc::new(Hub {
         store,
@@ -1352,10 +1629,16 @@ pub async fn run_with_listeners(
         fingerprint,
         node_port,
         proxy_port,
+        proxy_bind_addr,
         udp_relay: udp_relay.map(Arc::new),
         udp_assoc: Mutex::new(HashMap::new()),
         nodes: Mutex::new(Vec::new()),
         upstreams: Mutex::new(HashMap::new()),
+        probe: probe.unwrap_or_else(|| Arc::new(|spec| Box::pin(probe_upstream(spec)))),
+        geo_lookup: geo_lookup
+            .unwrap_or_else(|| Arc::new(|ip| Box::pin(async move { geo_lookup_real(&ip).await }))),
+        geo_cache: Mutex::new(HashMap::new()),
+        probe_slots: Arc::new(tokio::sync::Semaphore::new(8)),
         pending: Mutex::new(HashMap::new()),
         rr: AtomicUsize::new(0),
         conn_seq: AtomicU64::new(1),
@@ -1367,6 +1650,18 @@ pub async fn run_with_listeners(
         last_auth: StdMutex::new(HashMap::new()),
     });
     hub.reload_upstreams().await?;
+    if probe_results.is_none() {
+        let probe_hub = hub.clone();
+        tokio::spawn(async move {
+            probe_hub.probe_due().await;
+            let mut interval = tokio::time::interval(Duration::from_secs(15));
+            interval.tick().await;
+            loop {
+                interval.tick().await;
+                probe_hub.probe_due().await;
+            }
+        });
+    }
     if let Some(mut results) = probe_results {
         let probe_hub = hub.clone();
         tokio::spawn(async move {
@@ -1647,8 +1942,9 @@ async fn handle_node_conn(stream: TcpStream, peer_ip: IpAddr, hub: Arc<Hub>) -> 
     // Geo-locate the node's IP from the hub (which has reliable connectivity),
     // rather than relying on the node to do it. Best-effort.
     let geo_info = info.clone();
+    let lookup = hub.geo_lookup.clone();
     tokio::spawn(async move {
-        if let Some((country, city)) = geo_lookup(&peer_ip.to_string()).await {
+        if let Some((country, city)) = lookup(peer_ip.to_string()).await {
             let mut r = geo_info.lock().unwrap();
             r.country = country;
             r.city = city;
@@ -2042,15 +2338,24 @@ async fn handle_client(mut client: TcpStream, hub: Arc<Hub>) -> Result<()> {
         *user_cap.lock().unwrap() = base.to_string();
         store.check_user(base, p).unwrap_or(false)
     };
+    let route_optional = route_cell.clone();
+    let user_optional = user_cell.clone();
+    let optional_verify = move |u: &str, _p: &str| {
+        let (base, route) = parse_route(u);
+        *route_optional.lock().unwrap() = route;
+        *user_optional.lock().unwrap() = base.to_string();
+        true
+    };
 
     let (mode, host, port) = if peek[0] == 0x05 {
-        let verify_opt: Option<&socks5::Verifier> = if need_auth { Some(&verify) } else { None };
-        let neg = match timeout(
-            PROXY_HANDSHAKE_TIMEOUT,
-            socks5::negotiate(&mut client, verify_opt),
-        )
-        .await
-        {
+        let negotiation = async {
+            if need_auth {
+                socks5::negotiate(&mut client, Some(&verify)).await
+            } else {
+                socks5::negotiate_optional(&mut client, &optional_verify).await
+            }
+        };
+        let neg = match timeout(PROXY_HANDSHAKE_TIMEOUT, negotiation).await {
             Ok(r) => r?,
             Err(_) => return Ok(()),
         };
@@ -2070,16 +2375,20 @@ async fn handle_client(mut client: TcpStream, hub: Arc<Hub>) -> Result<()> {
             Ok(r) => r?,
             Err(_) => return Ok(()),
         };
-        if need_auth {
-            let ok = req
-                .authorization()
-                .and_then(proxy::parse_basic)
-                .map(|(u, p)| verify(&u, &p))
-                .unwrap_or(false);
-            if !ok {
-                proxy::write_auth_required(&mut client).await?;
-                return Ok(());
+        if let Some((username, password)) = req.authorization().and_then(proxy::parse_basic) {
+            if need_auth {
+                if !verify(&username, &password) {
+                    proxy::write_auth_required(&mut client).await?;
+                    return Ok(());
+                }
+            } else {
+                let (base, route) = parse_route(&username);
+                *route_cell.lock().unwrap() = route;
+                *user_cell.lock().unwrap() = base.to_string();
             }
+        } else if need_auth {
+            proxy::write_auth_required(&mut client).await?;
+            return Ok(());
         }
         if req.method.eq_ignore_ascii_case("CONNECT") {
             // host:port, bracketed IPv6, or bare host (defaults to port 443).
@@ -2105,69 +2414,13 @@ async fn handle_client(mut client: TcpStream, hub: Arc<Hub>) -> Result<()> {
     let route = std::mem::take(&mut *route_cell.lock().unwrap());
     let base_user = std::mem::take(&mut *user_cell.lock().unwrap());
     // Resolve both exit kinds together, then apply selector-specific eligibility.
-    let (mut exits, session_key) = match route {
-        Route::Device(name) => (hub.snapshot_named(&name).await, None),
-        Route::Region(country) => (hub.snapshot_region(&country).await, None),
-        Route::Group(group) => (hub.snapshot_group(&group).await, None),
-        Route::Session(key) => {
-            let pool = hub.snapshot().await;
-            match hub.session_node(&key).await {
-                Some(name)
-                    if pool
-                        .iter()
-                        .any(|exit| exit.name.eq_ignore_ascii_case(&name)) =>
-                {
-                    (
-                        pool.into_iter()
-                            .filter(|exit| exit.name.eq_ignore_ascii_case(&name))
-                            .collect(),
-                        Some(key),
-                    )
-                }
-                _ => (pool, Some(key)),
-            }
-        }
-        Route::Pool => (hub.snapshot().await, None),
-        Route::ExitType(false) => (
-            hub.snapshot()
-                .await
-                .into_iter()
-                .filter(|exit| matches!(exit.id, ExitId::Node(_)))
-                .collect(),
-            None,
-        ),
-        Route::ExitType(true) => (
-            hub.snapshot()
-                .await
-                .into_iter()
-                .filter(|exit| matches!(exit.id, ExitId::Upstream(_)))
-                .collect(),
-            None,
-        ),
-    };
+    let (mut exits, session_key) = hub.route_exits(route).await;
     if exits.is_empty() {
         reject(&mut client, &mode).await?;
         return Ok(());
     }
 
-    // Rotate before stable sorting so equal-ranked exits are shared over time.
-    let start = hub.rr.fetch_add(1, Ordering::Relaxed);
-    if !exits.is_empty() {
-        let rotate = start % exits.len();
-        exits.rotate_left(rotate);
-    }
-    let now = unix_now();
-    exits.sort_by_key(|exit| {
-        route_rank(
-            effective_fails(
-                exit.fails.load(Ordering::Relaxed),
-                exit.last_fail.load(Ordering::Relaxed),
-                now,
-            ),
-            host_fail_count(&exit.host_fails, &host),
-            exit.in_flight.load(Ordering::Relaxed),
-        )
-    });
+    hub.rank_exits(&mut exits, &host);
 
     for exit in exits {
         let Some(_guard) =
@@ -2175,44 +2428,9 @@ async fn handle_client(mut client: TcpStream, hub: Arc<Hub>) -> Result<()> {
         else {
             continue;
         };
-        let result: std::result::Result<BoxExitIo, String> = match &exit.dialer {
-            ExitDialer::Node { tx, .. } => {
-                let conn_id = hub.next_conn_id();
-                let nonce = rand::random::<u64>();
-                let (otx, orx) = oneshot::channel::<DialOutcome>();
-                hub.insert_pending(conn_id, nonce, otx).await;
-                if tx
-                    .send(HubToNode::Dial {
-                        conn_id,
-                        nonce,
-                        host: host.clone(),
-                        port,
-                    })
-                    .is_err()
-                {
-                    hub.take_pending(conn_id).await;
-                    Err("dial send failed".to_string())
-                } else {
-                    match timeout(Duration::from_secs(15), orx).await {
-                        Ok(Ok(Ok(stream))) => Ok(Box::new(stream)),
-                        outcome => {
-                            hub.take_pending(conn_id).await;
-                            Err(match outcome {
-                                Ok(Ok(Err(reason))) => reason,
-                                Ok(Err(_)) => "node link lost during dial".to_string(),
-                                _ => "dial timed out".to_string(),
-                            })
-                        }
-                    }
-                }
-            }
-            ExitDialer::Upstream(spec) => {
-                upstream::dial(spec, &host, port, Duration::from_secs(10))
-                    .await
-                    .map(|stream| Box::new(stream) as BoxExitIo)
-                    .map_err(|error| error.to_string())
-            }
-        };
+        let result = hub
+            .dial_exit(&exit, &host, port, Duration::from_secs(15))
+            .await;
         match result {
             Ok(mut stream) => {
                 exit.fails.store(0, Ordering::Relaxed);
@@ -2489,10 +2707,64 @@ fn udp_bnd_addr(hub: &Hub, relay: &UdpSocket, client: &TcpStream) -> SocketAddr 
     SocketAddr::new(ip, port)
 }
 
-/// Geo-locate a node IP from the hub (best-effort). Plaintext ip-api.com query;
-/// the hub has reliable connectivity even when the node does not. Returns
-/// (country, city); None on any failure.
-async fn geo_lookup(ip: &str) -> Option<(Option<String>, Option<String>)> {
+/// Probe the upstream through its own tunnel without metering user traffic.
+async fn probe_upstream(spec: UpstreamSpec) -> Result<ProbeOk, String> {
+    let started = Instant::now();
+    let tunnel = upstream::dial(&spec, "api.ipify.org", 80, Duration::from_secs(10))
+        .await
+        .map_err(|error| error.to_string())?;
+    let mut result = probe_stream(tunnel).await?;
+    result.latency_ms = Some(started.elapsed().as_millis().min(u32::MAX as u128) as u32);
+    Ok(result)
+}
+
+async fn probe_stream<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
+    mut stream: S,
+) -> Result<ProbeOk, String> {
+    let started = Instant::now();
+    let response = timeout(Duration::from_secs(3), async {
+        stream
+            .write_all(
+                b"GET /?format=text HTTP/1.0\r\nHost: api.ipify.org\r\nConnection: close\r\n\r\n",
+            )
+            .await?;
+        let mut response = Vec::new();
+        stream.take(4097).read_to_end(&mut response).await?;
+        Ok::<_, std::io::Error>(response)
+    })
+    .await
+    .map_err(|_| "probe response timed out".to_string())?
+    .map_err(|error| error.to_string())?;
+    if response.len() > 4096 {
+        return Err("probe response too large".to_string());
+    }
+    let text = String::from_utf8_lossy(&response);
+    let (headers, body) = text
+        .split_once("\r\n\r\n")
+        .ok_or_else(|| "invalid probe HTTP response".to_string())?;
+    let status = headers
+        .lines()
+        .next()
+        .and_then(|line| line.split_whitespace().nth(1))
+        .and_then(|status| status.parse::<u16>().ok())
+        .ok_or_else(|| "invalid probe HTTP status".to_string())?;
+    if !(200..300).contains(&status) {
+        return Err(format!("probe returned HTTP {status}"));
+    }
+    let exit_ip = body
+        .trim()
+        .parse::<IpAddr>()
+        .map_err(|_| "invalid exit IP in probe response".to_string())?
+        .to_string();
+    Ok(ProbeOk {
+        exit_ip: Some(exit_ip),
+        latency_ms: Some(started.elapsed().as_millis().min(u32::MAX as u128) as u32),
+        ..ProbeOk::default()
+    })
+}
+
+/// Best-effort geo lookup from the hub through the existing ip-api service.
+async fn geo_lookup_real(ip: &str) -> Option<(Option<String>, Option<String>)> {
     let connect = TcpStream::connect("ip-api.com:80");
     let mut s = timeout(Duration::from_secs(8), connect).await.ok()?.ok()?;
     let req = format!(
@@ -2576,6 +2848,107 @@ struct ProxyEntry {
 struct ProxyQuery {
     /// `txt` => newline-delimited URLs (paste into a rotator); default JSON.
     format: Option<String>,
+    /// Select devices, external proxies, or both. Defaults to devices for compatibility.
+    kind: Option<String>,
+}
+
+#[derive(Serialize)]
+struct UpstreamInfo {
+    id: i64,
+    name: String,
+    scheme: String,
+    host: String,
+    port: u16,
+    username: Option<String>,
+    has_auth: bool,
+    group: Option<String>,
+    enabled: bool,
+    status: String,
+    exit_ip: Option<String>,
+    country: Option<String>,
+    city: Option<String>,
+    latency_ms: Option<u32>,
+    last_checked: i64,
+    last_error: Option<String>,
+    active: u32,
+    dials: u64,
+    success_rate: Option<f64>,
+    bytes: u64,
+    created: i64,
+    url: Option<String>,
+}
+
+#[derive(Serialize)]
+struct PoolExit {
+    id: String,
+    kind: String,
+    name: String,
+    protocol: String,
+    group: Option<String>,
+    status: String,
+    enabled: bool,
+    ip: Option<String>,
+    country: Option<String>,
+    city: Option<String>,
+    latency_ms: Option<u32>,
+    success_rate: Option<f64>,
+    dials: u64,
+    fails: u32,
+    last_error: Option<String>,
+    bytes: u64,
+    active: u32,
+    since: Option<i64>,
+    version: Option<String>,
+    endpoint: Option<String>,
+    url: Option<String>,
+    pubkey: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct ImportReq {
+    text: String,
+    default_scheme: Option<String>,
+    group: Option<String>,
+    dry_run: Option<bool>,
+}
+
+#[derive(Deserialize)]
+struct UpstreamPatch {
+    name: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_group_patch")]
+    group: Option<Option<String>>,
+    enabled: Option<bool>,
+    url: Option<String>,
+}
+
+fn deserialize_group_patch<'de, D>(deserializer: D) -> Result<Option<Option<String>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Option::<String>::deserialize(deserializer).map(Some)
+}
+
+#[derive(Deserialize)]
+struct TestRouteReq {
+    username: String,
+}
+
+#[derive(Serialize)]
+struct ImportResult {
+    line: usize,
+    status: String,
+    endpoint: Option<String>,
+    id: Option<i64>,
+    name: Option<String>,
+    error: Option<String>,
+}
+
+#[derive(Serialize)]
+struct ImportResponse {
+    imported: usize,
+    duplicates: usize,
+    errors: usize,
+    results: Vec<ImportResult>,
 }
 
 #[derive(Serialize)]
@@ -2678,6 +3051,15 @@ fn ise<E: std::fmt::Display>(e: E) -> StatusCode {
     StatusCode::INTERNAL_SERVER_ERROR
 }
 
+async fn no_store(request: axum::http::Request<axum::body::Body>, next: Next) -> Response {
+    let mut response = next.run(request).await;
+    response.headers_mut().insert(
+        axum::http::header::CACHE_CONTROL,
+        axum::http::HeaderValue::from_static("no-store"),
+    );
+    response
+}
+
 async fn run_admin(listen: String, hub: Arc<Hub>, token: String) -> Result<()> {
     let listener = tokio::net::TcpListener::bind(&listen)
         .await
@@ -2690,8 +3072,26 @@ async fn run_admin(listen: String, hub: Arc<Hub>, token: String) -> Result<()> {
         admin_port: Some(admin_port),
     };
 
-    let app = Router::new()
+    let app = admin_router(ctx);
+    tracing::info!(port = admin_port, "admin API + dashboard up");
+    axum::serve(listener, app).await?;
+    Ok(())
+}
+
+fn admin_router(ctx: AdminCtx) -> Router {
+    Router::new()
         .route("/", get(dashboard))
+        .route("/api/upstreams", get(api_upstreams))
+        .route("/api/upstreams/import", post(api_import_upstreams))
+        .route("/api/upstreams/test", post(api_test_upstreams))
+        .route("/api/upstreams/prune", post(api_prune_upstreams))
+        .route(
+            "/api/upstreams/:id",
+            patch(api_patch_upstream).delete(api_delete_upstream),
+        )
+        .route("/api/upstreams/:id/test", post(api_test_upstream))
+        .route("/api/pool", get(api_pool))
+        .route("/api/test-route", post(api_test_route))
         .route("/api/info", get(api_info))
         .route("/api/nodes", get(api_nodes))
         .route("/api/proxies", get(api_proxies))
@@ -2712,10 +3112,8 @@ async fn run_admin(listen: String, hub: Arc<Hub>, token: String) -> Result<()> {
         .route("/api/node-keys/:pubkey", delete(api_delete_node_key))
         .route("/metrics", get(api_metrics))
         .route("/api/logs", get(api_logs))
-        .with_state(ctx);
-    tracing::info!(port = admin_port, "admin API + dashboard up");
-    axum::serve(listener, app).await?;
-    Ok(())
+        .layer(middleware::from_fn(no_store))
+        .with_state(ctx)
 }
 
 #[derive(Serialize)]
@@ -2742,6 +3140,554 @@ struct InfoJson {
     pending_count: usize,
     /// Whether node_addr/proxy_addr were auto-detected vs explicitly configured.
     addr_inferred: bool,
+}
+
+fn proxy_address(hub: &Hub) -> Option<String> {
+    Some(hub.public_proxy_addr.clone().unwrap_or_else(|| {
+        let bind = hub.proxy_bind_addr;
+        let address = if bind.ip().is_unspecified() {
+            SocketAddr::new(IpAddr::from([127, 0, 0, 1]), bind.port())
+        } else {
+            bind
+        };
+        address.to_string()
+    }))
+}
+
+fn upstream_info(
+    hub: &Hub,
+    runtime: &UpstreamRuntime,
+    stored: crate::store::StoredUpstream,
+) -> UpstreamInfo {
+    let status = upstream_routing_status(runtime);
+    let exit = runtime.exit.lock().unwrap().clone();
+    let total = runtime.dial_total.load(Ordering::Relaxed);
+    let ok = runtime.dial_ok.load(Ordering::Relaxed);
+    let url = proxy_address(hub).map(|address| match hub.store.first_user().ok().flatten() {
+        Some((user, pass)) => format!("http://{user}+{}:{pass}@{address}", stored.name),
+        None => format!("http://+{}@{address}", stored.name),
+    });
+    UpstreamInfo {
+        id: stored.id,
+        name: stored.name,
+        scheme: stored.spec.scheme.to_string(),
+        host: stored.spec.host,
+        port: stored.spec.port,
+        username: stored.spec.username.clone(),
+        has_auth: stored.spec.username.is_some(),
+        group: stored.group,
+        enabled: stored.enabled,
+        status,
+        exit_ip: exit.exit_ip,
+        country: exit.country,
+        city: exit.city,
+        latency_ms: exit.latency_ms,
+        last_checked: runtime.last_checked.load(Ordering::Relaxed),
+        last_error: runtime.last_error.lock().unwrap().clone(),
+        active: runtime.in_flight.load(Ordering::Relaxed),
+        dials: total,
+        success_rate: (total > 0).then(|| ok as f64 * 100.0 / total as f64),
+        bytes: runtime.bytes.load(Ordering::Relaxed),
+        created: stored.created,
+        url,
+    }
+}
+
+async fn api_upstreams(
+    State(ctx): State<AdminCtx>,
+    headers: HeaderMap,
+) -> Result<Json<serde_json::Value>, StatusCode> {
+    if !authed(&headers, &ctx.token) {
+        return Err(StatusCode::UNAUTHORIZED);
+    }
+    ctx.hub.reload_upstreams().await.map_err(ise)?;
+    let runtimes = ctx.hub.upstreams.lock().await;
+    let mut rows = Vec::new();
+    for runtime in runtimes.values() {
+        rows.push(upstream_info(
+            &ctx.hub,
+            runtime,
+            runtime.stored.lock().unwrap().clone(),
+        ));
+    }
+    Ok(Json(serde_json::json!({"upstreams": rows})))
+}
+
+async fn api_import_upstreams(
+    State(ctx): State<AdminCtx>,
+    headers: HeaderMap,
+    Json(req): Json<ImportReq>,
+) -> Result<Json<ImportResponse>, StatusCode> {
+    admin_mutate_ok(&headers, &ctx.token)?;
+    if req.text.len() > 256 * 1024 || req.text.lines().count() > 2000 {
+        return Err(StatusCode::PAYLOAD_TOO_LARGE);
+    }
+
+    if let Some(group) = req.group.as_deref() {
+        Store::validate_token_name(group).map_err(|_| StatusCode::UNPROCESSABLE_ENTITY)?;
+    }
+    let scheme: upstream::Scheme = req
+        .default_scheme
+        .as_deref()
+        .unwrap_or("http")
+        .parse()
+        .map_err(|_| StatusCode::UNPROCESSABLE_ENTITY)?;
+    let parsed = upstream::parse_list(&req.text, scheme);
+    let existing = ctx.hub.store.list_upstreams().map_err(ise)?;
+    let mut reserved_names: std::collections::HashSet<String> = existing
+        .iter()
+        .map(|row| row.name.to_ascii_lowercase())
+        .collect();
+    let mut seen_specs = Vec::<UpstreamSpec>::new();
+    let mut results = Vec::with_capacity(parsed.len());
+    let mut batch = Vec::<(usize, String, UpstreamSpec, Option<String>)>::new();
+    let mut imported = 0;
+    let mut duplicates = 0;
+    let mut errors = 0;
+    let dry_run = req.dry_run.unwrap_or(false);
+
+    for (line, result) in parsed {
+        let spec = match result {
+            Ok(spec) => spec,
+            Err(error) => {
+                errors += 1;
+                results.push(ImportResult {
+                    line,
+                    status: "error".into(),
+                    endpoint: None,
+                    id: None,
+                    name: None,
+                    error: Some(error.to_string()),
+                });
+                continue;
+            }
+        };
+        let matches_spec = |candidate: &UpstreamSpec| {
+            candidate.scheme == spec.scheme
+                && candidate.host.eq_ignore_ascii_case(&spec.host)
+                && candidate.port == spec.port
+                && candidate.username == spec.username
+        };
+        if let Some(row) = existing.iter().find(|row| matches_spec(&row.spec)) {
+            duplicates += 1;
+            results.push(ImportResult {
+                line,
+                status: "duplicate".into(),
+                endpoint: Some(spec.to_url(true)),
+                id: Some(row.id),
+                name: Some(row.name.clone()),
+                error: None,
+            });
+            continue;
+        }
+        if seen_specs.iter().any(matches_spec) {
+            duplicates += 1;
+            results.push(ImportResult {
+                line,
+                status: "duplicate".into(),
+                endpoint: Some(spec.to_url(true)),
+                id: None,
+                name: None,
+                error: None,
+            });
+            continue;
+        }
+        seen_specs.push(spec.clone());
+
+        let base_name = spec.default_name();
+        let mut name = base_name.clone();
+        let mut suffix = 2;
+        while reserved_names.contains(&name.to_ascii_lowercase())
+            || ctx.hub.store.name_taken(&name).map_err(ise)?
+        {
+            let ending = format!("-{suffix}");
+            name = format!(
+                "{}{}",
+                &base_name[..base_name.len().min(63 - ending.len())],
+                ending
+            );
+            suffix += 1;
+        }
+        reserved_names.insert(name.to_ascii_lowercase());
+        let endpoint = Some(spec.to_url(true));
+        if dry_run {
+            results.push(ImportResult {
+                line,
+                status: "valid".into(),
+                endpoint,
+                id: None,
+                name: Some(name),
+                error: None,
+            });
+        } else {
+            let index = results.len();
+            results.push(ImportResult {
+                line,
+                status: "pending".into(),
+                endpoint,
+                id: None,
+                name: Some(name.clone()),
+                error: None,
+            });
+            batch.push((index, name, spec, req.group.clone()));
+        }
+    }
+
+    if !dry_run && !batch.is_empty() {
+        let rows: Vec<_> = batch
+            .iter()
+            .map(|(_, name, spec, group)| (name.clone(), spec.clone(), group.clone()))
+            .collect();
+        let outcomes = ctx.hub.store.add_upstreams(&rows).map_err(ise)?;
+        for ((index, _, spec, _), outcome) in batch.into_iter().zip(outcomes) {
+            let result = &mut results[index];
+            match outcome {
+                Ok(AddUpstream::Inserted(id)) => {
+                    imported += 1;
+                    result.status = "imported".into();
+                    result.id = Some(id);
+                }
+                Ok(AddUpstream::Duplicate(id)) => {
+                    duplicates += 1;
+                    result.status = "duplicate".into();
+                    result.id = Some(id);
+                    result.name = ctx
+                        .hub
+                        .store
+                        .get_upstream(id)
+                        .map_err(ise)?
+                        .map(|row| row.name);
+                }
+                Err(error) => {
+                    errors += 1;
+                    result.status = "error".into();
+                    result.name = None;
+                    result.error = Some(error);
+                }
+            }
+            result.endpoint = Some(spec.to_url(true));
+        }
+    }
+    if imported > 0 {
+        ctx.hub.reload_upstreams().await.map_err(ise)?;
+        ctx.hub.probe_due().await;
+    }
+    Ok(Json(ImportResponse {
+        imported,
+        duplicates,
+        errors,
+        results,
+    }))
+}
+
+async fn api_patch_upstream(
+    State(ctx): State<AdminCtx>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+    Json(req): Json<UpstreamPatch>,
+) -> Result<Json<UpstreamInfo>, StatusCode> {
+    admin_mutate_ok(&headers, &ctx.token)?;
+    let current = ctx
+        .hub
+        .store
+        .get_upstream(id)
+        .map_err(ise)?
+        .ok_or(StatusCode::NOT_FOUND)?;
+    let spec = if let Some(url) = req.url.as_deref() {
+        Some(
+            upstream::parse_line(url, current.spec.scheme)
+                .map_err(|_| StatusCode::UNPROCESSABLE_ENTITY)?,
+        )
+    } else {
+        None
+    };
+    let update = UpstreamUpdate {
+        name: req.name.as_deref(),
+        group: req.group.as_ref().map(|g| g.as_deref()),
+        enabled: req.enabled,
+        spec: spec.as_ref(),
+    };
+    match ctx.hub.store.update_upstream(id, update) {
+        Ok(true) => {}
+        Ok(false) => return Err(StatusCode::NOT_FOUND),
+        Err(error) => {
+            let message = error.to_string();
+            return Err(if error.downcast_ref::<rusqlite::Error>().is_some() {
+                ise(error)
+            } else if message.contains("already in use") || message.contains("already imported") {
+                StatusCode::CONFLICT
+            } else {
+                StatusCode::UNPROCESSABLE_ENTITY
+            });
+        }
+    }
+    ctx.hub.reload_upstreams().await.map_err(ise)?;
+    if req.enabled != Some(false) {
+        ctx.hub.probe_due().await;
+    }
+    let runtime = ctx
+        .hub
+        .upstreams
+        .lock()
+        .await
+        .get(&id)
+        .cloned()
+        .ok_or(StatusCode::NOT_FOUND)?;
+    let stored = runtime.stored.lock().unwrap().clone();
+    Ok(Json(upstream_info(&ctx.hub, &runtime, stored)))
+}
+
+async fn api_test_upstream(
+    State(ctx): State<AdminCtx>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+) -> Result<Json<UpstreamInfo>, StatusCode> {
+    admin_mutate_ok(&headers, &ctx.token)?;
+    ctx.hub.reload_upstreams().await.map_err(ise)?;
+    let runtime = ctx
+        .hub
+        .upstreams
+        .lock()
+        .await
+        .get(&id)
+        .cloned()
+        .ok_or(StatusCode::NOT_FOUND)?;
+    let _ = ctx.hub.probe_one(&runtime).await;
+    let stored = runtime.stored.lock().unwrap().clone();
+    Ok(Json(upstream_info(&ctx.hub, &runtime, stored)))
+}
+
+async fn api_test_upstreams(
+    State(ctx): State<AdminCtx>,
+    headers: HeaderMap,
+) -> Result<Json<serde_json::Value>, StatusCode> {
+    admin_mutate_ok(&headers, &ctx.token)?;
+    ctx.hub.reload_upstreams().await.map_err(ise)?;
+    let started = ctx.hub.start_probes(true).await;
+    Ok(Json(serde_json::json!({"started": started})))
+}
+
+async fn api_prune_upstreams(
+    State(ctx): State<AdminCtx>,
+    headers: HeaderMap,
+) -> Result<Json<serde_json::Value>, StatusCode> {
+    admin_mutate_ok(&headers, &ctx.token)?;
+    let ids: Vec<i64> = ctx
+        .hub
+        .upstreams
+        .lock()
+        .await
+        .iter()
+        .filter_map(|(id, runtime)| (*runtime.status.lock().unwrap() == "down").then_some(*id))
+        .collect();
+    let removed = ctx.hub.store.prune_upstreams(&ids).map_err(ise)?;
+    ctx.hub.reload_upstreams().await.map_err(ise)?;
+    Ok(Json(serde_json::json!({"removed": removed})))
+}
+
+async fn api_delete_upstream(
+    State(ctx): State<AdminCtx>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+) -> Result<StatusCode, StatusCode> {
+    admin_mutate_ok(&headers, &ctx.token)?;
+    if !ctx.hub.store.delete_upstream(id).map_err(ise)? {
+        return Err(StatusCode::NOT_FOUND);
+    }
+    ctx.hub.reload_upstreams().await.map_err(ise)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn api_pool(
+    State(ctx): State<AdminCtx>,
+    headers: HeaderMap,
+) -> Result<Json<serde_json::Value>, StatusCode> {
+    if !authed(&headers, &ctx.token) {
+        return Err(StatusCode::UNAUTHORIZED);
+    }
+    let mut exits = Vec::new();
+    let nodes = ctx.hub.nodes.lock().await;
+    let bytes = ctx.hub.node_bytes.lock().await;
+    let stats = ctx.hub.node_stats.lock().await;
+    let proxy_url = proxy_address(&ctx.hub);
+    let creds = ctx.hub.store.first_user().ok().flatten();
+    for node in nodes.iter() {
+        let report = node.info.lock().unwrap().clone();
+        let (ok, total, error) = stats.get(&node.id.0).cloned().unwrap_or_default();
+        exits.push(PoolExit {
+            id: format!("node:{}", node.id.0),
+            kind: "device".into(),
+            name: node.name.clone(),
+            protocol: "device".into(),
+            group: node.group.clone(),
+            status: if effective_fails(
+                node.fails.load(Ordering::Relaxed),
+                node.last_fail.load(Ordering::Relaxed),
+                unix_now(),
+            ) >= UNHEALTHY_AT
+            {
+                "degraded"
+            } else {
+                "online"
+            }
+            .into(),
+            enabled: true,
+            ip: report.ip,
+            country: report.country,
+            city: report.city,
+            latency_ms: report.latency_ms,
+            success_rate: success_pct(ok, total),
+            dials: total as u64,
+            fails: effective_fails(
+                node.fails.load(Ordering::Relaxed),
+                node.last_fail.load(Ordering::Relaxed),
+                unix_now(),
+            ),
+            last_error: error,
+            bytes: bytes.get(&node.id.0).copied().unwrap_or(0),
+            active: node.in_flight.load(Ordering::Relaxed),
+            since: Some(node.since),
+            version: Some(node.agent_version.clone()),
+            endpoint: None,
+            url: proxy_url.as_deref().map(|proxy| {
+                proxy_pin_url(
+                    creds.as_ref().map(|(u, p)| (u.as_str(), p.as_str())),
+                    &node.name,
+                    proxy,
+                )
+            }),
+            pubkey: Some(node.pubkey.clone()),
+        });
+    }
+    drop(stats);
+    drop(bytes);
+    drop(nodes);
+    for runtime in ctx.hub.upstreams.lock().await.values() {
+        let stored = runtime.stored.lock().unwrap().clone();
+        let report = runtime.exit.lock().unwrap().clone();
+        let mut endpoint = stored.spec.clone();
+        endpoint.username = None;
+        endpoint.password = None;
+        let status = upstream_routing_status(runtime);
+        let status = if status == "healthy" {
+            "online".to_string()
+        } else {
+            status
+        };
+        exits.push(PoolExit {
+            id: format!("up:{}", stored.id),
+            kind: "external".into(),
+            name: stored.name.clone(),
+            protocol: stored.spec.scheme.to_string(),
+            group: stored.group.clone(),
+            status,
+            enabled: stored.enabled,
+            ip: report.exit_ip,
+            country: report.country,
+            city: report.city,
+            latency_ms: report.latency_ms,
+            success_rate: {
+                let total = runtime.dial_total.load(Ordering::Relaxed);
+                (total > 0)
+                    .then(|| runtime.dial_ok.load(Ordering::Relaxed) as f64 * 100.0 / total as f64)
+            },
+            dials: runtime.dial_total.load(Ordering::Relaxed),
+            fails: effective_fails(
+                runtime.fails.load(Ordering::Relaxed),
+                runtime.last_fail.load(Ordering::Relaxed),
+                unix_now(),
+            ),
+            last_error: runtime.last_error.lock().unwrap().clone(),
+            bytes: runtime.bytes.load(Ordering::Relaxed),
+            active: runtime.in_flight.load(Ordering::Relaxed),
+            since: None,
+            version: None,
+            endpoint: Some(endpoint.to_url(true)),
+            url: proxy_url.as_deref().map(|proxy| {
+                proxy_pin_url(
+                    creds.as_ref().map(|(u, p)| (u.as_str(), p.as_str())),
+                    &stored.name,
+                    proxy,
+                )
+            }),
+            pubkey: None,
+        });
+    }
+    Ok(Json(serde_json::json!({"exits": exits})))
+}
+
+async fn api_test_route(
+    State(ctx): State<AdminCtx>,
+    headers: HeaderMap,
+    Json(req): Json<TestRouteReq>,
+) -> Result<Json<serde_json::Value>, StatusCode> {
+    admin_mutate_ok(&headers, &ctx.token)?;
+    let (base, route) = parse_route(&req.username);
+    if ctx.hub.store.auth_required().map_err(ise)?
+        && !ctx
+            .hub
+            .store
+            .list_users()
+            .map_err(ise)?
+            .contains(&base.to_string())
+    {
+        return Err(StatusCode::UNAUTHORIZED);
+    }
+    let (mut exits, session_key) = ctx.hub.route_exits(route).await;
+    ctx.hub.rank_exits(&mut exits, "api.ipify.org");
+    let mut response = serde_json::json!({
+        "ok": false, "exit_ip": null, "exit_name": null, "exit_kind": null,
+        "country": null, "latency_ms": null, "error": "no matching healthy exits"
+    });
+    for exit in exits {
+        let Some(_active) =
+            mux::InFlightGuard::try_new(exit.in_flight.clone(), MAX_INFLIGHT_PER_NODE)
+        else {
+            continue;
+        };
+        let started = Instant::now();
+        let (kind, result) = match exit.id {
+            ExitId::Upstream(id) => {
+                let runtime = ctx.hub.upstreams.lock().await.get(&id).cloned();
+                let Some(runtime) = runtime else { continue };
+                ("external", ctx.hub.probe_one(&runtime).await)
+            }
+            ExitId::Node(_) => {
+                let result = match ctx
+                    .hub
+                    .dial_exit(&exit, "api.ipify.org", 80, Duration::from_secs(10))
+                    .await
+                {
+                    Ok(stream) => probe_stream(stream).await,
+                    Err(error) => Err(error),
+                };
+                ("device", result)
+            }
+        };
+        match result {
+            Ok(probe) => {
+                if let Some(key) = &session_key {
+                    ctx.hub.set_session(key, &exit.name).await;
+                }
+                return Ok(Json(serde_json::json!({
+                    "ok": true,
+                    "exit_ip": probe.exit_ip,
+                    "exit_name": exit.name,
+                    "exit_kind": kind,
+                    "country": probe.country.or(exit.country),
+                    "latency_ms": probe.latency_ms.unwrap_or_else(|| started.elapsed().as_millis().min(u32::MAX as u128) as u32),
+                    "error": null
+                })));
+            }
+            Err(error) => {
+                response = serde_json::json!({
+                    "ok": false, "exit_ip": null, "exit_name": exit.name, "exit_kind": kind,
+                    "country": exit.country, "latency_ms": null, "error": error
+                })
+            }
+        }
+    }
+    Ok(Json(response))
 }
 
 async fn api_info(
@@ -2820,24 +3766,49 @@ async fn api_proxies(
     }
     let creds = ctx.hub.store.first_user().ok().flatten();
     let cred_ref = creds.as_ref().map(|(u, p)| (u.as_str(), p.as_str()));
-    let proxy = ctx
-        .hub
-        .public_proxy_addr
-        .clone()
-        .unwrap_or_else(|| "<hub-host>:8000".to_string());
-    let entries: Vec<ProxyEntry> = ctx
-        .hub
-        .list_node_info()
-        .await
-        .into_iter()
-        .map(|n| ProxyEntry {
-            url: proxy_pin_url(cred_ref, &n.name, &proxy),
-            name: n.name,
-            ip: n.ip,
-            country: n.country,
-            city: n.city,
-        })
-        .collect();
+    let proxy = proxy_address(&ctx.hub).expect("proxy address always has a bound-port fallback");
+    let kind = q.kind.as_deref().unwrap_or("device");
+    if !matches!(kind, "all" | "device" | "external") {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let mut entries: Vec<ProxyEntry> = if kind == "external" {
+        Vec::new()
+    } else {
+        ctx.hub
+            .list_node_info()
+            .await
+            .into_iter()
+            .map(|n| ProxyEntry {
+                url: proxy_pin_url(cred_ref, &n.name, &proxy),
+                name: n.name,
+                ip: n.ip,
+                country: n.country,
+                city: n.city,
+            })
+            .collect()
+    };
+    if matches!(kind, "all" | "external") {
+        let runtimes = ctx.hub.upstreams.lock().await;
+        entries.extend(runtimes.values().filter_map(|runtime| {
+            let stored = runtime.stored.lock().unwrap().clone();
+            if !stored.enabled
+                || !matches!(
+                    upstream_routing_status(runtime).as_str(),
+                    "healthy" | "degraded"
+                )
+            {
+                return None;
+            }
+            let report = runtime.exit.lock().unwrap().clone();
+            Some(ProxyEntry {
+                url: proxy_pin_url(cred_ref, &stored.name, &proxy),
+                name: stored.name,
+                ip: report.exit_ip,
+                country: report.country,
+                city: report.city,
+            })
+        }));
+    }
     if q.format.as_deref() == Some("txt") {
         let body = entries
             .iter()
@@ -3056,8 +4027,11 @@ async fn api_delete_user(
     Path(username): Path<String>,
 ) -> Result<StatusCode, StatusCode> {
     admin_mutate_ok(&headers, &ctx.token)?;
-    ctx.hub.store.delete_user(&username).map_err(ise)?;
-    Ok(StatusCode::NO_CONTENT)
+    match ctx.hub.store.delete_user(&username) {
+        Ok(_) => Ok(StatusCode::NO_CONTENT),
+        Err(error) if error.to_string().contains("final proxy user") => Err(StatusCode::CONFLICT),
+        Err(error) => Err(ise(error)),
+    }
 }
 
 async fn api_update_user_password(
@@ -3205,16 +4179,1135 @@ fn remove_conn(nodes: &mut Vec<NodeEntry>, id: &NodeId, conn_seq: u64) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        admin_mutate_ok, ct_eq, displace_and_push, effective_fails, parse_route, proxy_pin_url,
-        remove_conn, route_rank, success_pct, NodeEntry, NodeId, NodeReport, Route,
-        HEALTH_WINDOW_SECS, UNHEALTHY_AT,
+        admin_mutate_ok, admin_router, ct_eq, displace_and_push, effective_fails, parse_route,
+        proxy_pin_url, remove_conn, route_rank, success_pct, unix_now, AdminCtx, Hub, NodeEntry,
+        NodeId, NodeReport, ProbeFn, ProbeOk, Route, HEALTH_WINDOW_SECS, UNHEALTHY_AT,
     };
     use axum::http::{HeaderMap, HeaderValue, StatusCode};
     use base64::Engine as _;
     use std::collections::HashMap;
-    use std::sync::atomic::{AtomicI64, AtomicU32};
+    use std::sync::atomic::{AtomicI64, AtomicU32, AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
     use tokio::sync::{mpsc, Notify};
+
+    async fn start_admin(hub: Arc<Hub>) -> std::net::SocketAddr {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let app = admin_router(AdminCtx {
+            hub,
+            token: "secret".into(),
+            admin_port: Some(address.port()),
+        });
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        address
+    }
+
+    fn test_hub(store: Arc<crate::store::Store>, probe: ProbeFn) -> Arc<Hub> {
+        Arc::new(Hub {
+            store,
+            tls: None,
+            public_node_addr: None,
+            public_proxy_addr: None,
+            fingerprint: None,
+            node_port: 0,
+            proxy_port: 18080,
+            proxy_bind_addr: "127.0.0.1:18080".parse().unwrap(),
+            udp_relay: None,
+            udp_assoc: tokio::sync::Mutex::new(HashMap::new()),
+            nodes: tokio::sync::Mutex::new(Vec::new()),
+            upstreams: tokio::sync::Mutex::new(HashMap::new()),
+            probe,
+            geo_lookup: Arc::new(|_| Box::pin(async { None })),
+            geo_cache: tokio::sync::Mutex::new(HashMap::new()),
+            probe_slots: Arc::new(tokio::sync::Semaphore::new(8)),
+            pending: tokio::sync::Mutex::new(HashMap::new()),
+            rr: std::sync::atomic::AtomicUsize::new(0),
+            conn_seq: std::sync::atomic::AtomicU64::new(1),
+            sessions: tokio::sync::Mutex::new(HashMap::new()),
+            node_bytes: tokio::sync::Mutex::new(HashMap::new()),
+            user_bytes: tokio::sync::Mutex::new(HashMap::new()),
+            node_stats: tokio::sync::Mutex::new(HashMap::new()),
+            node_conns: Mutex::new(HashMap::new()),
+            last_auth: Mutex::new(HashMap::new()),
+        })
+    }
+
+    async fn admin_request(
+        address: std::net::SocketAddr,
+        method: &str,
+        path: &str,
+        body: &str,
+        authorized: bool,
+        mutate: bool,
+    ) -> (u16, String, String) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut stream = tokio::net::TcpStream::connect(address).await.unwrap();
+        let token = base64::engine::general_purpose::STANDARD.encode("admin:secret");
+        let auth_header = if authorized {
+            format!("Authorization: Basic {token}\r\n")
+        } else {
+            String::new()
+        };
+        let admin_header = if mutate { "X-Warren-Admin: 1\r\n" } else { "" };
+        let request = format!(
+            "{method} {path} HTTP/1.1\r\nHost: localhost\r\n{auth_header}{admin_header}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        stream.write_all(request.as_bytes()).await.unwrap();
+        let mut response = Vec::new();
+        stream.read_to_end(&mut response).await.unwrap();
+        let response = String::from_utf8_lossy(&response).into_owned();
+        let (head, body) = response.split_once("\r\n\r\n").unwrap_or((&response, ""));
+        let status = head
+            .lines()
+            .next()
+            .and_then(|line| line.split_whitespace().nth(1))
+            .and_then(|status| status.parse().ok())
+            .unwrap();
+        (status, head.to_string(), body.to_string())
+    }
+
+    #[tokio::test]
+    async fn upstream_import_api_dry_run_commit_duplicates_and_headers() {
+        use crate::upstream::UpstreamSpec;
+
+        let store = Arc::new(crate::store::Store::open(":memory:").unwrap());
+        store.add_user("u", "p").unwrap();
+        let probe: ProbeFn = Arc::new(|_: UpstreamSpec| {
+            Box::pin(async {
+                Ok(ProbeOk {
+                    exit_ip: Some("198.51.100.9".into()),
+                    latency_ms: Some(12),
+                    ..ProbeOk::default()
+                })
+            })
+        });
+        let hub = test_hub(store.clone(), probe);
+        let api_hub = hub.clone();
+        let address = start_admin(hub).await;
+
+        let (status, _, _) =
+            admin_request(address, "GET", "/api/upstreams", "", false, false).await;
+        assert_eq!(status, 401);
+        let (status, _, _) = admin_request(
+            address,
+            "POST",
+            "/api/upstreams/import",
+            r#"{"text":"http://127.0.0.1:8080"}"#,
+            true,
+            false,
+        )
+        .await;
+        assert_eq!(status, 403);
+
+        let duplicate_lines = "http://127.0.0.1:8080\nhttp://127.0.0.1:8080";
+        let dry_body = serde_json::json!({"text": duplicate_lines, "dry_run": true}).to_string();
+        let (status, headers, body) = admin_request(
+            address,
+            "POST",
+            "/api/upstreams/import",
+            &dry_body,
+            true,
+            true,
+        )
+        .await;
+        assert_eq!(status, 200, "{body}");
+        assert!(headers
+            .to_ascii_lowercase()
+            .contains("cache-control: no-store"));
+        let dry: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(dry["imported"], 0);
+        assert_eq!(dry["duplicates"], 1);
+        assert_eq!(dry["results"][0]["status"], "valid");
+        assert_eq!(store.list_upstreams().unwrap().len(), 0);
+
+        let commit_body = serde_json::json!({"text": duplicate_lines}).to_string();
+        let (status, _, body) = admin_request(
+            address,
+            "POST",
+            "/api/upstreams/import",
+            &commit_body,
+            true,
+            true,
+        )
+        .await;
+        assert_eq!(status, 200, "{body}");
+        let committed: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(committed["imported"], 1);
+        assert_eq!(committed["duplicates"], 1);
+        assert_eq!(store.list_upstreams().unwrap().len(), 1);
+
+        let id = committed["results"][0]["id"].as_i64().unwrap();
+        api_hub
+            .record_probe(
+                id,
+                Ok(ProbeOk {
+                    exit_ip: Some("198.51.100.9".into()),
+                    ..ProbeOk::default()
+                }),
+            )
+            .await;
+        let (status, _, body) = admin_request(
+            address,
+            "GET",
+            "/api/proxies?kind=external",
+            "",
+            true,
+            false,
+        )
+        .await;
+        assert_eq!(status, 200, "{body}");
+        let proxies: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert!(
+            proxies[0]["url"].as_str().unwrap().contains("u+")
+                && proxies[0]["url"]
+                    .as_str()
+                    .unwrap()
+                    .contains("127.0.0.1:18080")
+        );
+
+        let (status, _, _) = admin_request(address, "DELETE", "/api/users/u", "", true, true).await;
+        assert_eq!(status, 409);
+    }
+
+    #[tokio::test]
+    async fn upstream_admin_api_patch_test_pool_export_prune_and_delete() {
+        let store = Arc::new(crate::store::Store::open(":memory:").unwrap());
+        store.add_user("u", "p").unwrap();
+        let id = add_test_upstream(&store, "external", 8080);
+        let other = add_test_upstream(&store, "other", 8081);
+        store.approve_node("device-key", "device").unwrap();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let hook_calls = calls.clone();
+        let hub = test_hub(
+            store.clone(),
+            Arc::new(move |_| {
+                hook_calls.fetch_add(1, Ordering::Relaxed);
+                Box::pin(async {
+                    Ok(ProbeOk {
+                        exit_ip: Some("198.51.100.9".into()),
+                        country: Some("US".into()),
+                        latency_ms: Some(12),
+                        ..ProbeOk::default()
+                    })
+                })
+            }),
+        );
+        hub.reload_upstreams().await.unwrap();
+        let mut node = entry("device-id", 1);
+        node.name = "device".into();
+        node.pubkey = "device-key".into();
+        node.fails.store(3, Ordering::Relaxed);
+        node.last_fail.store(unix_now(), Ordering::Relaxed);
+        hub.add_node(node).await;
+        let address = start_admin(hub.clone()).await;
+        let path = format!("/api/upstreams/{id}");
+        let test_path = format!("{path}/test");
+        let mutations = [
+            ("PATCH", path.as_str(), "{}"),
+            ("POST", test_path.as_str(), ""),
+            ("POST", "/api/upstreams/test", ""),
+            ("POST", "/api/upstreams/prune", ""),
+            ("POST", "/api/test-route", r#"{"username":"u"}"#),
+            ("DELETE", path.as_str(), ""),
+        ];
+        for (method, route, body) in mutations {
+            let (status, headers, _) =
+                admin_request(address, method, route, body, false, true).await;
+            assert_eq!(status, 401, "{method} {route}");
+            assert!(headers
+                .to_ascii_lowercase()
+                .contains("cache-control: no-store"));
+            let (status, _, _) = admin_request(address, method, route, body, true, false).await;
+            assert_eq!(status, 403, "{method} {route}");
+        }
+        for route in ["/api/upstreams", "/api/pool", "/api/proxies?kind=all"] {
+            assert_eq!(
+                admin_request(address, "GET", route, "", false, false)
+                    .await
+                    .0,
+                401
+            );
+        }
+        assert_eq!(calls.load(Ordering::Relaxed), 0);
+        for (patch, expected) in [
+            (r#"{"name":"OTHER"}"#, 409),
+            (r#"{"name":"DEVICE"}"#, 409),
+            (r#"{"name":"bad name"}"#, 422),
+            (r#"{"url":"invalid"}"#, 422),
+            (r#"{"group":"bad group"}"#, 422),
+            (r#"{"url":"127.0.0.1:8081"}"#, 409),
+        ] {
+            assert_eq!(
+                admin_request(address, "PATCH", &path, patch, true, true)
+                    .await
+                    .0,
+                expected,
+                "{patch}"
+            );
+        }
+        assert_eq!(
+            admin_request(address, "PATCH", "/api/upstreams/9999", "{}", true, true)
+                .await
+                .0,
+            404
+        );
+        assert_eq!(
+            admin_request(address, "POST", "/api/upstreams/9999/test", "", true, true)
+                .await
+                .0,
+            404
+        );
+
+        let (status, _, body) = admin_request(
+            address,
+            "PATCH",
+            &path,
+            r#"{"group":null,"enabled":false}"#,
+            true,
+            true,
+        )
+        .await;
+        assert_eq!(status, 200, "{body}");
+        let row: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert!(row["group"].is_null());
+        assert_eq!(row["status"], "disabled");
+        assert_eq!(calls.load(Ordering::Relaxed), 0);
+        assert!(hub.snapshot_named("external").await.is_empty());
+        let (status, _, body) = admin_request(address, "PATCH", &path,
+            r#"{"name":"renamed","group":"new-vendor","enabled":true,"url":"socks5h://alice:upstream-secret@127.0.0.1:9090"}"#, true, true).await;
+        assert_eq!(status, 200, "{body}");
+        assert!(!body.contains("upstream-secret"));
+        let (status, _, body) = admin_request(address, "POST", &test_path, "", true, true).await;
+        assert_eq!(status, 200, "{body}");
+        let row: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(row["name"], "renamed");
+        assert_eq!(row["status"], "healthy");
+        assert_eq!(row["exit_ip"], "198.51.100.9");
+        assert_eq!(row["group"], "new-vendor");
+        assert_eq!(row["scheme"], "socks5h");
+        assert_eq!(row["username"], "alice");
+        assert_eq!(row["has_auth"], true);
+        assert_eq!(row["bytes"], 0);
+        assert_eq!(row["dials"], 0);
+        assert!(row.get("password").is_none());
+
+        let (status, _, body) = admin_request(address, "GET", "/api/pool", "", true, false).await;
+        assert_eq!(status, 200, "{body}");
+        let pool: serde_json::Value = serde_json::from_str(&body).unwrap();
+        let rows = pool["exits"].as_array().unwrap();
+        let device = rows.iter().find(|row| row["kind"] == "device").unwrap();
+        assert_eq!(device["status"], "degraded");
+        assert_eq!(device["pubkey"], "device-key");
+        let external = rows.iter().find(|row| row["name"] == "renamed").unwrap();
+        assert_eq!(external["status"], "online");
+        assert_eq!(external["endpoint"], "socks5h://127.0.0.1:9090");
+        assert!(external["version"].is_null());
+        assert!(external["since"].is_null());
+        assert!(!body.contains("upstream-secret"));
+        let (status, _, body) =
+            admin_request(address, "GET", "/api/upstreams", "", true, false).await;
+        assert_eq!(status, 200);
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&body).unwrap()["upstreams"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
+        assert!(!body.contains("upstream-secret"));
+
+        for (query, expected) in [
+            ("", 1),
+            ("?kind=device", 1),
+            ("?kind=external", 2),
+            ("?kind=all", 3),
+        ] {
+            let (status, _, body) = admin_request(
+                address,
+                "GET",
+                &format!("/api/proxies{query}"),
+                "",
+                true,
+                false,
+            )
+            .await;
+            assert_eq!(status, 200);
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(&body)
+                    .unwrap()
+                    .as_array()
+                    .unwrap()
+                    .len(),
+                expected,
+                "{query}"
+            );
+        }
+        let (status, headers, body) = admin_request(
+            address,
+            "GET",
+            "/api/proxies?kind=all&format=txt",
+            "",
+            true,
+            false,
+        )
+        .await;
+        assert_eq!(status, 200);
+        assert!(headers
+            .to_ascii_lowercase()
+            .contains("content-type: text/plain"));
+        assert_eq!(body.lines().count(), 3);
+        assert!(body.contains("http://u+renamed:p@127.0.0.1:18080"));
+        assert_eq!(
+            admin_request(address, "GET", "/api/proxies?kind=invalid", "", true, false)
+                .await
+                .0,
+            400
+        );
+
+        let before = calls.load(Ordering::Relaxed);
+        let (_, _, body) =
+            admin_request(address, "POST", "/api/upstreams/test", "", true, true).await;
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&body).unwrap()["started"],
+            2
+        );
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(calls.load(Ordering::Relaxed), before + 2);
+        for _ in 0..3 {
+            hub.record_probe(other, Err("offline fixture".into())).await;
+        }
+        let (status, _, body) =
+            admin_request(address, "POST", "/api/upstreams/prune", "", true, true).await;
+        assert_eq!(status, 200);
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&body).unwrap()["removed"],
+            1
+        );
+        assert!(store.get_upstream(other).unwrap().is_none());
+        assert_eq!(
+            admin_request(address, "DELETE", &path, "", true, true)
+                .await
+                .0,
+            204
+        );
+        assert_eq!(
+            admin_request(address, "DELETE", &path, "", true, true)
+                .await
+                .0,
+            404
+        );
+        assert_eq!(
+            admin_request(address, "DELETE", "/api/users/u", "", true, true)
+                .await
+                .0,
+            204
+        );
+    }
+
+    #[tokio::test]
+    async fn upstream_import_validates_limits_redacts_and_deduplicates_by_identity() {
+        let store = Arc::new(crate::store::Store::open(":memory:").unwrap());
+        store
+            .approve_node("key", "http-proxy-example-8080")
+            .unwrap();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let hook_calls = calls.clone();
+        let hub = test_hub(
+            store.clone(),
+            Arc::new(move |_| {
+                hook_calls.fetch_add(1, Ordering::Relaxed);
+                Box::pin(async { Ok(ProbeOk::default()) })
+            }),
+        );
+        let address = start_admin(hub).await;
+        for (body, expected) in [
+            (serde_json::json!({"text":"x".repeat(256 * 1024 + 1)}), 413),
+            (serde_json::json!({"text":"\n".repeat(2001)}), 413),
+            (
+                serde_json::json!({"text":"proxy.example:8080", "group":"bad group"}),
+                422,
+            ),
+            (
+                serde_json::json!({"text":"proxy.example:8080", "default_scheme":"invalid"}),
+                422,
+            ),
+        ] {
+            let (status, _, response) = admin_request(
+                address,
+                "POST",
+                "/api/upstreams/import",
+                &body.to_string(),
+                true,
+                true,
+            )
+            .await;
+            assert_eq!(status, expected, "{response}");
+        }
+        let text = "# comment\r\nhttp://proxy.example:8080\r\nhttp://alice:first-secret@PROXY.example:8080\r\nhttp://alice:changed-secret@proxy.example:8080\r\nnot-a-proxy\r\n";
+        for dry_run in [true, false] {
+            let request = serde_json::json!({"text":text, "group":"vendor", "dry_run":dry_run});
+            let (status, _, body) = admin_request(
+                address,
+                "POST",
+                "/api/upstreams/import",
+                &request.to_string(),
+                true,
+                true,
+            )
+            .await;
+            assert_eq!(status, 200, "{body}");
+            assert!(!body.contains("first-secret") && !body.contains("changed-secret"));
+            let response: serde_json::Value = serde_json::from_str(&body).unwrap();
+            assert_eq!(response["errors"], 1);
+            assert_eq!(response["duplicates"], 1);
+            assert_eq!(response["imported"], if dry_run { 0 } else { 2 });
+            assert_eq!(response["results"][0]["line"], 2);
+            assert_eq!(response["results"][0]["name"], "http-proxy-example-8080-2");
+            assert_eq!(response["results"][1]["name"], "http-PROXY-example-8080-3");
+            if dry_run {
+                assert_eq!(calls.load(Ordering::Relaxed), 0);
+                assert!(store.list_upstreams().unwrap().is_empty());
+            }
+        }
+        let rows = store.list_upstreams().unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[1].spec.password.as_deref(), Some("first-secret"));
+        let (_, _, body) = admin_request(
+            address,
+            "POST",
+            "/api/upstreams/import",
+            &serde_json::json!({"text": text}).to_string(),
+            true,
+            true,
+        )
+        .await;
+        let response: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(response["imported"], 0);
+        assert_eq!(response["duplicates"], 3);
+    }
+
+    #[tokio::test]
+    async fn upstream_route_test_honors_pins_sticky_failover_and_open_user_selectors() {
+        let store = Arc::new(crate::store::Store::open(":memory:").unwrap());
+        let dead = add_test_upstream(&store, "dead", 8080);
+        let live = add_test_upstream(&store, "live", 8081);
+        let hub = test_hub(
+            store.clone(),
+            Arc::new(|spec| {
+                Box::pin(async move {
+                    if spec.port == 8080 {
+                        Err("fixture offline".into())
+                    } else {
+                        Ok(ProbeOk {
+                            exit_ip: Some("198.51.100.9".into()),
+                            country: Some("US".into()),
+                            latency_ms: Some(7),
+                            ..ProbeOk::default()
+                        })
+                    }
+                })
+            }),
+        );
+        hub.reload_upstreams().await.unwrap();
+        for id in [dead, live] {
+            hub.record_probe(
+                id,
+                Ok(ProbeOk {
+                    country: Some("US".into()),
+                    ..ProbeOk::default()
+                }),
+            )
+            .await;
+        }
+        hub.set_session("sticky", "dead").await;
+        let address = start_admin(hub.clone()).await;
+        for (username, expected_ok, expected_exit) in [
+            ("+dead", false, "dead"),
+            ("-session-sticky", false, "dead"),
+            ("", true, "live"),
+            ("-type-external", true, "live"),
+            ("-group-VENDOR", true, "live"),
+            ("-region-us", true, "live"),
+            ("-session-sticky", true, "live"),
+        ] {
+            let (status, _, body) = admin_request(
+                address,
+                "POST",
+                "/api/test-route",
+                &serde_json::json!({"username": username}).to_string(),
+                true,
+                true,
+            )
+            .await;
+            assert_eq!(status, 200, "{body}");
+            let response: serde_json::Value = serde_json::from_str(&body).unwrap();
+            assert_eq!(response["ok"], expected_ok, "{username}: {body}");
+            assert_eq!(response["exit_name"], expected_exit, "{username}: {body}");
+            assert_eq!(response["exit_kind"], "external");
+        }
+        assert_eq!(hub.session_node("sticky").await.as_deref(), Some("live"));
+        let (_, _, body) = admin_request(
+            address,
+            "POST",
+            "/api/test-route",
+            r#"{"username":"-type-device"}"#,
+            true,
+            true,
+        )
+        .await;
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&body).unwrap()["ok"],
+            false
+        );
+        store.add_user("u", "p").unwrap();
+        assert_eq!(
+            admin_request(
+                address,
+                "POST",
+                "/api/test-route",
+                r#"{"username":"unknown+live"}"#,
+                true,
+                true
+            )
+            .await
+            .0,
+            401
+        );
+        assert_eq!(
+            admin_request(
+                address,
+                "POST",
+                "/api/test-route",
+                r#"{"username":"u+live"}"#,
+                true,
+                true
+            )
+            .await
+            .0,
+            200
+        );
+        let runtime = hub.upstreams.lock().await[&live].clone();
+        assert_eq!(runtime.dial_total.load(Ordering::Relaxed), 0);
+        assert_eq!(runtime.bytes.load(Ordering::Relaxed), 0);
+    }
+
+    fn add_test_upstream(store: &crate::store::Store, name: &str, port: u16) -> i64 {
+        let spec = crate::upstream::parse_line(
+            &format!("127.0.0.1:{port}"),
+            crate::upstream::Scheme::Http,
+        )
+        .unwrap();
+        let crate::store::AddUpstream::Inserted(id) =
+            store.add_upstream(name, &spec, Some("vendor")).unwrap()
+        else {
+            panic!("expected a new upstream");
+        };
+        id
+    }
+
+    #[tokio::test]
+    async fn upstream_probe_health_transitions_and_geo_cache() {
+        let store = Arc::new(crate::store::Store::open(":memory:").unwrap());
+        let id = add_test_upstream(&store, "probe", 8080);
+        let geo_calls = Arc::new(AtomicUsize::new(0));
+        let hook_calls = geo_calls.clone();
+        let mut hub = test_hub(
+            store,
+            Arc::new(|_| Box::pin(async { Err("unused".into()) })),
+        );
+        Arc::get_mut(&mut hub).unwrap().geo_lookup = Arc::new(move |ip| {
+            hook_calls.fetch_add(1, Ordering::Relaxed);
+            Box::pin(async move {
+                (ip == "198.51.100.9")
+                    .then(|| (Some("United States".into()), Some("New York".into())))
+            })
+        });
+        hub.reload_upstreams().await.unwrap();
+        let runtime = hub.upstreams.lock().await[&id].clone();
+        assert_eq!(*runtime.status.lock().unwrap(), "pending");
+        assert!(hub.snapshot().await.is_empty());
+        assert_eq!(hub.snapshot_named("PROBE").await.len(), 1);
+
+        let probe = ProbeOk {
+            exit_ip: Some("198.51.100.9".into()),
+            latency_ms: Some(12),
+            ..ProbeOk::default()
+        };
+        hub.record_probe(id, Ok(probe.clone())).await;
+        assert_eq!(*runtime.status.lock().unwrap(), "healthy");
+        assert_eq!(hub.snapshot_region("united states").await.len(), 1);
+        assert_eq!(
+            runtime.exit.lock().unwrap().city.as_deref(),
+            Some("New York")
+        );
+        assert!((270..=330).contains(
+            &(runtime.next_probe_at.load(Ordering::Relaxed)
+                - runtime.last_checked.load(Ordering::Relaxed))
+        ));
+
+        runtime.fails.store(3, Ordering::Relaxed);
+        runtime.last_fail.store(unix_now(), Ordering::Relaxed);
+        hub.record_probe(id, Ok(probe.clone())).await;
+        assert_eq!(*runtime.status.lock().unwrap(), "degraded");
+        assert_eq!(hub.snapshot_group("VENDOR").await.len(), 1);
+        runtime
+            .last_fail
+            .store(unix_now() - HEALTH_WINDOW_SECS - 1, Ordering::Relaxed);
+        assert_eq!(super::upstream_routing_status(&runtime), "healthy");
+        assert_eq!(
+            geo_calls.load(Ordering::Relaxed),
+            1,
+            "repeat exit IP should reuse geo"
+        );
+
+        for (failures, retry_seconds) in [(1, 300), (2, 600), (3, 1200), (4, 1800), (5, 1800)] {
+            hub.record_probe(id, Err("fixture failure".into())).await;
+            assert_eq!(runtime.probe_fails.load(Ordering::Relaxed), failures);
+            assert_eq!(
+                runtime.next_probe_at.load(Ordering::Relaxed)
+                    - runtime.last_checked.load(Ordering::Relaxed),
+                retry_seconds
+            );
+            assert_eq!(
+                *runtime.status.lock().unwrap(),
+                if failures < 3 { "healthy" } else { "down" }
+            );
+        }
+        assert!(hub.snapshot().await.is_empty());
+        assert_eq!(
+            hub.snapshot_named("probe").await.len(),
+            1,
+            "down exits remain pinnable"
+        );
+        hub.record_probe(id, Ok(probe)).await;
+        assert_eq!(*runtime.status.lock().unwrap(), "healthy");
+        assert_eq!(runtime.probe_fails.load(Ordering::Relaxed), 0);
+        assert!(runtime.last_error.lock().unwrap().is_none());
+
+        for _ in 0..2 {
+            hub.record_probe(
+                id,
+                Ok(ProbeOk {
+                    exit_ip: Some("203.0.113.2".into()),
+                    ..ProbeOk::default()
+                }),
+            )
+            .await;
+        }
+        assert_eq!(
+            geo_calls.load(Ordering::Relaxed),
+            2,
+            "geo misses should also be cached"
+        );
+        assert_eq!(runtime.dial_total.load(Ordering::Relaxed), 0);
+        assert_eq!(runtime.bytes.load(Ordering::Relaxed), 0);
+        assert!(
+            hub.user_bytes.lock().await.is_empty(),
+            "probes must not meter user traffic"
+        );
+    }
+
+    #[tokio::test]
+    async fn upstream_probes_obey_global_limit_force_tests_and_release_cancelled_slots() {
+        let store = Arc::new(crate::store::Store::open(":memory:").unwrap());
+        let ids: Vec<_> = (0..12)
+            .map(|index| add_test_upstream(&store, &format!("probe-{index}"), 8000 + index))
+            .collect();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let hook_calls = calls.clone();
+        let gate = Arc::new(tokio::sync::Semaphore::new(0));
+        let hook_gate = gate.clone();
+        let hub = test_hub(
+            store,
+            Arc::new(move |_| {
+                let gate = hook_gate.clone();
+                let calls = hook_calls.clone();
+                Box::pin(async move {
+                    calls.fetch_add(1, Ordering::Relaxed);
+                    gate.acquire().await.unwrap().forget();
+                    Ok(ProbeOk::default())
+                })
+            }),
+        );
+        hub.reload_upstreams().await.unwrap();
+        assert_eq!(hub.probe_due().await, 12);
+        for _ in 0..20 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(
+            calls.load(Ordering::Relaxed),
+            8,
+            "at most eight probes may run"
+        );
+        assert_eq!(
+            hub.start_probes(true).await,
+            0,
+            "already queued probes should not duplicate"
+        );
+        gate.add_permits(12);
+        for _ in 0..30 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(calls.load(Ordering::Relaxed), 12);
+        assert_eq!(
+            hub.probe_due().await,
+            0,
+            "healthy probes should honor their schedule"
+        );
+        assert_eq!(
+            hub.start_probes(true).await,
+            12,
+            "manual test must bypass the schedule"
+        );
+        gate.add_permits(12);
+        for _ in 0..30 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(calls.load(Ordering::Relaxed), 24);
+        assert_eq!(hub.probe_slots.available_permits(), 8);
+
+        let runtime = hub.upstreams.lock().await[&ids[0]].clone();
+        let task_hub = hub.clone();
+        let task_runtime = runtime.clone();
+        let task = tokio::spawn(async move { task_hub.probe_one(&task_runtime).await });
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(hub.probe_slots.available_permits(), 7);
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        assert_eq!(hub.probe_slots.available_permits(), 8);
+        assert!(
+            runtime.probe_lock.try_lock().is_ok(),
+            "cancellation should release the per-exit lock"
+        );
+    }
+
+    #[tokio::test]
+    async fn upstream_default_probe_tunnels_to_ip_service_and_validates_response() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let fixture = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut head = Vec::new();
+            while !head.ends_with(b"\r\n\r\n") {
+                head.push(stream.read_u8().await.unwrap());
+            }
+            assert!(head.starts_with(b"CONNECT api.ipify.org:80 HTTP/1.1\r\n"));
+            stream
+                .write_all(b"HTTP/1.1 200 Connection established\r\n\r\n")
+                .await
+                .unwrap();
+            head.clear();
+            while !head.ends_with(b"\r\n\r\n") {
+                head.push(stream.read_u8().await.unwrap());
+            }
+            assert_eq!(
+                head,
+                b"GET /?format=text HTTP/1.0\r\nHost: api.ipify.org\r\nConnection: close\r\n\r\n"
+            );
+            stream
+                .write_all(b"HTTP/1.0 200 OK\r\n\r\n198.51.100.9\n")
+                .await
+                .unwrap();
+        });
+        let spec = crate::upstream::parse_line(&address.to_string(), crate::upstream::Scheme::Http)
+            .unwrap();
+        let result = super::probe_upstream(spec).await.unwrap();
+        assert_eq!(result.exit_ip.as_deref(), Some("198.51.100.9"));
+        assert!(result.latency_ms.is_some());
+        fixture.await.unwrap();
+
+        for (response, expected) in [
+            (
+                b"HTTP/1.0 503 Unavailable\r\n\r\n198.51.100.9".to_vec(),
+                "probe returned HTTP 503",
+            ),
+            (
+                b"HTTP/1.0 200 OK\r\n\r\nnot-an-ip".to_vec(),
+                "invalid exit IP in probe response",
+            ),
+            (vec![b'x'; 4097], "probe response too large"),
+            (
+                b"missing HTTP headers".to_vec(),
+                "invalid probe HTTP response",
+            ),
+        ] {
+            let (client, mut server) = tokio::io::duplex(8192);
+            let fixture = tokio::spawn(async move {
+                let mut head = Vec::new();
+                while !head.ends_with(b"\r\n\r\n") {
+                    head.push(server.read_u8().await.unwrap());
+                }
+                server.write_all(&response).await.unwrap();
+            });
+            assert_eq!(super::probe_stream(client).await.unwrap_err(), expected);
+            fixture.await.unwrap();
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn upstream_probe_stream_and_geo_have_bounded_io() {
+        let (client, _server) = tokio::io::duplex(1);
+        let started = tokio::time::Instant::now();
+        assert_eq!(
+            super::probe_stream(client).await.unwrap_err(),
+            "probe response timed out"
+        );
+        assert_eq!(started.elapsed(), std::time::Duration::from_secs(3));
+        let store = Arc::new(crate::store::Store::open(":memory:").unwrap());
+        let id = add_test_upstream(&store, "slow-geo", 8080);
+        let mut hub = test_hub(
+            store,
+            Arc::new(|_| {
+                Box::pin(async {
+                    Ok(ProbeOk {
+                        exit_ip: Some("198.51.100.9".into()),
+                        ..ProbeOk::default()
+                    })
+                })
+            }),
+        );
+        Arc::get_mut(&mut hub).unwrap().geo_lookup = Arc::new(|_| Box::pin(std::future::pending()));
+        hub.reload_upstreams().await.unwrap();
+        let runtime = hub.upstreams.lock().await[&id].clone();
+        let started = tokio::time::Instant::now();
+        assert!(hub.probe_one(&runtime).await.is_ok());
+        assert_eq!(started.elapsed(), std::time::Duration::from_secs(2));
+        assert_eq!(
+            *runtime.status.lock().unwrap(),
+            "healthy",
+            "geo failure must not mark the upstream down"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn upstream_probe_timeout_updates_health_and_bounds_queue_wait() {
+        let store = Arc::new(crate::store::Store::open(":memory:").unwrap());
+        let id = add_test_upstream(&store, "timeout", 8080);
+        let hub = test_hub(store, Arc::new(|_| Box::pin(std::future::pending())));
+        hub.reload_upstreams().await.unwrap();
+        let runtime = hub.upstreams.lock().await[&id].clone();
+        for _ in 0..3 {
+            let started = tokio::time::Instant::now();
+            assert_eq!(
+                hub.probe_one(&runtime).await.unwrap_err(),
+                "probe timed out"
+            );
+            assert_eq!(started.elapsed(), std::time::Duration::from_secs(15));
+        }
+        assert_eq!(*runtime.status.lock().unwrap(), "down");
+        assert_eq!(runtime.probe_fails.load(Ordering::Relaxed), 3);
+        assert_eq!(hub.probe_slots.available_permits(), 8);
+        let _held_lock = runtime.probe_lock.lock().await;
+        let started = tokio::time::Instant::now();
+        assert_eq!(
+            hub.probe_one(&runtime).await.unwrap_err(),
+            "probe timed out"
+        );
+        assert_eq!(started.elapsed(), std::time::Duration::from_secs(15));
+        assert_eq!(
+            runtime.probe_fails.load(Ordering::Relaxed),
+            3,
+            "waiting on another probe is not a failed network probe"
+        );
+    }
+
+    #[tokio::test]
+    async fn upstream_probe_discards_results_after_edit_disable_or_delete() {
+        use crate::store::UpstreamUpdate;
+        for mutation in ["edit", "disable", "delete"] {
+            let store = Arc::new(crate::store::Store::open(":memory:").unwrap());
+            let id = add_test_upstream(&store, "edited", 8080);
+            let gate = Arc::new(tokio::sync::Semaphore::new(0));
+            let hook_gate = gate.clone();
+            let hub = test_hub(
+                store.clone(),
+                Arc::new(move |_| {
+                    let gate = hook_gate.clone();
+                    Box::pin(async move {
+                        gate.acquire().await.unwrap().forget();
+                        Ok(ProbeOk {
+                            exit_ip: Some("198.51.100.9".into()),
+                            ..ProbeOk::default()
+                        })
+                    })
+                }),
+            );
+            hub.reload_upstreams().await.unwrap();
+            let runtime = hub.upstreams.lock().await[&id].clone();
+            let task_hub = hub.clone();
+            let task_runtime = runtime.clone();
+            let task = tokio::spawn(async move { task_hub.probe_one(&task_runtime).await });
+            for _ in 0..10 {
+                tokio::task::yield_now().await;
+            }
+            assert_eq!(hub.probe_slots.available_permits(), 7);
+            match mutation {
+                "edit" => {
+                    let spec = crate::upstream::parse_line(
+                        "127.0.0.1:9090",
+                        crate::upstream::Scheme::Http,
+                    )
+                    .unwrap();
+                    store
+                        .update_upstream(
+                            id,
+                            UpstreamUpdate {
+                                spec: Some(&spec),
+                                ..UpstreamUpdate::default()
+                            },
+                        )
+                        .unwrap();
+                }
+                "disable" => {
+                    store
+                        .update_upstream(
+                            id,
+                            UpstreamUpdate {
+                                enabled: Some(false),
+                                ..UpstreamUpdate::default()
+                            },
+                        )
+                        .unwrap();
+                }
+                _ => {
+                    store.delete_upstream(id).unwrap();
+                }
+            }
+            hub.reload_upstreams().await.unwrap();
+            gate.add_permits(1);
+            task.await.unwrap().unwrap();
+            assert_eq!(runtime.last_checked.load(Ordering::Relaxed), 0);
+            assert!(runtime.exit.lock().unwrap().exit_ip.is_none());
+            assert_eq!(
+                *runtime.status.lock().unwrap(),
+                if mutation == "disable" {
+                    "disabled"
+                } else {
+                    "pending"
+                }
+            );
+            if mutation == "delete" {
+                assert!(hub.upstreams.lock().await.is_empty());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn upstream_store_errors_require_proxy_auth() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let directory =
+            std::env::temp_dir().join(format!("warren-fail-closed-{}", rand::random::<u64>()));
+        std::fs::create_dir(&directory).unwrap();
+        let path = directory.join("warren.db");
+        let store = Arc::new(crate::store::Store::open(path.to_str().unwrap()).unwrap());
+        let id = add_test_upstream(&store, "external", 8080);
+        let hub = test_hub(
+            store,
+            Arc::new(|_| Box::pin(async { Err("unused".into()) })),
+        );
+        hub.reload_upstreams().await.unwrap();
+        hub.record_probe(id, Ok(ProbeOk::default())).await;
+        rusqlite::Connection::open(&path)
+            .unwrap()
+            .execute_batch("DROP TABLE proxy_users")
+            .unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let task = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            super::handle_client(stream, hub).await.unwrap();
+        });
+        let mut client = tokio::net::TcpStream::connect(address).await.unwrap();
+        client
+            .write_all(b"CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n")
+            .await
+            .unwrap();
+        let mut response = String::new();
+        client.read_to_string(&mut response).await.unwrap();
+        assert!(response.starts_with("HTTP/1.1 407"), "{response}");
+        task.await.unwrap();
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn upstream_route_device_send_failure_and_timeout_remove_pending_dials() {
+        let store = Arc::new(crate::store::Store::open(":memory:").unwrap());
+        let hub = test_hub(
+            store,
+            Arc::new(|_| Box::pin(async { Err("unused".into()) })),
+        );
+        hub.add_node(entry("offline-device", 1)).await;
+        let exit = hub.snapshot_named("N").await.pop().unwrap();
+        assert!(hub
+            .dial_exit(
+                &exit,
+                "api.ipify.org",
+                80,
+                std::time::Duration::from_secs(10)
+            )
+            .await
+            .is_err());
+        assert!(hub.pending.lock().await.is_empty());
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let mut node = entry("stalled-device", 2);
+        node.name = "stalled".into();
+        node.tx = tx;
+        hub.add_node(node).await;
+        let exit = hub.snapshot_named("stalled").await.pop().unwrap();
+        let started = tokio::time::Instant::now();
+        assert!(hub
+            .dial_exit(
+                &exit,
+                "api.ipify.org",
+                80,
+                std::time::Duration::from_secs(10)
+            )
+            .await
+            .is_err());
+        assert_eq!(started.elapsed(), std::time::Duration::from_secs(10));
+        assert!(hub.pending.lock().await.is_empty());
+    }
+
+    #[test]
+    fn proxy_urls_use_public_or_actual_bound_address() {
+        let store = Arc::new(crate::store::Store::open(":memory:").unwrap());
+        let mut hub = test_hub(
+            store,
+            Arc::new(|_| Box::pin(async { Err("unused".into()) })),
+        );
+        let hub = Arc::get_mut(&mut hub).unwrap();
+        for (bind, expected) in [
+            ("0.0.0.0:12345", "127.0.0.1:12345"),
+            ("[::]:23456", "127.0.0.1:23456"),
+            ("192.0.2.1:34567", "192.0.2.1:34567"),
+            ("[::1]:45678", "[::1]:45678"),
+        ] {
+            hub.proxy_bind_addr = bind.parse().unwrap();
+            assert_eq!(super::proxy_address(hub).as_deref(), Some(expected));
+        }
+        hub.public_proxy_addr = Some("proxy.example:56789".into());
+        assert_eq!(
+            super::proxy_address(hub).as_deref(),
+            Some("proxy.example:56789")
+        );
+    }
+
+    #[test]
+    fn final_user_cannot_be_deleted_while_upstreams_exist() {
+        let store = crate::store::Store::open(":memory:").unwrap();
+        store.add_user("u", "p").unwrap();
+        let spec =
+            crate::upstream::parse_line("127.0.0.1:8080", crate::upstream::Scheme::Http).unwrap();
+        store.add_upstream("test", &spec, None).unwrap();
+        assert!(store.delete_user("u").is_err());
+        assert!(store.check_user("u", "p").unwrap());
+    }
 
     // The /api/proxies URL-building decision across its input space: proxy user
     // present vs absent, and the newline join used by ?format=txt. The device
