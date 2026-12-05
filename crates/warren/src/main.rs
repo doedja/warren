@@ -28,6 +28,41 @@ enum Command {
     Node(node::NodeArgs),
     /// (hub side) Mint an enrollment token for a new node.
     Enroll(hub::EnrollArgs),
+    /// Manage upstream proxy servers.
+    #[command(subcommand)]
+    Proxy(ProxyCommand),
+}
+
+#[derive(Subcommand, Debug)]
+enum ProxyCommand {
+    /// Import proxies from a file or stdin.
+    Import {
+        /// Path to proxy list file, or "-" for stdin
+        file: String,
+        /// Group name for imported proxies
+        #[arg(long)]
+        group: Option<String>,
+        /// Default scheme for lines without explicit scheme
+        #[arg(long, default_value = "http")]
+        scheme: String,
+        /// Path to warren.db
+        #[arg(long, env = "WARREN_DB", default_value = "warren.db")]
+        db: String,
+    },
+    /// List all configured proxies.
+    List {
+        /// Path to warren.db
+        #[arg(long, env = "WARREN_DB", default_value = "warren.db")]
+        db: String,
+    },
+    /// Remove a proxy by name or ID.
+    Rm {
+        /// Proxy name or ID to remove
+        name_or_id: String,
+        /// Path to warren.db
+        #[arg(long, env = "WARREN_DB", default_value = "warren.db")]
+        db: String,
+    },
 }
 
 #[tokio::main]
@@ -39,6 +74,23 @@ async fn main() -> Result<()> {
         Command::Hub(args) => hub::run(args).await,
         Command::Node(args) => node::run(args).await,
         Command::Enroll(args) => hub::enroll(args).await,
+        Command::Proxy(proxy_cmd) => match proxy_cmd {
+            ProxyCommand::Import {
+                file,
+                group,
+                scheme,
+                db,
+            } => {
+                let scheme = scheme
+                    .parse()
+                    .map_err(|_| anyhow::anyhow!("Invalid scheme: {}", scheme))?;
+                warren::proxy_cli::import_proxies(&file, group, scheme, &db)
+            }
+            ProxyCommand::List { db } => warren::proxy_cli::list_proxies(&db),
+            ProxyCommand::Rm { name_or_id, db } => {
+                warren::proxy_cli::remove_proxy(&name_or_id, &db)
+            }
+        },
     }
 }
 
