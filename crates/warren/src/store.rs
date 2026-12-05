@@ -1,10 +1,101 @@
+use crate::upstream::UpstreamSpec;
 use anyhow::Result;
-use rusqlite::Connection;
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior};
 use std::sync::Mutex;
 use std::time::SystemTime;
 
+/// Persistent hub state. Upstream credentials are plaintext, like proxy-user
+/// passwords, so operators must protect `warren.db` from untrusted readers.
 pub struct Store {
     conn: Mutex<Connection>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StoredUpstream {
+    pub id: i64,
+    pub name: String,
+    pub spec: UpstreamSpec,
+    pub group: Option<String>,
+    pub enabled: bool,
+    pub created: i64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AddUpstream {
+    Inserted(i64),
+    Duplicate(i64),
+}
+
+/// Missing fields retain their values; `Some(None)` explicitly clears a group.
+#[derive(Default)]
+pub struct UpstreamUpdate<'a> {
+    pub name: Option<&'a str>,
+    pub group: Option<Option<&'a str>>,
+    pub enabled: Option<bool>,
+    pub spec: Option<&'a UpstreamSpec>,
+}
+
+fn upstream_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<StoredUpstream> {
+    let scheme: String = row.get(2)?;
+    let scheme = scheme.parse().map_err(|error| {
+        rusqlite::Error::FromSqlConversionFailure(2, rusqlite::types::Type::Text, Box::new(error))
+    })?;
+    Ok(StoredUpstream {
+        id: row.get(0)?,
+        name: row.get(1)?,
+        spec: UpstreamSpec {
+            scheme,
+            host: row.get(3)?,
+            port: row.get(4)?,
+            username: row.get(5)?,
+            password: row.get(6)?,
+        },
+        group: row.get(7)?,
+        enabled: row.get(8)?,
+        created: row.get(9)?,
+    })
+}
+
+fn upstream_id(conn: &Connection, spec: &UpstreamSpec) -> Result<Option<i64>> {
+    Ok(conn
+        .query_row(
+            "SELECT id FROM upstreams
+             WHERE scheme = ?1 AND lower(host) = lower(?2) AND port = ?3 AND username IS ?4
+             ORDER BY id LIMIT 1",
+            rusqlite::params![spec.scheme.as_str(), spec.host, spec.port, spec.username],
+            |row| row.get(0),
+        )
+        .optional()?)
+}
+
+/// Both exit kinds share a routing selector, including approved offline nodes.
+fn name_taken(
+    conn: &Connection,
+    name: &str,
+    except_upstream: Option<i64>,
+    except_node: Option<&str>,
+) -> Result<bool> {
+    Ok(conn.query_row(
+        "SELECT EXISTS (
+            SELECT 1 FROM upstreams WHERE name = ?1 COLLATE NOCASE AND (?2 IS NULL OR id != ?2)
+            UNION ALL
+            SELECT 1 FROM node_keys WHERE name = ?1 COLLATE NOCASE AND (?3 IS NULL OR pubkey != ?3)
+        )",
+        rusqlite::params![name, except_upstream, except_node],
+        |row| row.get(0),
+    )?)
+}
+
+fn validate_upstream_name(name: &str) -> Result<()> {
+    if name.is_empty()
+        || name.len() > 63
+        || !name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+    {
+        anyhow::bail!("upstream name must be 1 to 63 letters, digits, '.', '_', or '-'");
+    }
+    Ok(())
 }
 
 impl Store {
@@ -30,7 +121,20 @@ impl Store {
                 name TEXT NOT NULL,
                 code TEXT NOT NULL,
                 first_seen INTEGER NOT NULL
-            );",
+            );
+            CREATE TABLE IF NOT EXISTS upstreams (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT NOT NULL UNIQUE COLLATE NOCASE,
+                scheme TEXT NOT NULL,
+                host TEXT NOT NULL,
+                port INTEGER NOT NULL,
+                username TEXT,
+                password TEXT,
+                group_name TEXT,
+                enabled INTEGER NOT NULL DEFAULT 1,
+                created INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);",
         )?;
         // Older hubs stored a blank `WARREN_ENROLL_TOKEN` (Compose's default) as a
         // real token, which auto-approved any node that sent an empty one. Drop
@@ -69,7 +173,7 @@ impl Store {
                 "token name may only contain letters, digits, '.', '_', '-' (it is also the user-group-NAME routing selector)"
             );
         }
-        for marker in ["-session-", "-region-", "-group-"] {
+        for marker in ["-session-", "-region-", "-group-", "-type-"] {
             if name.contains(marker) {
                 anyhow::bail!("token name may not contain '{marker}' (reserved routing selector)");
             }
@@ -206,6 +310,11 @@ impl Store {
                 "proxy username may not contain '-group-' (it is reserved for node-group selection)"
             );
         }
+        if username.contains("-type-") {
+            anyhow::bail!(
+                "proxy username may not contain '-type-' (it is reserved for exit-type selection)"
+            );
+        }
         Ok(())
     }
 
@@ -269,6 +378,150 @@ impl Store {
         Ok(matches)
     }
 
+    /// Settings hold small persisted hub choices, including the generated admin token.
+    pub fn get_setting(&self, key: &str) -> Result<Option<String>> {
+        let conn = self.conn.lock().unwrap();
+        Ok(conn
+            .query_row("SELECT value FROM settings WHERE key = ?1", [key], |row| {
+                row.get(0)
+            })
+            .optional()?)
+    }
+
+    pub fn set_setting(&self, key: &str, value: &str) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO settings (key, value) VALUES (?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            rusqlite::params![key, value],
+        )?;
+        Ok(())
+    }
+
+    /// Import idempotently by endpoint and username. A password change requires
+    /// an explicit edit so re-importing a list never silently replaces a secret.
+    pub fn add_upstream(
+        &self,
+        name: &str,
+        spec: &UpstreamSpec,
+        group: Option<&str>,
+    ) -> Result<AddUpstream> {
+        let mut conn = self.conn.lock().unwrap();
+        // CLI imports may run beside the hub. The transaction makes the dedupe
+        // and shared-name checks atomic across separate database connections.
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if let Some(id) = upstream_id(&tx, spec)? {
+            return Ok(AddUpstream::Duplicate(id));
+        }
+        validate_upstream_name(name)?;
+        if let Some(group) = group {
+            Self::validate_token_name(group)?;
+        }
+        if name_taken(&tx, name, None, None)? {
+            anyhow::bail!("exit name is already in use");
+        }
+        tx.execute(
+            "INSERT INTO upstreams
+             (name, scheme, host, port, username, password, group_name, enabled, created)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 1, ?8)",
+            rusqlite::params![
+                name,
+                spec.scheme.as_str(),
+                spec.host,
+                spec.port,
+                spec.username,
+                spec.password,
+                group,
+                Self::now()
+            ],
+        )?;
+        let id = tx.last_insert_rowid();
+        tx.commit()?;
+        Ok(AddUpstream::Inserted(id))
+    }
+
+    pub fn list_upstreams(&self) -> Result<Vec<StoredUpstream>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, name, scheme, host, port, username, password, group_name, enabled, created
+             FROM upstreams ORDER BY id",
+        )?;
+        let rows = stmt.query_map([], upstream_from_row)?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(Into::into)
+    }
+
+    pub fn get_upstream(&self, id: i64) -> Result<Option<StoredUpstream>> {
+        let conn = self.conn.lock().unwrap();
+        Ok(conn
+            .query_row(
+                "SELECT id, name, scheme, host, port, username, password, group_name, enabled, created
+                 FROM upstreams WHERE id = ?1",
+                [id],
+                upstream_from_row,
+            )
+            .optional()?)
+    }
+
+    /// Apply a partial edit atomically. Dedupe and name collisions are rejected
+    /// before any field changes, including when the new name only changes case.
+    pub fn update_upstream(&self, id: i64, update: UpstreamUpdate<'_>) -> Result<bool> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let existing = tx
+            .query_row(
+                "SELECT id, name, scheme, host, port, username, password, group_name, enabled, created
+                 FROM upstreams WHERE id = ?1",
+                [id],
+                upstream_from_row,
+            )
+            .optional()?;
+        let Some(existing) = existing else {
+            return Ok(false);
+        };
+        let name = update.name.unwrap_or(&existing.name);
+        validate_upstream_name(name)?;
+        if name_taken(&tx, name, Some(id), None)? {
+            anyhow::bail!("exit name is already in use");
+        }
+        let group = update.group.unwrap_or(existing.group.as_deref());
+        if let Some(group) = group {
+            Self::validate_token_name(group)?;
+        }
+        let spec = update.spec.unwrap_or(&existing.spec);
+        if upstream_id(&tx, spec)?.is_some_and(|other_id| other_id != id) {
+            anyhow::bail!("upstream endpoint and username are already imported");
+        }
+        tx.execute(
+            "UPDATE upstreams SET name = ?2, scheme = ?3, host = ?4, port = ?5,
+             username = ?6, password = ?7, group_name = ?8, enabled = ?9 WHERE id = ?1",
+            rusqlite::params![
+                id,
+                name,
+                spec.scheme.as_str(),
+                spec.host,
+                spec.port,
+                spec.username,
+                spec.password,
+                group,
+                update.enabled.unwrap_or(existing.enabled)
+            ],
+        )?;
+        tx.commit()?;
+        Ok(true)
+    }
+
+    pub fn delete_upstream(&self, id: i64) -> Result<bool> {
+        let conn = self.conn.lock().unwrap();
+        Ok(conn.execute("DELETE FROM upstreams WHERE id = ?1", [id])? > 0)
+    }
+
+    /// Check both stored exit kinds, including disabled upstreams and offline nodes.
+    pub fn name_taken(&self, name: &str) -> Result<bool> {
+        let conn = self.conn.lock().unwrap();
+        name_taken(&conn, name, None, None)
+    }
+
     pub fn auth_required(&self) -> Result<bool> {
         let conn = self.conn.lock().unwrap();
         let count: i64 =
@@ -285,47 +538,33 @@ impl Store {
             .unwrap_or(0)
     }
 
-    /// Approve a node pubkey (and drop any matching pending entry).
+    /// Approve a node pubkey (and drop any matching pending entry), respecting
+    /// the shared exit-name namespace just like automatic enrollment.
     pub fn approve_node(&self, pubkey: &str, name: &str) -> Result<()> {
-        let conn = self.conn.lock().unwrap();
-        conn.execute(
-            "INSERT OR REPLACE INTO node_keys (pubkey, name, approved_at) VALUES (?1, ?2, ?3)",
-            rusqlite::params![pubkey, name, Self::now()],
-        )?;
-        conn.execute(
-            "DELETE FROM pending_nodes WHERE pubkey = ?1",
-            rusqlite::params![pubkey],
-        )?;
+        if !self.approve_node_if_name_free(pubkey, name)? {
+            anyhow::bail!("exit name is already in use");
+        }
         Ok(())
     }
 
-    /// Atomically approve `pubkey` under `name` unless an approved node with a
-    /// DIFFERENT key already uses the name (case-insensitive). The check and the
-    /// insert run under one connection lock, so two concurrent enrollments with
-    /// the same name cannot both pass (each would then see the other's row and be
-    /// locked out forever on reconnect). Returns false if the name was taken.
+    /// Check and approve in one transaction so simultaneous imports and node
+    /// enrollments cannot claim the same selector. The node's own key is excluded
+    /// so reconnecting with its existing name remains valid.
     pub fn approve_node_if_name_free(&self, pubkey: &str, name: &str) -> Result<bool> {
-        let conn = self.conn.lock().unwrap();
-        let taken = match conn.query_row(
-            "SELECT 1 FROM node_keys WHERE name = ?1 COLLATE NOCASE AND pubkey != ?2",
-            rusqlite::params![name, pubkey],
-            |_| Ok(()),
-        ) {
-            Ok(_) => true,
-            Err(rusqlite::Error::QueryReturnedNoRows) => false,
-            Err(e) => return Err(e.into()),
-        };
-        if taken {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if name_taken(&tx, name, None, Some(pubkey))? {
             return Ok(false);
         }
-        conn.execute(
+        tx.execute(
             "INSERT OR REPLACE INTO node_keys (pubkey, name, approved_at) VALUES (?1, ?2, ?3)",
             rusqlite::params![pubkey, name, Self::now()],
         )?;
-        conn.execute(
+        tx.execute(
             "DELETE FROM pending_nodes WHERE pubkey = ?1",
             rusqlite::params![pubkey],
         )?;
+        tx.commit()?;
         Ok(true)
     }
 
@@ -342,21 +581,11 @@ impl Store {
         }
     }
 
-    /// True if an approved node OTHER than `pubkey` already uses `name`
-    /// (case-insensitive). Routing markers like `user+name` select by this name,
-    /// so two devices sharing one would route ambiguously; enrollment rejects the
-    /// second.
+    /// True if any upstream or an approved node with another key uses `name`.
+    /// The check also covers offline nodes, whose pins must remain unambiguous.
     pub fn node_name_taken_by_other(&self, name: &str, pubkey: &str) -> Result<bool> {
         let conn = self.conn.lock().unwrap();
-        match conn.query_row(
-            "SELECT 1 FROM node_keys WHERE name = ?1 COLLATE NOCASE AND pubkey != ?2",
-            rusqlite::params![name, pubkey],
-            |_| Ok(()),
-        ) {
-            Ok(_) => Ok(true),
-            Err(rusqlite::Error::QueryReturnedNoRows) => Ok(false),
-            Err(e) => Err(e.into()),
-        }
+        name_taken(&conn, name, None, Some(pubkey))
     }
 
     pub fn list_nodes(&self) -> Result<Vec<(String, String, i64)>> {
@@ -445,6 +674,91 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn upstream_crud_dedupes_and_preserves_updates() -> Result<()> {
+        use crate::upstream::{parse_line, Scheme};
+
+        let store = Store::open(":memory:")?;
+        let spec = parse_line("socks5h://user:pass@Proxy.Example:1080", Scheme::Http).unwrap();
+        let inserted = store.add_upstream("vendor", &spec, Some("residential"))?;
+        let AddUpstream::Inserted(id) = inserted else {
+            panic!("first import must insert");
+        };
+        let duplicate =
+            parse_line("socks5h://user:other@proxy.example:1080", Scheme::Http).unwrap();
+        assert_eq!(
+            store.add_upstream("unused", &duplicate, None)?,
+            AddUpstream::Duplicate(id)
+        );
+        assert_eq!(
+            store.get_upstream(id)?.unwrap().spec.password.as_deref(),
+            Some("pass")
+        );
+        assert!(store.name_taken("VENDOR")?);
+
+        let replacement = parse_line("https://next.example:443", Scheme::Http).unwrap();
+        assert!(store.update_upstream(
+            id,
+            UpstreamUpdate {
+                name: Some("renamed"),
+                group: Some(None),
+                enabled: Some(false),
+                spec: Some(&replacement),
+            },
+        )?);
+        let updated = store.get_upstream(id)?.unwrap();
+        assert_eq!(updated.name, "renamed");
+        assert_eq!(updated.group, None);
+        assert!(!updated.enabled);
+        assert_eq!(updated.spec, replacement);
+        assert_eq!(store.list_upstreams()?.len(), 1);
+        assert!(!store.update_upstream(id + 10, UpstreamUpdate::default())?);
+        assert!(store.delete_upstream(id)?);
+        assert!(!store.delete_upstream(id)?);
+        Ok(())
+    }
+
+    #[test]
+    fn upstream_and_node_names_share_case_insensitive_namespace() -> Result<()> {
+        use crate::upstream::{parse_line, Scheme};
+
+        let store = Store::open(":memory:")?;
+        let spec = parse_line("proxy.example:80", Scheme::Http).unwrap();
+        store.add_upstream("shared", &spec, None)?;
+        assert!(store.node_name_taken_by_other("SHARED", "node-key")?);
+        assert!(!store.approve_node_if_name_free("node-key", "Shared")?);
+        assert!(store.approve_node_if_name_free("node-key", "device")?);
+        assert!(store.name_taken("DEVICE")?);
+        assert!(store
+            .add_upstream(
+                "DEVICE",
+                &parse_line("other.example:80", Scheme::Http).unwrap(),
+                None
+            )
+            .is_err());
+        assert!(store
+            .update_upstream(
+                1,
+                UpstreamUpdate {
+                    name: Some("DeViCe"),
+                    ..UpstreamUpdate::default()
+                }
+            )
+            .is_err());
+        assert!(store.node_name_taken_by_other("device", "other-node-key")?);
+        Ok(())
+    }
+
+    #[test]
+    fn settings_round_trip_and_overwrite() -> Result<()> {
+        let store = Store::open(":memory:")?;
+        assert_eq!(store.get_setting("admin_token")?, None);
+        store.set_setting("admin_token", "first")?;
+        store.set_setting("admin_token", "second")?;
+        assert_eq!(store.get_setting("admin_token")?.as_deref(), Some("second"));
+        Ok(())
+    }
 
     #[test]
     fn test_basic() -> Result<()> {
