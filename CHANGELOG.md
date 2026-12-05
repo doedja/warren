@@ -5,6 +5,69 @@ workflow publishes each version's section here as its GitHub release notes.
 
 [Keep a Changelog]: https://keepachangelog.com/en/1.1.0/
 
+## [0.5.0] - TBD
+
+Major release: external proxies, dashboard redesign, and zero-config hub startup.
+
+### Added
+
+- **External proxy support.** Route traffic through third-party HTTP, HTTPS,
+  SOCKS4, and SOCKS5 proxies alongside your own devices. Import from files,
+  the dashboard, or `--proxy-file` for boot-time loading. The hub probes health
+  and location every 5 minutes. External proxies appear in the unified pool and
+  support all routing modes except UDP.
+- **New routing selectors:** `user-type-device` and `user-type-external` restrict
+  the pool to one kind of exit.
+- **Dashboard on by default.** The hub starts the dashboard on `0.0.0.0:9000`
+  without flags, generates and persists an admin token, and prints it in the
+  banner. No secrets to invent.
+- **Public IP auto-detection.** When `--public-node-addr` is not set, the hub
+  detects its public IP (via `icanhazip.com`) and uses it in the banner and join
+  codes. No manual configuration on VPS.
+- **`warren hub --info`** prints the banner from stored settings (addresses,
+  tokens, join command) without starting the hub. Useful to recover setup details
+  after the initial run.
+- **`install.sh --hub`** installs the hub as a systemd/launchd service with state
+  in `/var/lib/warren`. Zero-flag production deployment.
+- **`warren proxy import`**, `warren proxy list`, `warren proxy rm` for external
+  proxy management from the CLI.
+- **Extended `/api/info`:** now includes `node_port`, `proxy_port`, `admin_port`,
+  `auth_required`, `pending_count`, and `addr_inferred` for dashboard logic.
+- **`PATCH /api/users/:username`** to rotate proxy user passwords. Requires the
+  `X-Warren-Admin` header.
+- **Unified pool API:** `/api/pool` returns a combined view of devices and
+  external proxies with status, location, latency, and success rate.
+- **Route testing:** `/api/test-route` accepts a routing username and tests the
+  selected exit without proxying real traffic.
+
+### Changed
+
+- **Dashboard redesign.** Four tabs (Pool, Connect, Access, Activity) replace the
+  old single-page layout. The Pool tab shows a unified table of devices and
+  external proxies with filtering, search, and per-exit actions. The Connect tab
+  builds proxy URLs with live route testing. Import flow uses server-side parsing
+  with live preview.
+- **Startup banner** now includes the dashboard URL and login, one-paste join
+  command, and a hint for adding external proxies. Admin token and proxy
+  credentials are shown with clear labels.
+- **Settings persistence.** Admin tokens, public addresses, and auto-generated
+  credentials are stored in a `settings` table and reused across restarts.
+- **Friendlier error messages.** Port binding errors suggest which flag to change.
+  Database write errors show the path and hint at permission fixes.
+- **Docker zero-config.** The compose example works with no required env vars.
+  The hub generates everything and prints it in logs.
+- **README rewrite** with Quick Start (one-line hub install), external proxy docs,
+  full routing table, and tightened reference sections.
+
+### Fixed
+
+- Node port and proxy port are now introspected from actual bound listeners and
+  returned in `/api/info`, fixing hardcoded port assumptions in the dashboard.
+- Empty enrollment tokens from older versions are removed at startup instead of
+  shadowing explicit tokens.
+- Blank optional env vars (like `WARREN_ADMIN_LISTEN=""`) are treated as unset,
+  fixing Docker compose edge cases.
+
 ## [0.4.11] - 2026-06-10
 
 Security and robustness release from a full-codebase audit. Update nodes
