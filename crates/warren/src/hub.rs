@@ -867,9 +867,15 @@ pub async fn run(mut args: HubArgs) -> Result<()> {
             }
         };
 
-    // Store addr_inferred flag for api_info to use
+    // Store addr_inferred flag and addresses for --info to use
     if addr_inferred {
         store.set_setting("addr_inferred", "true")?;
+    }
+    if let Some(ref addr) = public_node_addr {
+        store.set_setting("public_node_addr", addr)?;
+    }
+    if let Some(ref addr) = public_proxy_addr {
+        store.set_setting("public_proxy_addr", addr)?;
     }
 
     // The token printed at startup: the one supplied, else one already stored.

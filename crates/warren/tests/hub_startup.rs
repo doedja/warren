@@ -229,3 +229,72 @@ fn blank_optional_settings_are_unset() {
     );
     assert!(printed(&output, "proxy login:").starts_with("warren / "));
 }
+
+#[test]
+fn admin_token_persists_across_restarts() {
+    // Start hub twice, verify the admin token stays the same
+    let dir = TestDir::new();
+
+    // First start
+    let output1 = startup(&dir, None, Some("hub.example.com:7000"));
+    // Banner format is "Login: any username, password: TOKEN"
+    let token1 = printed(&output1, "Login: any username, password:");
+    assert!(!token1.is_empty());
+
+    // Second start (same DB)
+    let output2 = startup(&dir, None, Some("hub.example.com:7000"));
+    let token2 = printed(&output2, "Login: any username, password:");
+
+    // Token should be the same
+    assert_eq!(token1, token2, "admin token should persist across restarts");
+}
+
+#[test]
+fn admin_token_can_be_overridden() {
+    // Verify that env var overrides the stored token
+    let dir = TestDir::new();
+
+    // First start with generated token
+    let output1 = startup(&dir, None, Some("hub.example.com:7000"));
+    let _token1 = printed(&output1, "Login: any username, password:");
+
+    // Second start with explicit override (must provide both listen and token)
+    let output2 = startup_with(
+        &dir,
+        None,
+        Some("hub.example.com:7000"),
+        &[
+            ("WARREN_ADMIN_LISTEN", "127.0.0.1:9000"),
+            ("WARREN_ADMIN_TOKEN", "my-override-token"),
+        ],
+    );
+    let token2 = printed(&output2, "Login: any username, password:");
+
+    // Token should be the override
+    assert_eq!(
+        token2, "my-override-token",
+        "admin token should be overridden"
+    );
+}
+
+#[test]
+fn info_flag_shows_stored_values() {
+    // Start hub to populate DB
+    let dir = TestDir::new();
+    let _ = startup(&dir, Some("test-token"), Some("hub.example.com:7000"));
+
+    // Run with --info flag
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_warren"))
+        .args(["hub", "--info"])
+        .arg("--db")
+        .arg(dir.0.join("warren.db"))
+        .output()
+        .unwrap();
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+
+    // Should show the stored token
+    assert!(stdout.contains("test-token"), "should show stored token");
+    // Should show the banner header
+    assert!(stdout.contains("warren hub is up"), "should show banner");
+}
