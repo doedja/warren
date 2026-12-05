@@ -580,6 +580,53 @@ fn db_parent_dir(db: &str) -> String {
         .unwrap_or_else(|| ".".to_string())
 }
 
+/// Attempt to detect the hub's public IP address via HTTP. Times out after 3s
+/// and returns None on any error. Never panics or blocks startup.
+async fn detect_public_ip() -> Option<String> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    
+    // Use a 3-second timeout to avoid blocking startup
+    let result = tokio::time::timeout(Duration::from_secs(3), async {
+        // Connect to icanhazip.com (supports plain HTTP)
+        let mut stream = tokio::net::TcpStream::connect("icanhazip.com:80").await.ok()?;
+        
+        // Send HTTP GET request
+        stream.write_all(b"GET / HTTP/1.1\r\nHost: icanhazip.com\r\nConnection: close\r\n\r\n").await.ok()?;
+        
+        // Read response
+        let mut buf = Vec::with_capacity(1024);
+        stream.read_to_end(&mut buf).await.ok()?;
+        let response = String::from_utf8_lossy(&buf);
+        
+        // Extract IP from response body (after \r\n\r\n)
+        let body = response.split("\r\n\r\n").nth(1)?;
+        let ip = body.trim();
+        
+        // Validate it's an IP address
+        if ip.parse::<std::net::IpAddr>().is_ok() {
+            Some(ip.to_string())
+        } else {
+            None
+        }
+    })
+    .await;
+    
+    match result {
+        Ok(Some(ip)) => {
+            tracing::debug!(ip = %ip, "detected public IP");
+            Some(ip)
+        }
+        Ok(None) => {
+            tracing::debug!("failed to parse public IP from response");
+            None
+        }
+        Err(_) => {
+            tracing::debug!("public IP detection timed out");
+            None
+        }
+    }
+}
+
 /// Print the secrets and a ready-to-paste join command once at startup, so a
 /// fresh hub is usable without digging through flags or the dashboard.
 fn print_startup(
@@ -651,6 +698,37 @@ pub async fn run(mut args: HubArgs) -> Result<()> {
     };
 
     let store = Arc::new(Store::open(&args.db).with_context(|| format!("open db {}", args.db))?);
+    
+    // Extract actual bound ports for API introspection.
+    let node_port = node_listener.local_addr()?.port();
+    let proxy_port = proxy_listener.local_addr()?.port();
+    
+    // Auto-detect public IP if addresses not provided
+    let mut addr_inferred = false;
+    let (public_node_addr, public_proxy_addr) = match (&args.public_node_addr, &args.public_proxy_addr) {
+        (Some(n), Some(p)) => (Some(n.clone()), Some(p.clone())),
+        _ => {
+            // Try to detect public IP
+            if let Some(ip) = detect_public_ip().await {
+                tracing::info!(ip = %ip, "detected public IP");
+                addr_inferred = true;
+                let node_addr = args.public_node_addr.clone()
+                    .unwrap_or_else(|| format!("{}:{}", ip, node_port));
+                let proxy_addr = args.public_proxy_addr.clone()
+                    .unwrap_or_else(|| format!("{}:{}", ip, proxy_port));
+                (Some(node_addr), Some(proxy_addr))
+            } else {
+                tracing::debug!("could not detect public IP, addresses will be unset");
+                (args.public_node_addr.clone(), args.public_proxy_addr.clone())
+            }
+        }
+    };
+    
+    // Store addr_inferred flag for api_info to use
+    if addr_inferred {
+        store.set_setting("addr_inferred", "true")?;
+    }
+    
     // The token printed at startup: the one supplied, else one already stored.
     let enroll_token = match args.enroll_token.take() {
         Some(tok) => {
@@ -684,7 +762,7 @@ pub async fn run(mut args: HubArgs) -> Result<()> {
         &enroll_token,
         tls_on,
         fingerprint.as_deref(),
-        args.public_node_addr.as_deref(),
+        public_node_addr.as_deref(),
         printed_login,
     );
 
@@ -731,12 +809,6 @@ pub async fn run(mut args: HubArgs) -> Result<()> {
         }
     };
 
-    // Extract actual bound ports for API introspection.
-    let node_port = node_listener.local_addr()?.port();
-    let proxy_port = proxy_listener.local_addr()?.port();
-    // admin_port will be known only after admin server binds, so we'll pass None for now
-    // and update it in run_admin if needed.
-
     // UDP relay shares the proxy address (UDP namespace), so clients send UDP
     // datagrams to the same host:port they use for the proxy. Best-effort: if the
     // bind fails, UDP ASSOCIATE is simply unavailable.
@@ -752,8 +824,8 @@ pub async fn run(mut args: HubArgs) -> Result<()> {
         store,
         tls,
         admin,
-        public_node_addr: args.public_node_addr,
-        public_proxy_addr: args.public_proxy_addr,
+        public_node_addr,
+        public_proxy_addr,
         fingerprint,
         node_port,
         proxy_port,
@@ -2113,9 +2185,10 @@ async fn api_info(
     };
     let auth_required = ctx.hub.store.auth_required().unwrap_or(false);
     let pending_count = ctx.hub.store.list_pending().unwrap_or_default().len();
-    // addr_inferred is currently always false since we haven't implemented auto-detection yet
-    // This will be updated when we add auto-detection
-    let addr_inferred = false;
+    let addr_inferred = ctx.hub.store.get_setting("addr_inferred")
+        .unwrap_or(None)
+        .map(|s| s == "true")
+        .unwrap_or(false);
     
     Ok(Json(InfoJson {
         node_addr: ctx.hub.public_node_addr.clone(),
