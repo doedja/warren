@@ -129,6 +129,9 @@ pub struct HubArgs {
     /// Bearer token required by the admin API.
     #[arg(long, env = "WARREN_ADMIN_TOKEN")]
     pub admin_token: Option<String>,
+    /// Disable the dashboard (which is on by default on :9000).
+    #[arg(long, default_value_t = false)]
+    pub no_dashboard: bool,
     /// Public address nodes dial, shown in the dashboard (e.g. 1.2.3.4:7000).
     #[arg(long, env = "WARREN_PUBLIC_NODE_ADDR")]
     pub public_node_addr: Option<String>,
@@ -685,10 +688,47 @@ pub async fn run(mut args: HubArgs) -> Result<()> {
         printed_login,
     );
 
-    let admin = match (args.admin_listen, args.admin_token) {
-        (Some(l), Some(t)) => Some((l, t)),
-        (Some(_), None) => anyhow::bail!("--admin-listen requires --admin-token"),
-        _ => None,
+    // Dashboard on by default: generate and persist admin token if not provided.
+    // Check in order: command line flag, env var, persisted in DB.
+    let admin = if args.no_dashboard {
+        // Explicitly disabled
+        None
+    } else {
+        match (args.admin_listen, args.admin_token) {
+            (Some(l), Some(t)) => {
+                // Explicit admin token provided, persist it for next time
+                store.set_setting("admin_token", &t)?;
+                Some((l, t))
+            }
+            (Some(l), None) => {
+                // Admin listen address but no token - check DB or generate
+                let token = match store.get_setting("admin_token")? {
+                    Some(t) => t,
+                    None => {
+                        let t = gen_token();
+                        store.set_setting("admin_token", &t)?;
+                        t
+                    }
+                };
+                Some((l, token))
+            }
+            (None, Some(_)) => {
+                // Token but no listen address - ignore token
+                None
+            }
+            (None, None) => {
+                // Dashboard on by default: bind to 0.0.0.0:9000
+                let token = match store.get_setting("admin_token")? {
+                    Some(t) => t,
+                    None => {
+                        let t = gen_token();
+                        store.set_setting("admin_token", &t)?;
+                        t
+                    }
+                };
+                Some(("0.0.0.0:9000".to_string(), token))
+            }
+        }
     };
 
     // Extract actual bound ports for API introspection.
