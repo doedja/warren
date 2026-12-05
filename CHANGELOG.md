@@ -9,6 +9,13 @@ workflow publishes each version's section here as its GitHub release notes.
 
 Major release: external proxies, dashboard redesign, and zero-config hub startup.
 
+### Security
+
+- Minimum Rust is now 1.89 (was 1.88): `rusqlite` 0.43 bundles a SQLite
+  without CVE-2026-119375 (RUSTSEC-2026-0459), and `ed25519-dalek` 3 /
+  `curve25519-dalek` 5.1 fix RUSTSEC-2026-0620. Existing node keys and
+  signatures are unchanged (ed25519 is standardized).
+
 ### Added
 
 - **External proxy support.** Route traffic through third-party HTTP, HTTPS,
