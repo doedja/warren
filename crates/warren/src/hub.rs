@@ -135,6 +135,9 @@ pub struct HubArgs {
     /// Public proxy address, shown in the dashboard (e.g. 1.2.3.4:18080).
     #[arg(long, env = "WARREN_PUBLIC_PROXY_ADDR")]
     pub public_proxy_addr: Option<String>,
+    /// Import proxies from this file at startup and on change (every 30s poll).
+    #[arg(long, env = "WARREN_PROXY_FILE")]
+    pub proxy_file: Option<String>,
 }
 
 #[derive(Args, Debug)]
@@ -642,6 +645,23 @@ pub async fn run(mut args: HubArgs) -> Result<()> {
     };
 
     let store = Arc::new(Store::open(&args.db).with_context(|| format!("open db {}", args.db))?);
+
+    // Start proxy file watcher if configured
+    if let Some(proxy_file) = args.proxy_file.clone() {
+        let db_path = args.db.clone();
+        tokio::spawn(async move {
+            if let Err(e) = crate::proxy_cli::spawn_proxy_file_watch(
+                db_path,
+                proxy_file,
+                crate::upstream::Scheme::Http,
+            )
+            .await
+            {
+                tracing::error!(error = %e, "proxy file watcher failed");
+            }
+        });
+    }
+
     // The token printed at startup: the one supplied, else one already stored.
     let enroll_token = match args.enroll_token.take() {
         Some(tok) => {
