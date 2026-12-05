@@ -214,6 +214,9 @@ pub struct HubConfig {
     pub public_node_addr: Option<String>,
     pub public_proxy_addr: Option<String>,
     pub fingerprint: Option<String>,
+    /// Actual bound ports for introspection.
+    pub node_port: u16,
+    pub proxy_port: u16,
     /// Pre-bound UDP socket for the SOCKS5 UDP relay (shared across associations,
     /// demuxed by client IP). `None` disables UDP ASSOCIATE.
     pub udp_relay: Option<UdpSocket>,
@@ -276,6 +279,9 @@ struct Hub {
     public_node_addr: Option<String>,
     public_proxy_addr: Option<String>,
     fingerprint: Option<String>,
+    /// Actual ports bound by the hub for introspection/API.
+    node_port: u16,
+    proxy_port: u16,
     /// Shared UDP relay socket (SOCKS5 UDP ASSOCIATE) + live associations keyed
     /// by client IP. The relay is reachable at the proxy address on UDP.
     udp_relay: Option<Arc<UdpSocket>>,
@@ -685,6 +691,12 @@ pub async fn run(mut args: HubArgs) -> Result<()> {
         _ => None,
     };
 
+    // Extract actual bound ports for API introspection.
+    let node_port = node_listener.local_addr()?.port();
+    let proxy_port = proxy_listener.local_addr()?.port();
+    // admin_port will be known only after admin server binds, so we'll pass None for now
+    // and update it in run_admin if needed.
+
     // UDP relay shares the proxy address (UDP namespace), so clients send UDP
     // datagrams to the same host:port they use for the proxy. Best-effort: if the
     // bind fails, UDP ASSOCIATE is simply unavailable.
@@ -703,6 +715,8 @@ pub async fn run(mut args: HubArgs) -> Result<()> {
         public_node_addr: args.public_node_addr,
         public_proxy_addr: args.public_proxy_addr,
         fingerprint,
+        node_port,
+        proxy_port,
         udp_relay,
     };
     run_with_listeners(node_listener, proxy_listener, cfg).await
@@ -720,6 +734,8 @@ pub async fn run_with_listeners(
         public_node_addr,
         public_proxy_addr,
         fingerprint,
+        node_port,
+        proxy_port,
         udp_relay,
     } = cfg;
     let hub = Arc::new(Hub {
@@ -728,6 +744,8 @@ pub async fn run_with_listeners(
         public_node_addr,
         public_proxy_addr,
         fingerprint,
+        node_port,
+        proxy_port,
         udp_relay: udp_relay.map(Arc::new),
         udp_assoc: Mutex::new(HashMap::new()),
         nodes: Mutex::new(Vec::new()),
@@ -803,12 +821,9 @@ pub async fn run_with_listeners(
     );
 
     if let Some((listen, token)) = admin {
-        let ctx = AdminCtx {
-            hub: hub.clone(),
-            token,
-        };
+        let h = hub.clone();
         tokio::spawn(async move {
-            if let Err(e) = run_admin(listen, ctx).await {
+            if let Err(e) = run_admin(listen, h, token).await {
                 tracing::error!(error = %e, "admin server stopped");
             }
         });
@@ -1842,6 +1857,7 @@ pub async fn enroll(args: EnrollArgs) -> Result<()> {
 struct AdminCtx {
     hub: Arc<Hub>,
     token: String,
+    admin_port: Option<u16>,
 }
 
 #[derive(Serialize)]
@@ -1901,6 +1917,11 @@ struct TokenResp {
 #[derive(Deserialize)]
 struct UserReq {
     username: String,
+    password: String,
+}
+
+#[derive(Deserialize)]
+struct PasswordUpdateReq {
     password: String,
 }
 
@@ -1973,7 +1994,18 @@ fn ise<E: std::fmt::Display>(e: E) -> StatusCode {
     StatusCode::INTERNAL_SERVER_ERROR
 }
 
-async fn run_admin(listen: String, ctx: AdminCtx) -> Result<()> {
+async fn run_admin(listen: String, hub: Arc<Hub>, token: String) -> Result<()> {
+    let listener = tokio::net::TcpListener::bind(&listen)
+        .await
+        .with_context(|| format!("bind admin {listen}"))?;
+    let admin_port = listener.local_addr()?.port();
+    
+    let ctx = AdminCtx {
+        hub,
+        token,
+        admin_port: Some(admin_port),
+    };
+    
     let app = Router::new()
         .route("/", get(dashboard))
         .route("/api/info", get(api_info))
@@ -1985,7 +2017,10 @@ async fn run_admin(listen: String, ctx: AdminCtx) -> Result<()> {
             delete(api_delete_token).patch(api_rename_token),
         )
         .route("/api/users", get(api_list_users).post(api_create_user))
-        .route("/api/users/:username", delete(api_delete_user))
+        .route(
+            "/api/users/:username",
+            delete(api_delete_user).patch(api_update_user_password),
+        )
         .route("/api/pending", get(api_list_pending))
         .route("/api/pending/:pubkey/approve", post(api_approve_pending))
         .route("/api/pending/:pubkey", delete(api_deny_pending))
@@ -1994,10 +2029,7 @@ async fn run_admin(listen: String, ctx: AdminCtx) -> Result<()> {
         .route("/metrics", get(api_metrics))
         .route("/api/logs", get(api_logs))
         .with_state(ctx);
-    let listener = tokio::net::TcpListener::bind(&listen)
-        .await
-        .with_context(|| format!("bind admin {listen}"))?;
-    tracing::info!(%listen, "admin API + dashboard up");
+    tracing::info!(port = admin_port, "admin API + dashboard up");
     axum::serve(listener, app).await?;
     Ok(())
 }
@@ -2016,6 +2048,16 @@ struct InfoJson {
     install_url: String,
     /// Hub binary version, shown in the dashboard header.
     version: String,
+    /// Actual bound ports for client introspection.
+    node_port: u16,
+    proxy_port: u16,
+    admin_port: Option<u16>,
+    /// Whether proxy authentication is required (at least one user exists).
+    auth_required: bool,
+    /// Count of devices waiting for approval.
+    pending_count: usize,
+    /// Whether node_addr/proxy_addr were auto-detected vs explicitly configured.
+    addr_inferred: bool,
 }
 
 async fn api_info(
@@ -2029,6 +2071,12 @@ async fn api_info(
         Some((u, p)) => (Some(u), Some(p)),
         None => (None, None),
     };
+    let auth_required = ctx.hub.store.auth_required().unwrap_or(false);
+    let pending_count = ctx.hub.store.list_pending().unwrap_or_default().len();
+    // addr_inferred is currently always false since we haven't implemented auto-detection yet
+    // This will be updated when we add auto-detection
+    let addr_inferred = false;
+    
     Ok(Json(InfoJson {
         node_addr: ctx.hub.public_node_addr.clone(),
         proxy_addr: ctx.hub.public_proxy_addr.clone(),
@@ -2038,6 +2086,12 @@ async fn api_info(
         proxy_pass,
         install_url: "https://raw.githubusercontent.com/doedja/warren/main/install.sh".to_string(),
         version: env!("CARGO_PKG_VERSION").to_string(),
+        node_port: ctx.hub.node_port,
+        proxy_port: ctx.hub.proxy_port,
+        admin_port: ctx.admin_port,
+        auth_required,
+        pending_count,
+        addr_inferred,
     }))
 }
 
@@ -2260,6 +2314,7 @@ async fn api_rename_token(
 #[derive(Serialize)]
 struct UserInfo {
     username: String,
+    password: String,
     bytes: u64,
 }
 
@@ -2274,12 +2329,16 @@ async fn api_list_users(
     Ok(Json(
         ctx.hub
             .store
-            .list_users()
+            .list_users_with_passwords()
             .map_err(ise)?
             .into_iter()
-            .map(|username| {
+            .map(|(username, password)| {
                 let b = bytes.get(&username).copied().unwrap_or(0);
-                UserInfo { username, bytes: b }
+                UserInfo {
+                    username,
+                    password,
+                    bytes: b,
+                }
             })
             .collect(),
     ))
@@ -2310,6 +2369,30 @@ async fn api_delete_user(
 ) -> Result<StatusCode, StatusCode> {
     admin_mutate_ok(&headers, &ctx.token)?;
     ctx.hub.store.delete_user(&username).map_err(ise)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn api_update_user_password(
+    State(ctx): State<AdminCtx>,
+    headers: HeaderMap,
+    Path(username): Path<String>,
+    Json(req): Json<PasswordUpdateReq>,
+) -> Result<StatusCode, StatusCode> {
+    admin_mutate_ok(&headers, &ctx.token)?;
+    // Validate the new password (username is already in DB, so only validate password)
+    if req.password.is_empty() {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    // Check if user exists
+    let users = ctx.hub.store.list_users().map_err(ise)?;
+    if !users.contains(&username) {
+        return Err(StatusCode::NOT_FOUND);
+    }
+    // Update the password by calling add_user (which does INSERT OR REPLACE)
+    ctx.hub
+        .store
+        .add_user(&username, &req.password)
+        .map_err(ise)?;
     Ok(StatusCode::NO_CONTENT)
 }
 
