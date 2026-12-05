@@ -72,6 +72,17 @@ pub fn server_acceptor_from_dir(dir: &str) -> Result<(TlsAcceptor, String)> {
     Ok((TlsAcceptor::from(Arc::new(config)), fingerprint))
 }
 
+/// Load the TLS certificate fingerprint from a directory without creating an acceptor.
+/// Returns None if the cert doesn't exist.
+pub fn load_fingerprint_from_dir(dir: &str) -> Result<String> {
+    let cert_path = std::path::Path::new(dir).join("warren-cert.der");
+    if !cert_path.exists() {
+        return Err(anyhow!("cert not found in {}", dir));
+    }
+    let cert_bytes = std::fs::read(&cert_path)?;
+    Ok(hex::encode(Sha256::digest(&cert_bytes)))
+}
+
 /// Write `bytes` to `path` with owner-only permissions from the moment the
 /// file exists (no world-readable window).
 fn write_private(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {

@@ -359,6 +359,22 @@ impl Store {
         Ok(result)
     }
 
+    /// List all proxy users with their passwords and usernames. Used by the
+    /// dashboard (which is admin-gated, so the passwords are no more exposed
+    /// than the other secrets already shown there).
+    pub fn list_users_with_passwords(&self) -> Result<Vec<(String, String)>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare("SELECT username, password FROM proxy_users")?;
+        let rows = stmt.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?;
+        let mut result = Vec::new();
+        for row in rows {
+            result.push(row?);
+        }
+        Ok(result)
+    }
+
     /// First proxy user as (username, password). Used to prefill the dashboard's
     /// copy commands (the dashboard is admin-gated, so the password is no more
     /// exposed than the other secrets already shown there).
