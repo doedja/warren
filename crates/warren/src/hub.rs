@@ -1327,6 +1327,8 @@ enum Route {
     /// `user-group-NAME`: route through any node that joined with the enroll token
     /// named NAME (case-insensitive). No fallback if none match.
     Group(String),
+    /// Restrict routing to one exit kind.
+    ExitType(bool),
 }
 
 /// Parse `(base_user, route)` from a proxy username. `-session-`, `-region-`, and
@@ -1346,6 +1348,13 @@ fn parse_route(user: &str) -> (&str, Route) {
     if let Some((base, group)) = user.split_once("-group-") {
         if !group.is_empty() {
             return (base, Route::Group(group.to_string()));
+        }
+    }
+    if let Some((base, kind)) = user.split_once("-type-") {
+        match kind {
+            "device" => return (base, Route::ExitType(false)),
+            "external" => return (base, Route::ExitType(true)),
+            _ => {}
         }
     }
     match user.split_once('+') {
@@ -1471,7 +1480,10 @@ async fn handle_client(mut client: TcpStream, hub: Arc<Hub>) -> Result<()> {
             }
             None => (hub.snapshot(None).await, Some(key)),
         },
-        Route::Pool => (hub.snapshot(None).await, None),
+        Route::Pool | Route::ExitType(false) => (hub.snapshot(None).await, None),
+        // Upstream selection is not implemented in this foundation step; do not
+        // silently route an explicit external-only request through a device.
+        Route::ExitType(true) => (Vec::new(), None),
     };
     if nodes.is_empty() {
         // No devices connected, or a pinned device (user+name) is offline. Reject
@@ -1641,7 +1653,9 @@ async fn handle_udp_associate(
             }
             None => hub.snapshot(None).await,
         },
-        Route::Pool => hub.snapshot(None).await,
+        Route::Pool | Route::ExitType(false) => hub.snapshot(None).await,
+        // UDP exits are device-only, and upstream routing is deferred.
+        Route::ExitType(true) => Vec::new(),
     };
     let udp: Vec<&NodeSnap> = nodes.iter().filter(|n| n.6 >= UDP_MIN_VERSION).collect();
     // Match TCP health semantics: failures older than the health window stop
@@ -2681,5 +2695,13 @@ mod tests {
         );
         // empty group selector is ignored (whole pool)
         assert_eq!(parse_route("me-group-"), ("me-group-", Route::Pool));
+        assert_eq!(
+            parse_route("me-type-device"),
+            ("me", Route::ExitType(false))
+        );
+        assert_eq!(
+            parse_route("me-type-external"),
+            ("me", Route::ExitType(true))
+        );
     }
 }
