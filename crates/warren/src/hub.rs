@@ -221,13 +221,6 @@ pub struct HubConfig {
     pub public_node_addr: Option<String>,
     pub public_proxy_addr: Option<String>,
     pub fingerprint: Option<String>,
-    /// Actual bound ports for introspection. These are ignored by run_with_listeners
-    /// and derived from the listener's local_addr() instead, so test callers don't
-    /// need to provide them.
-    #[doc(hidden)]
-    pub node_port: u16,
-    #[doc(hidden)]
-    pub proxy_port: u16,
     /// Pre-bound UDP socket for the SOCKS5 UDP relay (shared across associations,
     /// demuxed by client IP). `None` disables UDP ASSOCIATE.
     pub udp_relay: Option<UdpSocket>,
@@ -606,10 +599,10 @@ async fn detect_public_ip() -> Option<String> {
             .await
             .ok()?;
 
-        // Read response
-        let mut buf = Vec::with_capacity(1024);
-        stream.read_to_end(&mut buf).await.ok()?;
-        let response = String::from_utf8_lossy(&buf);
+        // Read response with a 4 KiB cap
+        let mut buf = vec![0u8; 4096];
+        let n = stream.read(&mut buf).await.ok()?;
+        let response = String::from_utf8_lossy(&buf[..n]);
 
         // Extract IP from response body (after \r\n\r\n)
         let body = response.split("\r\n\r\n").nth(1)?;
@@ -653,55 +646,82 @@ fn print_startup(
     admin_addr: Option<&str>,
     admin_token: Option<&str>,
     addr_inferred: bool,
+    db_path: &str,
 ) {
-    println!("\n{}", "=".repeat(70));
-    println!("  warren hub is up — here's what to do next:");
-    println!("{}", "=".repeat(70));
+    println!();
+    println!("  warren hub is ready");
+    println!();
 
-    // Proxy endpoint (ready now)
+    // Proxy endpoint
     if let Some(addr) = proxy_addr {
-        println!("\n  Proxy endpoint (ready now):");
         if let Some((u, p)) = proxy_login {
-            let marker = if addr_inferred { " (detected)" } else { "" };
-            println!("    proxy login: {u} / {p}");
-            println!("    http://{u}:{p}@{addr}{marker}");
+            println!("  proxy       http://{u}:{p}@{addr}");
         } else {
-            println!("    proxy login: (no auth)");
-            println!("    http://{addr} (no auth)");
+            println!("  proxy       http://{addr}  (open: no login required)");
         }
     }
 
     // Dashboard
     if let Some(addr) = admin_addr {
-        println!("\n  Dashboard:");
-        if let Some(tok) = admin_token {
-            println!("    http://{addr}");
-            println!("    Login: any username, password: {tok}");
+        // Show public host if admin is bound to 0.0.0.0/[::] and we have a public address
+        let display_addr = if addr.starts_with("0.0.0.0:") || addr.starts_with("[::]:") {
+            if let Some(proxy_addr) = proxy_addr {
+                // Extract port from admin_addr and use public IP
+                if let Some(port) = addr.rsplit(':').next() {
+                    if let Some(host) = proxy_addr.split(':').next() {
+                        format!("{host}:{port}")
+                    } else {
+                        addr.to_string()
+                    }
+                } else {
+                    addr.to_string()
+                }
+            } else {
+                addr.to_string()
+            }
         } else {
-            println!("    http://{addr}");
+            addr.to_string()
+        };
+        if let Some(tok) = admin_token {
+            println!("  dashboard   http://{display_addr}   (login: any user / {tok})");
+        } else {
+            println!("  dashboard   http://{display_addr}");
         }
     }
 
     // Add a device
-    println!("\n  Add a device:");
     if let Some(addr) = node_addr {
-        // Show raw fields for tests/logs
-        println!("    fingerprint: {}", fingerprint.unwrap_or("(no TLS)"));
-        println!("    enroll token: {token}");
-        // Show user-friendly join command (format matches test expectations)
         let code = crate::joincode::encode(addr, tls_on, fingerprint, Some(token));
-        println!("    join a device: warren node run --join {code}");
+        println!("  add device  warren node run --join {code}");
     } else {
-        println!("    (set --public-node-addr to generate a join code)");
+        println!("  add device  set --public-node-addr to get a join command");
     }
 
     // Add external proxies
-    println!("\n  Add external proxies:");
-    println!("    warren proxy import proxies.txt");
-    println!("    # or paste in the dashboard");
+    println!("  add proxies warren proxy import proxies.txt, or paste them in the dashboard");
+    println!();
 
-    println!("{}", "=".repeat(70));
-    println!("To view this info later: warren hub --info --db <path>");
+    // Enroll token and fingerprint on their own line for copy-paste
+    println!(
+        "  enroll token  {token}      fingerprint  {}",
+        fingerprint.unwrap_or("(no TLS)")
+    );
+
+    // Auto-detection note
+    if addr_inferred {
+        if let Some(addr) = proxy_addr {
+            if let Some(host) = addr.split(':').next() {
+                println!("  {host} was auto-detected; pass --public-node-addr/--public-proxy-addr if that is wrong.");
+            }
+        }
+    }
+
+    // Canonicalize DB path for display if possible
+    let display_db = std::fs::canonicalize(db_path)
+        .ok()
+        .and_then(|p| p.to_str().map(|s| s.to_string()))
+        .unwrap_or_else(|| db_path.to_string());
+    println!("  show this again: warren hub --info --db {display_db}");
     println!();
 }
 
@@ -763,6 +783,7 @@ pub async fn run(mut args: HubArgs) -> Result<()> {
             admin_addr.as_deref(),
             admin_token.as_deref(),
             addr_inferred,
+            &args.db,
         );
         return Ok(());
     }
@@ -969,6 +990,7 @@ pub async fn run(mut args: HubArgs) -> Result<()> {
         admin_addr,
         admin_token_for_banner,
         addr_inferred,
+        &args.db,
     );
 
     // UDP relay shares the proxy address (UDP namespace), so clients send UDP
@@ -989,8 +1011,6 @@ pub async fn run(mut args: HubArgs) -> Result<()> {
         public_node_addr,
         public_proxy_addr,
         fingerprint,
-        node_port,
-        proxy_port,
         udp_relay,
     };
     run_with_listeners(node_listener, proxy_listener, cfg).await
@@ -1012,8 +1032,6 @@ pub async fn run_with_listeners(
         public_node_addr,
         public_proxy_addr,
         fingerprint,
-        node_port: _,
-        proxy_port: _,
         udp_relay,
     } = cfg;
     let hub = Arc::new(Hub {
