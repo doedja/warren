@@ -1046,10 +1046,18 @@
   .secret-text {
     font-family: var(--font-mono);
     font-size: 12.5px;
-    max-width: 200px;
+    max-width: 220px;
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
+  }
+  .secret-text.revealed {
+    max-width: 340px;
+    user-select: all;
+  }
+  .badge-code {
+    text-transform: none;
+    letter-spacing: 0.01em;
   }
   .check-row {
     display: inline-flex;
@@ -1118,6 +1126,7 @@
     gap: 6px;
     font-size: 13px;
     min-width: 0;
+    flex-wrap: wrap;
   }
   .info-val code {
     font-family: var(--font-mono);
@@ -1266,7 +1275,7 @@
   }
   .preview-stats { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
   .preview-list {
-    max-height: 180px;
+    max-height: 236px;
     overflow-y: auto;
     font-family: var(--font-mono);
     font-size: 12px;
@@ -1407,6 +1416,11 @@
     .pool-cards { display: flex; }
     .access-table-wrap { display: none; }
     .access-cards-mobile { display: flex; }
+    .access-mcard .secret-text.revealed {
+      max-width: 100%;
+      white-space: normal;
+      overflow-wrap: anywhere;
+    }
     .search-wrap { max-width: none; flex: 1 1 100%; }
     .kbd-hint { display: none; }
     .toolbar .select { max-width: 190px; }
@@ -2276,10 +2290,15 @@
       try { json = JSON.parse(text); } catch (_) { json = null; }
     }
     if (!r.ok) {
-      const msg = (json && (json.error || json.message)) || text || ('HTTP ' + r.status);
+      let msg = (json && (json.error || json.message)) || text;
+      if (!msg) {
+        if (r.status === 403) msg = 'Forbidden (missing X-Warren-Admin header)';
+        else msg = 'HTTP ' + r.status;
+      }
       const err = new Error(msg);
       err.status = r.status;
       err.data = json;
+      err.hasBody = Boolean((json && (json.error || json.message)) || text);
       throw err;
     }
     return json;
@@ -2366,7 +2385,13 @@
       await probeOptionalEndpoints();
 
       STATE.info = info || {};
-      STATE.pool = Array.isArray(pool) ? pool : [];
+      STATE.pool = (Array.isArray(pool) ? pool.slice() : []).sort((a, b) => {
+        const ka = a.kind === 'device' ? 0 : 1;
+        const kb = b.kind === 'device' ? 0 : 1;
+        if (ka !== kb) return ka - kb;
+        const cmp = String(a.name || '').localeCompare(String(b.name || ''), undefined, { sensitivity: 'base' });
+        return cmp !== 0 ? cmp : String(a.id || '').localeCompare(String(b.id || ''));
+      });
       STATE.pending = Array.isArray(pending) ? pending : [];
       STATE.keys = Array.isArray(keys) ? keys : [];
       STATE.tokens = Array.isArray(tokens) ? tokens : [];
@@ -2552,7 +2577,7 @@
       : (STATE.info && STATE.info.addr_inferred)
         ? '<span class="badge">inferred</span>'
         : '';
-    const userNote = creds ? `user <code class="mono">${esc(creds.username)}</code>` : '<span class="muted">no auth (open relay)</span>';
+    const userNote = creds ? `user: <code class="mono">${esc(creds.username)}</code>` : '<span class="muted">no auth (open relay)</span>';
     const hasUp = STATE.features.upstreams;
     const emptySub = hasUp
       ? 'Connect a device you control or import external HTTP/SOCKS proxies to start routing traffic.'
@@ -2748,6 +2773,8 @@
       let subHtml = '';
       if (e.status === 'disabled') {
         subHtml = '<div class="exit-sub muted">Disabled</div>';
+      } else if (e.status === 'pending' && e.last_error) {
+        subHtml = `<div class="exit-sub warn" title="${esc(e.last_error)}">Retrying · ${esc(e.last_error)}</div>`;
       } else if (e.status === 'pending') {
         subHtml = '<div class="exit-sub muted">Awaiting initial probe</div>';
       } else if (e.last_error && (e.status === 'down' || e.status === 'degraded')) {
@@ -2803,8 +2830,10 @@
       if (pct) metaParts.push(`<span class="num" style="${e.success_rate < 95 ? 'color:var(--bad-text)' : ''}">${esc(pct)}</span>`);
 
       let errLine = '';
-      if (e.last_error && (e.status === 'down' || e.status === 'degraded')) {
-        errLine = `<div class="pool-card-err${e.status === 'degraded' ? ' warn' : ''}" title="${esc(e.last_error)}">${esc(e.last_error)}</div>`;
+      if (e.last_error && (e.status === 'down' || e.status === 'degraded' || e.status === 'pending')) {
+        const isWarn = e.status === 'degraded' || e.status === 'pending';
+        const prefix = e.status === 'pending' ? 'Retrying · ' : '';
+        errLine = `<div class="pool-card-err${isWarn ? ' warn' : ''}" title="${esc(e.last_error)}">${prefix}${esc(e.last_error)}</div>`;
       } else if (e.status === 'disabled') {
         errLine = '<div class="pool-card-err" style="color:var(--fg-faint)">Disabled</div>';
       }
@@ -3165,7 +3194,11 @@
     } else {
       resEl.hidden = false;
       resEl.className = 'test-result bad';
-      resEl.innerHTML = `<span class="dot dot-down"></span><span>Route test failed: ${esc(st.error || 'unknown error')}</span>`;
+      const kindCls = st.exit_kind === 'device' ? 'badge badge-device' : 'badge';
+      const via = st.exit_name
+        ? ` via <strong>${esc(st.exit_name)}</strong>${st.exit_kind ? ` <span class="${kindCls}">${esc(st.exit_kind)}</span>` : ''}`
+        : '';
+      resEl.innerHTML = `<span class="dot dot-down"></span><span>Route test failed${via}: ${esc(st.error || 'unknown error')}</span>`;
     }
   }
 
@@ -3243,7 +3276,7 @@
           <div class="access-mcard">
             <div class="access-mcard-top">
               <strong>${esc(p.name)}</strong>
-              <span class="badge badge-warn">${esc(p.code)}</span>
+              <span class="badge badge-warn badge-code">${esc(p.code)}</span>
             </div>
             <div class="mono muted" style="font-size:12px">${esc(shortKey(p.pubkey))} · ${esc(fmtAgo(p.first_seen))} ago</div>
             <div class="access-mcard-actions">
@@ -3284,7 +3317,7 @@
             </form>`;
           } else if (pass != null) {
             passCell = `<div class="secret-cell">
-              <span class="secret-text">${rev ? esc(pass) : '••••••••••••'}</span>
+              <span class="secret-text${rev ? ' revealed' : ''}"${rev ? ` title="${esc(pass)}"` : ''}>${rev ? esc(pass) : '••••••••••••'}</span>
               <button class="btn btn-ghost btn-xs" type="button" data-reveal-user="${esc(u.username)}">${rev ? 'Hide' : 'Reveal'}</button>
               <button class="btn btn-ghost btn-xs" type="button" data-copy-val="${esc(pass)}" data-copy-msg="Password copied">Copy</button>
             </div>`;
@@ -3315,7 +3348,7 @@
               <input class="input mono" name="pw" value="${esc(randomSecret(16))}" style="flex:1;min-width:130px;height:28px">
               <button class="btn btn-primary btn-xs" type="submit">Save</button>
               <button class="btn btn-ghost btn-xs" type="button" data-rotate-cancel>Cancel</button>
-            </form>` : (pass != null ? `<div class="secret-cell"><span class="secret-text">${rev ? esc(pass) : '••••••••••••'}</span></div>` : '')}
+            </form>` : (pass != null ? `<div class="secret-cell"><span class="secret-text${rev ? ' revealed' : ''}">${rev ? esc(pass) : '••••••••••••'}</span></div>` : '')}
             <div class="access-mcard-actions">
               ${pass != null ? `<button class="btn btn-xs" type="button" data-reveal-user="${esc(u.username)}">${rev ? 'Hide' : 'Reveal'}</button>` : ''}
               ${pass != null ? `<button class="btn btn-xs" type="button" data-copy-val="${esc(pass)}" data-copy-msg="Password copied">Copy pass</button>` : ''}
@@ -3342,17 +3375,7 @@
     });
     if (!focusInsideTokens && STATE.hashes.tokens !== tHash) {
       STATE.hashes.tokens = tHash;
-      const fbEl = $('add-dev-fallback');
-    if (isNodeAddrFallback()) {
-      fbEl.innerHTML = `${ICONS.alert}<span class="banner-text">Hub <code class="mono">node_addr</code> is unset — fell back to browser host <code class="mono">${esc(nodeEndpoint())}</code>. Replace it with your hub's reachable address for remote devices.</span>`;
-      fbEl.hidden = false;
-      $('add-dev-hint').textContent = `Using browser host ${nodeEndpoint()} (hub node_addr unset).`;
-    } else {
-      fbEl.hidden = true;
-      $('add-dev-hint').textContent = 'Paste into a terminal on the target device.';
-    }
-
-    if (STATE.tokens.length === 0) {
+      if (STATE.tokens.length === 0) {
         tokensEl.innerHTML = '<div style="padding:18px;font-size:13px" class="muted">No enrollment tokens yet. Create one above to generate per-OS install commands.</div>';
       } else {
         const rows = STATE.tokens.map((t) => {
@@ -3369,7 +3392,7 @@
             <td>${nameCell}</td>
             <td>
               <div class="secret-cell">
-                <span class="secret-text">${rev ? esc(t.token) : esc(t.token.slice(0, 6) + '••••••••')}</span>
+                <span class="secret-text${rev ? ' revealed' : ''}"${rev ? ` title="${esc(t.token)}"` : ''}>${rev ? esc(t.token) : esc(t.token.slice(0, 6) + '••••••••')}</span>
                 <button class="btn btn-ghost btn-xs" type="button" data-reveal-token="${esc(t.token)}">${rev ? 'Hide' : 'Reveal'}</button>
                 <button class="btn btn-ghost btn-xs" type="button" data-copy-val="${esc(t.token)}" data-copy-msg="Token copied">Copy</button>
               </div>
@@ -3399,7 +3422,7 @@
               </form>` : `<strong>${esc(t.name)}</strong><span class="faint" style="font-size:12px">${esc(fmtAgo(t.created))} ago</span>`}
             </div>
             <div class="secret-cell">
-              <span class="secret-text">${rev ? esc(t.token) : esc(t.token.slice(0, 6) + '••••••••')}</span>
+              <span class="secret-text${rev ? ' revealed' : ''}">${rev ? esc(t.token) : esc(t.token.slice(0, 6) + '••••••••')}</span>
               <button class="btn btn-ghost btn-xs" type="button" data-reveal-token="${esc(t.token)}">${rev ? 'Hide' : 'Reveal'}</button>
             </div>
             <div class="access-mcard-actions">
@@ -3651,7 +3674,12 @@
         renderAll();
         return;
       }
-      STATE.impPreview = { error: err.message || 'Validation failed' };
+      let errMsg = err.message || 'Validation failed';
+      if (!err.hasBody) {
+        if (err.status === 413) errMsg = 'Proxy list too large (max 256 KiB / 2000 lines)';
+        else if (err.status === 422) errMsg = "Invalid group name (use letters, digits, '.', '_', '-') or default scheme";
+      }
+      STATE.impPreview = { error: errMsg };
       STATE.impPreviewLoading = false;
       renderImportPreview();
     }
@@ -3755,7 +3783,12 @@
         toast(`No proxies imported (${dups} duplicate, ${errs} error)`, 'warn');
       }
     } catch (err) {
-      toast('Import failed: ' + err.message, 'bad');
+      let errMsg = err.message;
+      if (!err.hasBody) {
+        if (err.status === 413) errMsg = 'Proxy list too large (max 256 KiB / 2000 lines)';
+        else if (err.status === 422) errMsg = "Invalid group name (use letters, digits, '.', '_', '-') or default scheme";
+      }
+      toast('Import failed: ' + errMsg, 'bad');
       renderImportPreview();
     }
   }
@@ -3863,7 +3896,8 @@
         </div>
       `;
     } else if (exit.kind === 'device') {
-      const matchedKey = STATE.keys.find((k) => k.name === exit.name);
+      const matchedKey = STATE.keys.find((k) => (exit.pubkey && k.pubkey === exit.pubkey) || k.name === exit.name);
+      const devicePubkey = (matchedKey && matchedKey.pubkey) || exit.pubkey || null;
       mgmtHtml = `
         <div class="drawer-sec">
           <h3 class="drawer-sec-title">Device identity</h3>
@@ -3871,10 +3905,10 @@
             ${exit.group ? `Enrolled via group <strong style="color:var(--fg)">${esc(exit.group)}</strong>.` : 'No enrollment group assigned.'}
             Manage enrollment tokens and keys in the Access tab.
           </div>
-          ${matchedKey ? `
+          ${devicePubkey ? `
           <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;padding-top:6px">
-            <span class="mono faint" style="font-size:12px">${esc(shortKey(matchedKey.pubkey))}</span>
-            <button class="btn btn-danger btn-sm" type="button" id="drawer-revoke-device" data-pk="${esc(matchedKey.pubkey)}">Revoke key</button>
+            <span class="mono faint" style="font-size:12px" title="${esc(devicePubkey)}">${esc(shortKey(devicePubkey))}</span>
+            <button class="btn btn-danger btn-sm" type="button" id="drawer-revoke-device" data-pk="${esc(devicePubkey)}">Revoke key</button>
           </div>` : ''}
         </div>
       `;
@@ -3946,7 +3980,7 @@
     try {
       if (exit.kind === 'external' && STATE.features.upstreams) {
         const up = await api('POST', '/api/upstreams/' + encodeURIComponent(upstreamNumId(exit.id)) + '/test');
-        const ok = up && (up.status === 'healthy' || up.status === 'degraded');
+        const ok = Boolean(up && !up.last_error && (up.status === 'healthy' || up.status === 'degraded'));
         if (fromDrawer) {
           STATE.drawerTestState = ok
             ? { ok: true, ip: up.exit_ip, country: up.country, latency_ms: up.latency_ms }
@@ -4381,8 +4415,9 @@
         toast('Username and password are required', 'warn');
         return;
       }
-      if (username.includes('+')) {
-        toast("Username cannot contain '+' (reserved for exit pinning)", 'warn');
+      const badMarker = ['+', '-session-', '-region-', '-group-', '-type-'].find((m) => username.includes(m));
+      if (badMarker) {
+        toast(`Username cannot contain '${badMarker}' (reserved for routing)`, 'warn');
         return;
       }
       try {
@@ -4392,7 +4427,8 @@
         toast(`Added proxy user ${username}`, 'ok');
         await pollAll(true);
       } catch (err) {
-        toast('Could not add user: ' + err.message, 'bad');
+        const msg = (!err.hasBody && err.status === 400) ? 'Invalid username or password' : err.message;
+        toast('Could not add user: ' + msg, 'bad');
       }
     });
     $('add-token-form').addEventListener('submit', async (ev) => {
@@ -4404,7 +4440,10 @@
         toast(`Created enrollment token for group "${name}"`, 'ok');
         await pollAll(true);
       } catch (err) {
-        toast('Could not create token: ' + err.message, 'bad');
+        const msg = (!err.hasBody && err.status === 400)
+          ? "Group name may only use letters, digits, '.', '_', '-'"
+          : err.message;
+        toast('Could not create token: ' + msg, 'bad');
       }
     });
     $('access-autoupd').addEventListener('change', (ev) => {
@@ -4580,7 +4619,10 @@
           toast(`Renamed group to "${name}"`, 'ok');
           await pollAll(true);
         } catch (err) {
-          toast('Rename failed: ' + err.message, 'bad');
+          const msg = (!err.hasBody && err.status === 400)
+            ? "Group name may only use letters, digits, '.', '_', '-'"
+            : err.message;
+          toast('Rename failed: ' + msg, 'bad');
         }
       }
     });
@@ -4662,7 +4704,10 @@
         await pollAll(true);
         renderAddDevicePane();
       } catch (err) {
-        toast('Could not create group: ' + err.message, 'bad');
+        const msg = (!err.hasBody && err.status === 400)
+          ? "Group name may only use letters, digits, '.', '_', '-'"
+          : err.message;
+        toast('Could not create group: ' + msg, 'bad');
       }
     });
 
@@ -4744,6 +4789,7 @@
           renderDetailDrawer(true);
         } catch (err) {
           if (err.status === 409) toast('That name is already taken', 'bad');
+          else if (!err.hasBody && err.status === 422) toast("Invalid name or group (use letters, digits, '.', '_', '-')", 'bad');
           else toast('Save failed: ' + err.message, 'bad');
         }
         return;
@@ -4760,7 +4806,9 @@
           await pollAll(true);
           renderDetailDrawer(true);
         } catch (err) {
-          toast('Invalid proxy URL: ' + err.message, 'bad');
+          if (err.status === 409) toast('That proxy endpoint is already imported', 'bad');
+          else if (!err.hasBody && err.status === 422) toast('Invalid proxy URL format', 'bad');
+          else toast('Invalid proxy URL: ' + err.message, 'bad');
         }
       }
     });
