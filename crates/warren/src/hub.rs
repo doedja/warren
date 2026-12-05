@@ -627,34 +627,66 @@ async fn detect_public_ip() -> Option<String> {
     }
 }
 
-/// Print the secrets and a ready-to-paste join command once at startup, so a
-/// fresh hub is usable without digging through flags or the dashboard.
+/// Print startup information: what do I do now? Shows proxy endpoint, dashboard,
+/// join command, and next steps in a clean aligned block.
 fn print_startup(
+    proxy_addr: Option<&str>,
+    proxy_login: Option<(&str, &str)>,
+    node_addr: Option<&str>,
     token: &str,
     tls_on: bool,
     fingerprint: Option<&str>,
-    public_node_addr: Option<&str>,
-    login: Option<(String, String)>,
+    admin_addr: Option<&str>,
+    admin_token: Option<&str>,
+    addr_inferred: bool,
 ) {
-    println!("\n  warren hub is up.");
-    if let Some((u, p)) = &login {
-        println!("  proxy login:   {u} / {p}");
+    use std::io::IsTerminal;
+    // Check if output is a TTY - if not, stay quiet (service mode)
+    if !std::io::stdout().is_terminal() {
+        return;
     }
-    println!("  enroll token:  {token}");
-    if tls_on {
-        if let Some(fp) = fingerprint {
-            println!("  fingerprint:   {fp}");
+    
+    println!("\n{}", "=".repeat(70));
+    println!("  warren hub is up — here's what to do next:");
+    println!("{}", "=".repeat(70));
+    
+    // Proxy endpoint (ready now)
+    if let Some(addr) = proxy_addr {
+        println!("\n  Proxy endpoint (ready now):");
+        if let Some((u, p)) = proxy_login {
+            let marker = if addr_inferred { " (detected)" } else { "" };
+            println!("    http://{u}:{p}@{addr}{marker}");
+        } else {
+            println!("    http://{addr} (no auth)");
         }
     }
-    match public_node_addr {
-        Some(addr) => {
-            let code = crate::joincode::encode(addr, tls_on, fingerprint, Some(token));
-            println!("  join a device: warren node run --join {code}");
+    
+    // Dashboard
+    if let Some(addr) = admin_addr {
+        println!("\n  Dashboard:");
+        if let Some(tok) = admin_token {
+            println!("    http://{addr}");
+            println!("    Login: any username, password: {tok}");
+        } else {
+            println!("    http://{addr}");
         }
-        None => println!(
-            "  (set --public-node-addr to print a one-paste join code, or copy it from the dashboard)"
-        ),
     }
+    
+    // Add a device
+    println!("\n  Add a device:");
+    if let Some(addr) = node_addr {
+        let code = crate::joincode::encode(addr, tls_on, fingerprint, Some(token));
+        println!("    warren node run --join {code}");
+    } else {
+        println!("    (set --public-node-addr to generate a join code)");
+    }
+    
+    // Add external proxies
+    println!("\n  Add external proxies:");
+    println!("    warren proxy import proxies.txt");
+    println!("    # or paste in the dashboard");
+    
+    println!("{}", "=".repeat(70));
     println!();
 }
 
@@ -758,13 +790,6 @@ pub async fn run(mut args: HubArgs) -> Result<()> {
         }
         _ => {}
     }
-    print_startup(
-        &enroll_token,
-        tls_on,
-        fingerprint.as_deref(),
-        public_node_addr.as_deref(),
-        printed_login,
-    );
 
     // Dashboard on by default: generate and persist admin token if not provided.
     // Check in order: command line flag, env var, persisted in DB.
@@ -808,6 +833,24 @@ pub async fn run(mut args: HubArgs) -> Result<()> {
             }
         }
     };
+
+    // Print startup banner with all the info
+    let (admin_addr, admin_token_for_banner) = admin.as_ref()
+        .map(|(addr, token)| (Some(addr.as_str()), Some(token.as_str())))
+        .unwrap_or((None, None));
+    let proxy_login_tuple = printed_login.as_ref()
+        .map(|(u, p)| (u.as_str(), p.as_str()));
+    print_startup(
+        public_proxy_addr.as_deref(),
+        proxy_login_tuple,
+        public_node_addr.as_deref(),
+        &enroll_token,
+        tls_on,
+        fingerprint.as_deref(),
+        admin_addr,
+        admin_token_for_banner,
+        addr_inferred,
+    );
 
     // UDP relay shares the proxy address (UDP namespace), so clients send UDP
     // datagrams to the same host:port they use for the proxy. Best-effort: if the
