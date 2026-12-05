@@ -110,8 +110,7 @@ fn extract_enroll_token(output: &str) -> &str {
         .lines()
         .find(|line| line.contains("enroll token"))
         .and_then(|line| {
-            line.split_whitespace()
-                .nth(2) // skip "enroll" and "token"
+            line.split_whitespace().nth(2) // skip "enroll" and "token"
         })
         .unwrap()
 }
