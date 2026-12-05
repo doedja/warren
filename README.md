@@ -119,10 +119,12 @@ warren proxy list              # show all external proxies
 warren proxy rm <name-or-id>   # delete one
 ```
 
-The hub polls external proxies for health and location every 5 minutes (via
-`api.ipify.org:80`). The dashboard shows each proxy's status (healthy, degraded,
-down), exit IP, country, and latency. Use Test to probe one on demand, or Prune to
-delete all proxies marked down.
+The hub polls external proxies for health and location every 5 minutes using
+`http://api.ipify.org/` by default. Override the plain-HTTP endpoint with
+`--probe-url http://your-service.example/ip` or `WARREN_PROBE_URL`; the endpoint
+must return the egress IP as its response body. HTTPS probe URLs are not supported.
+The dashboard shows each proxy's status (healthy, degraded, down), exit IP, country,
+and latency. Use Test to probe one on demand, or Prune to delete all proxies marked down.
 
 ## Routing
 

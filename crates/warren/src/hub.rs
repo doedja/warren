@@ -96,6 +96,13 @@ const DATA_HELLO_TIMEOUT: Duration = Duration::from_secs(15);
 /// negotiation). Stops a client that connects then stalls from pinning a task +
 /// socket. Does not bound the data splice that follows.
 const PROXY_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
+/// One overall budget for trying all eligible exits for a client request.
+/// Without it, N dead exits cost N per-exit timeouts and most clients give up
+/// (around 30 s) before they ever see the clean 502 / SOCKS failure.
+const ROUTE_DIAL_BUDGET: Duration = Duration::from_secs(30);
+/// Where probes learn an exit's egress IP; overridable for networks that cannot
+/// reach it (`--probe-url`).
+const DEFAULT_PROBE_URL: &str = "http://api.ipify.org/";
 
 #[derive(Args, Debug)]
 pub struct HubArgs {
@@ -149,6 +156,9 @@ pub struct HubArgs {
     /// Import proxies from this file at startup and on change (every 30s poll).
     #[arg(long, env = "WARREN_PROXY_FILE")]
     pub proxy_file: Option<String>,
+    /// Plain HTTP URL used to determine upstream/device egress IP and location.
+    #[arg(long, env = "WARREN_PROBE_URL", default_value = DEFAULT_PROBE_URL)]
+    pub probe_url: String,
 }
 
 #[derive(Args, Debug)]
@@ -237,6 +247,8 @@ pub struct HubConfig {
     pub probe: Option<ProbeFn>,
     /// Override geo lookup for tests and deployments with a private geo database.
     pub geo_lookup: Option<GeoLookupFn>,
+    /// Plain HTTP endpoint used by health probes and route tests.
+    pub probe_target: ProbeTarget,
 }
 
 /// Async hook used to probe an upstream through its own tunnel.
@@ -245,6 +257,53 @@ pub type ProbeFn = Arc<
         + Send
         + Sync,
 >;
+
+/// A validated plain-HTTP probe endpoint. Probes speak raw HTTP/1.0 through
+/// each exit's tunnel, so only `http://` without credentials is accepted; the
+/// response body must be the caller's IP address.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProbeTarget {
+    host: String,
+    port: u16,
+    authority: String,
+    path: String,
+}
+
+impl ProbeTarget {
+    /// Parse and validate `--probe-url`; errors are shown at startup.
+    pub fn parse(value: &str) -> Result<Self> {
+        let uri: axum::http::Uri = value.parse().context("invalid probe URL")?;
+        if uri.scheme_str() != Some("http") || uri.authority().is_none() {
+            anyhow::bail!("probe URL must be an absolute plain HTTP URL");
+        }
+        let authority = uri.authority().unwrap();
+        if authority.as_str().contains('@') {
+            anyhow::bail!("probe URL must not include credentials");
+        }
+        let host = uri
+            .host()
+            .filter(|host| !host.is_empty())
+            .ok_or_else(|| anyhow::anyhow!("probe URL must include a host"))?
+            .to_string();
+        let port = uri.port_u16().unwrap_or(80);
+        if port == 0 {
+            anyhow::bail!("probe URL port must be between 1 and 65535");
+        }
+        let path = uri
+            .path_and_query()
+            .map(|path| path.as_str())
+            .unwrap_or("/");
+        if path.contains('#') || path.chars().any(char::is_control) {
+            anyhow::bail!("invalid probe URL path");
+        }
+        Ok(Self {
+            host,
+            port,
+            authority: authority.as_str().to_string(),
+            path: path.to_string(),
+        })
+    }
+}
 /// Async geo lookup hook; `None` means the address could not be located.
 pub type GeoLookupFn =
     Arc<dyn Fn(String) -> Pin<Box<dyn Future<Output = Option<GeoLocation>> + Send>> + Send + Sync>;
@@ -320,6 +379,7 @@ struct Hub {
     /// Runtime metadata for imported exits; refreshes preserve counters by id.
     upstreams: Mutex<HashMap<i64, Arc<UpstreamRuntime>>>,
     probe: ProbeFn,
+    probe_target: ProbeTarget,
     geo_lookup: GeoLookupFn,
     geo_cache: Mutex<HashMap<String, GeoLocation>>,
     probe_slots: Arc<tokio::sync::Semaphore>,
@@ -975,10 +1035,12 @@ impl Hub {
                     }
                 }
             }
-            ExitDialer::Upstream(spec) => upstream::dial(spec, host, port, Duration::from_secs(10))
-                .await
-                .map(|stream| Box::new(stream) as BoxExitIo)
-                .map_err(|error| error.to_string()),
+            ExitDialer::Upstream(spec) => {
+                upstream::dial(spec, host, port, node_timeout.min(Duration::from_secs(10)))
+                    .await
+                    .map(|stream| Box::new(stream) as BoxExitIo)
+                    .map_err(|error| error.to_string())
+            }
         }
     }
 
@@ -1552,6 +1614,9 @@ pub async fn run(mut args: HubArgs) -> Result<()> {
         }
     };
 
+    // Reject unsupported probe endpoints before opening listeners.
+    let probe_target = ProbeTarget::parse(&args.probe_url)?;
+
     // Print startup banner with all the info
     let (admin_addr, admin_token_for_banner) = admin
         .as_ref()
@@ -1595,6 +1660,7 @@ pub async fn run(mut args: HubArgs) -> Result<()> {
         probe_results: None,
         probe: None,
         geo_lookup: None,
+        probe_target,
     };
     run_with_listeners(node_listener, proxy_listener, cfg).await
 }
@@ -1620,6 +1686,7 @@ pub async fn run_with_listeners(
         probe_results,
         probe,
         geo_lookup,
+        probe_target,
     } = cfg;
     let hub = Arc::new(Hub {
         store,
@@ -1634,7 +1701,14 @@ pub async fn run_with_listeners(
         udp_assoc: Mutex::new(HashMap::new()),
         nodes: Mutex::new(Vec::new()),
         upstreams: Mutex::new(HashMap::new()),
-        probe: probe.unwrap_or_else(|| Arc::new(|spec| Box::pin(probe_upstream(spec)))),
+        probe: probe.unwrap_or_else(|| {
+            let target = probe_target.clone();
+            Arc::new(move |spec| {
+                let target = target.clone();
+                Box::pin(probe_upstream(spec, target))
+            })
+        }),
+        probe_target,
         geo_lookup: geo_lookup
             .unwrap_or_else(|| Arc::new(|ip| Box::pin(async move { geo_lookup_real(&ip).await }))),
         geo_cache: Mutex::new(HashMap::new()),
@@ -2421,15 +2495,20 @@ async fn handle_client(mut client: TcpStream, hub: Arc<Hub>) -> Result<()> {
     }
 
     hub.rank_exits(&mut exits, &host);
+    let route_deadline = tokio::time::Instant::now() + ROUTE_DIAL_BUDGET;
 
     for exit in exits {
+        let remaining = route_deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
         let Some(_guard) =
             mux::InFlightGuard::try_new(exit.in_flight.clone(), MAX_INFLIGHT_PER_NODE)
         else {
             continue;
         };
         let result = hub
-            .dial_exit(&exit, &host, port, Duration::from_secs(15))
+            .dial_exit(&exit, &host, port, remaining.min(Duration::from_secs(15)))
             .await;
         match result {
             Ok(mut stream) => {
@@ -2486,11 +2565,17 @@ async fn handle_udp_associate(
     base_user: String,
 ) -> Result<()> {
     let _ = &base_user; // UDP byte metering not tracked per-user yet.
-    if let Route::Device(name) = &route {
-        if hub.upstream_name_exists(name).await {
-            socks5::write_reply(&mut client, socks5::REP_CMD_NOT_SUPPORTED).await?;
-            return Ok(());
-        }
+    let upstream_pin = match &route {
+        Route::Device(name) => hub.upstream_name_exists(name).await,
+        Route::Session(key) => match hub.session_node(key).await {
+            Some(name) => hub.upstream_name_exists(&name).await,
+            None => false,
+        },
+        _ => false,
+    };
+    if upstream_pin {
+        socks5::write_reply(&mut client, socks5::REP_CMD_NOT_SUPPORTED).await?;
+        return Ok(());
     }
     let Some(relay) = hub.udp_relay.clone() else {
         socks5::write_reply(&mut client, socks5::REP_GENERAL_FAILURE).await?;
@@ -2708,26 +2793,27 @@ fn udp_bnd_addr(hub: &Hub, relay: &UdpSocket, client: &TcpStream) -> SocketAddr 
 }
 
 /// Probe the upstream through its own tunnel without metering user traffic.
-async fn probe_upstream(spec: UpstreamSpec) -> Result<ProbeOk, String> {
+async fn probe_upstream(spec: UpstreamSpec, target: ProbeTarget) -> Result<ProbeOk, String> {
     let started = Instant::now();
-    let tunnel = upstream::dial(&spec, "api.ipify.org", 80, Duration::from_secs(10))
+    let tunnel = upstream::dial(&spec, &target.host, target.port, Duration::from_secs(10))
         .await
         .map_err(|error| error.to_string())?;
-    let mut result = probe_stream(tunnel).await?;
+    let mut result = probe_stream(tunnel, &target).await?;
     result.latency_ms = Some(started.elapsed().as_millis().min(u32::MAX as u128) as u32);
     Ok(result)
 }
 
 async fn probe_stream<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
     mut stream: S,
+    target: &ProbeTarget,
 ) -> Result<ProbeOk, String> {
     let started = Instant::now();
     let response = timeout(Duration::from_secs(3), async {
-        stream
-            .write_all(
-                b"GET /?format=text HTTP/1.0\r\nHost: api.ipify.org\r\nConnection: close\r\n\r\n",
-            )
-            .await?;
+        let request = format!(
+            "GET {} HTTP/1.0\r\nHost: {}\r\nConnection: close\r\n\r\n",
+            target.path, target.authority
+        );
+        stream.write_all(request.as_bytes()).await?;
         let mut response = Vec::new();
         stream.take(4097).read_to_end(&mut response).await?;
         Ok::<_, std::io::Error>(response)
@@ -3634,12 +3720,18 @@ async fn api_test_route(
         return Err(StatusCode::UNAUTHORIZED);
     }
     let (mut exits, session_key) = ctx.hub.route_exits(route).await;
-    ctx.hub.rank_exits(&mut exits, "api.ipify.org");
+    let target = ctx.hub.probe_target.clone();
+    ctx.hub.rank_exits(&mut exits, &target.host);
+    let deadline = tokio::time::Instant::now() + ROUTE_DIAL_BUDGET;
     let mut response = serde_json::json!({
         "ok": false, "exit_ip": null, "exit_name": null, "exit_kind": null,
         "country": null, "latency_ms": null, "error": "no matching healthy exits"
     });
     for exit in exits {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
         let Some(_active) =
             mux::InFlightGuard::try_new(exit.in_flight.clone(), MAX_INFLIGHT_PER_NODE)
         else {
@@ -3650,15 +3742,25 @@ async fn api_test_route(
             ExitId::Upstream(id) => {
                 let runtime = ctx.hub.upstreams.lock().await.get(&id).cloned();
                 let Some(runtime) = runtime else { continue };
-                ("external", ctx.hub.probe_one(&runtime).await)
+                let result = tokio::time::timeout_at(deadline, ctx.hub.probe_one(&runtime))
+                    .await
+                    .unwrap_or_else(|_| Err("probe timed out".to_string()));
+                ("external", result)
             }
             ExitId::Node(_) => {
                 let result = match ctx
                     .hub
-                    .dial_exit(&exit, "api.ipify.org", 80, Duration::from_secs(10))
+                    .dial_exit(
+                        &exit,
+                        &target.host,
+                        target.port,
+                        remaining.min(Duration::from_secs(10)),
+                    )
                     .await
                 {
-                    Ok(stream) => probe_stream(stream).await,
+                    Ok(stream) => tokio::time::timeout_at(deadline, probe_stream(stream, &target))
+                        .await
+                        .unwrap_or_else(|_| Err("probe timed out".to_string())),
                     Err(error) => Err(error),
                 };
                 ("device", result)
@@ -4181,7 +4283,7 @@ mod tests {
     use super::{
         admin_mutate_ok, admin_router, ct_eq, displace_and_push, effective_fails, parse_route,
         proxy_pin_url, remove_conn, route_rank, success_pct, unix_now, AdminCtx, Hub, NodeEntry,
-        NodeId, NodeReport, ProbeFn, ProbeOk, Route, HEALTH_WINDOW_SECS, UNHEALTHY_AT,
+        NodeId, NodeReport, ProbeFn, ProbeOk, ProbeTarget, Route, HEALTH_WINDOW_SECS, UNHEALTHY_AT,
     };
     use axum::http::{HeaderMap, HeaderValue, StatusCode};
     use base64::Engine as _;
@@ -4217,6 +4319,7 @@ mod tests {
             nodes: tokio::sync::Mutex::new(Vec::new()),
             upstreams: tokio::sync::Mutex::new(HashMap::new()),
             probe,
+            probe_target: super::ProbeTarget::parse(super::DEFAULT_PROBE_URL).unwrap(),
             geo_lookup: Arc::new(|_| Box::pin(async { None })),
             geo_cache: tokio::sync::Mutex::new(HashMap::new()),
             probe_slots: Arc::new(tokio::sync::Semaphore::new(8)),
@@ -4516,6 +4619,25 @@ mod tests {
             2
         );
         assert!(!body.contains("upstream-secret"));
+        let (status, _, nodes_body) =
+            admin_request(address, "GET", "/api/nodes", "", true, false).await;
+        assert_eq!(status, 200);
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&nodes_body)
+                .unwrap()
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        let (status, _, metrics) = admin_request(address, "GET", "/metrics", "", true, false).await;
+        assert_eq!(status, 200);
+        assert!(metrics.contains("warren_nodes"));
+        assert!(!nodes_body.contains("upstream-secret"));
+        assert!(!metrics.contains("upstream-secret"));
+        let (status, _, logs) = admin_request(address, "GET", "/api/logs", "", true, false).await;
+        assert_eq!(status, 200);
+        assert!(!logs.contains("upstream-secret"));
 
         for (query, expected) in [
             ("", 1),
@@ -5017,7 +5139,8 @@ mod tests {
         });
         let spec = crate::upstream::parse_line(&address.to_string(), crate::upstream::Scheme::Http)
             .unwrap();
-        let result = super::probe_upstream(spec).await.unwrap();
+        let target = super::ProbeTarget::parse("http://api.ipify.org/?format=text").unwrap();
+        let result = super::probe_upstream(spec, target.clone()).await.unwrap();
         assert_eq!(result.exit_ip.as_deref(), Some("198.51.100.9"));
         assert!(result.latency_ms.is_some());
         fixture.await.unwrap();
@@ -5045,7 +5168,10 @@ mod tests {
                 }
                 server.write_all(&response).await.unwrap();
             });
-            assert_eq!(super::probe_stream(client).await.unwrap_err(), expected);
+            assert_eq!(
+                super::probe_stream(client, &target).await.unwrap_err(),
+                expected
+            );
             fixture.await.unwrap();
         }
     }
@@ -5055,7 +5181,12 @@ mod tests {
         let (client, _server) = tokio::io::duplex(1);
         let started = tokio::time::Instant::now();
         assert_eq!(
-            super::probe_stream(client).await.unwrap_err(),
+            super::probe_stream(
+                client,
+                &super::ProbeTarget::parse("http://api.ipify.org/").unwrap(),
+            )
+            .await
+            .unwrap_err(),
             "probe response timed out"
         );
         assert_eq!(started.elapsed(), std::time::Duration::from_secs(3));
@@ -5236,6 +5367,45 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn stalled_exit_failover_respects_one_thirty_second_route_budget() {
+        let hub = test_hub(
+            Arc::new(crate::store::Store::open(":memory:").unwrap()),
+            Arc::new(|_| Box::pin(async { Err("unused".into()) })),
+        );
+        let mut receivers = Vec::new();
+        for index in 0..4 {
+            let (tx, rx) = mpsc::unbounded_channel();
+            receivers.push(rx);
+            let mut node = entry(&format!("stalled-{index}"), index as u64 + 1);
+            node.name = format!("stalled-{index}");
+            node.tx = tx;
+            hub.add_node(node).await;
+        }
+        let mut exits = hub.snapshot().await;
+        hub.rank_exits(&mut exits, "example.com");
+        let started = tokio::time::Instant::now();
+        let deadline = started + super::ROUTE_DIAL_BUDGET;
+        for exit in exits {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            assert!(hub
+                .dial_exit(
+                    &exit,
+                    "example.com",
+                    443,
+                    remaining.min(std::time::Duration::from_secs(15))
+                )
+                .await
+                .is_err());
+        }
+        assert_eq!(started.elapsed(), super::ROUTE_DIAL_BUDGET);
+        assert!(hub.pending.lock().await.is_empty());
+        drop(receivers);
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn upstream_route_device_send_failure_and_timeout_remove_pending_dials() {
         let store = Arc::new(crate::store::Store::open(":memory:").unwrap());
         let hub = test_hub(
@@ -5272,6 +5442,23 @@ mod tests {
             .is_err());
         assert_eq!(started.elapsed(), std::time::Duration::from_secs(10));
         assert!(hub.pending.lock().await.is_empty());
+    }
+
+    #[test]
+    fn probe_target_accepts_plain_http_and_rejects_other_schemes() {
+        let target = ProbeTarget::parse("http://example.test:8080/check?format=text").unwrap();
+        assert_eq!(target.host, "example.test");
+        assert_eq!(target.port, 8080);
+        assert_eq!(target.authority, "example.test:8080");
+        assert_eq!(target.path, "/check?format=text");
+        for invalid in [
+            "https://example.test/",
+            "example.test",
+            "http:///path",
+            "http://user:pass@example.test/",
+        ] {
+            assert!(ProbeTarget::parse(invalid).is_err(), "{invalid}");
+        }
     }
 
     #[test]

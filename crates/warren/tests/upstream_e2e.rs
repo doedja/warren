@@ -381,6 +381,7 @@ async fn start_hub_with_auth(
                 probe_results: Some(probe_rx),
                 probe: None,
                 geo_lookup: Some(Arc::new(|_| Box::pin(async { None }))),
+                probe_target: warren::hub::ProbeTarget::parse("http://api.ipify.org/").unwrap(),
             },
         )
         .await;
@@ -570,10 +571,11 @@ async fn session_selector_stays_on_its_chosen_upstream() {
     let second = tagged_http_proxy(*b"TWO2").await;
     let first_url = format!("http://127.0.0.1:{}", first.port());
     let second_url = format!("http://127.0.0.1:{}", second.port());
-    let (proxy, _) = start_hub(vec![
-        ("first", &first_url, None),
-        ("second", &second_url, None),
-    ])
+    let (proxy, _, _, _) = start_hub_configured(
+        vec![("first", &first_url, None), ("second", &second_url, None)],
+        &[],
+        true,
+    )
     .await;
     let initial = sticky_trip(proxy, "u-session-sticky").await.unwrap();
     assert!(initial == *b"ONE1" || initial == *b"TWO2");
@@ -581,6 +583,11 @@ async fn session_selector_stays_on_its_chosen_upstream() {
     assert_eq!(
         repeated, initial,
         "sticky session should retain the first upstream"
+    );
+    assert_eq!(
+        udp_associate_reply(proxy, "u-session-sticky").await,
+        0x07,
+        "UDP cannot use a session already pinned to an upstream"
     );
 }
 
