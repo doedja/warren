@@ -330,10 +330,24 @@ async fn start_hub_with_auth(
     mpsc::UnboundedSender<(i64, Result<ProbeOk, String>)>,
     SocketAddr,
 ) {
-    let store = Arc::new(Store::open(":memory:").unwrap());
-    if auth_required {
-        store.add_user("u", "p").unwrap();
-    }
+    let temp_db = if auth_required {
+        None
+    } else {
+        Some(std::env::temp_dir().join(format!("warren-e2e-open-{}.db", rand::random::<u64>())))
+    };
+    let store = Arc::new(
+        Store::open(
+            temp_db
+                .as_deref()
+                .and_then(|p| p.to_str())
+                .unwrap_or(":memory:"),
+        )
+        .unwrap(),
+    );
+    // Seed a temporary user when populating upstreams so the store guard accepts
+    // them; if the test specifically requests an open (auth-off) hub, drop all
+    // users via SQL afterward to simulate a pre-existing DB with no proxy users.
+    store.add_user("u", "p").unwrap();
     store.add_token("device-token", "devices").unwrap();
     let mut ids = Vec::new();
     for (name, url, group) in rows {
@@ -354,6 +368,12 @@ async fn start_hub_with_auth(
                 .unwrap();
         }
         ids.push((id, enabled));
+    }
+    if let Some(ref db_path) = temp_db {
+        rusqlite::Connection::open(db_path)
+            .unwrap()
+            .execute("DELETE FROM proxy_users", [])
+            .unwrap();
     }
     let node_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let node_addr = node_listener.local_addr().unwrap();
@@ -477,12 +497,15 @@ async fn socks_client_trip(proxy: SocketAddr, target: SocketAddr, username: Opti
 }
 
 #[tokio::test]
-async fn no_user_http_and_socks_clients_keep_optional_route_selectors() {
+async fn no_user_hub_never_routes_external_proxies_while_devices_keep_optional_selectors() {
     let target = echo_target().await;
     let (upstream, _) = http_proxy(None).await;
     let url = format!("http://{upstream}");
-    let (proxy, _, _, _) =
+    let (proxy, _, _, node_addr) =
         start_hub_with_auth(vec![("external", &url, Some("vendor"))], &[], false, false).await;
+
+    // Even when an upstream exists in SQLite with 0 proxy users, it must NEVER
+    // be reachable without authentication via HTTP CONNECT or SOCKS5.
     let mut client = TcpStream::connect(proxy).await.unwrap();
     client
         .write_all(format!("CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n\r\n").as_bytes())
@@ -492,30 +515,63 @@ async fn no_user_http_and_socks_clients_keep_optional_route_selectors() {
     while !head.ends_with(b"\r\n\r\n") {
         head.push(client.read_u8().await.unwrap());
     }
-    assert!(String::from_utf8_lossy(&head).contains(" 200 "));
-    client.write_all(b"PING").await.unwrap();
-    let mut echo = [0; 4];
-    client.read_exact(&mut echo).await.unwrap();
-    assert_eq!(&echo, b"PING");
+    assert!(
+        String::from_utf8_lossy(&head).contains(" 502 "),
+        "open hub must not route to external upstream: {}",
+        String::from_utf8_lossy(&head)
+    );
     for username in [
         "+external",
         "-group-vendor",
         "-type-external",
         "-region-United States",
     ] {
-        assert!(round_trip(proxy, target, username).await, "{username}");
         assert!(
-            socks_client_trip(proxy, target, Some(username)).await,
-            "{username}"
+            !round_trip(proxy, target, username).await,
+            "open hub must reject HTTP {username}"
+        );
+        assert!(
+            !socks_client_trip(proxy, target, Some(username)).await,
+            "open hub must reject SOCKS5 {username}"
         );
     }
-    assert!(
-        !round_trip(proxy, target, "+missing").await,
-        "an optional pin must not fall back to the pool"
-    );
-    assert!(!socks_client_trip(proxy, target, Some("+missing")).await);
-    assert!(socks_client_trip(proxy, target, None).await);
+    assert!(!socks_client_trip(proxy, target, None).await);
 
+    // Devices still work on an open hub, including optional route selectors.
+    let key_file =
+        std::env::temp_dir().join(format!("warren-open-device-{}.key", rand::random::<u64>()));
+    tokio::spawn(async move {
+        let _ = run_agent(RunArgs {
+            join: None,
+            hub: Some(node_addr.to_string()),
+            token: Some("device-token".into()),
+            key_file: Some(key_file.to_string_lossy().into_owned()),
+            name: "open-device".into(),
+            tls: false,
+            hub_fingerprint: None,
+            insecure: false,
+            auto_update: false,
+        })
+        .await;
+    });
+    let mut device_online = false;
+    for _ in 0..30 {
+        if round_trip(proxy, target, "+open-device").await {
+            device_online = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(device_online, "device should be routable on open hub");
+    assert!(socks_client_trip(proxy, target, None).await);
+    assert!(socks_client_trip(proxy, target, Some("+open-device")).await);
+    assert!(
+        !round_trip(proxy, target, "+external").await,
+        "upstream pin must stay rejected even with a device online"
+    );
+    assert!(!socks_client_trip(proxy, target, Some("+external")).await);
+
+    // With a configured proxy user, authentication is required and upstreams work.
     let (protected, _) = start_hub(vec![("external", &url, None)]).await;
     assert!(
         !socks_client_trip(protected, target, None).await,

@@ -34,6 +34,11 @@ impl fmt::Debug for StoredUpstream {
     }
 }
 
+/// Error returned when importing external proxies while no proxy users exist.
+/// External proxies are never served without proxy authentication.
+pub const NO_PROXY_USERS_ERR: &str =
+    "add a proxy user first: external proxies are never served without authentication";
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AddUpstream {
     Inserted(i64),
@@ -459,6 +464,12 @@ impl Store {
         // CLI imports may run beside the hub. The transaction makes the dedupe
         // and shared-name checks atomic across separate database connections.
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        // Enforce atomically inside the write transaction so a concurrent
+        // `delete_user` cannot race with an upstream import to open a relay.
+        let users: i64 = tx.query_row("SELECT COUNT(*) FROM proxy_users", [], |row| row.get(0))?;
+        if users == 0 {
+            anyhow::bail!("{NO_PROXY_USERS_ERR}");
+        }
         if let Some(id) = upstream_id(&tx, spec)? {
             return Ok(AddUpstream::Duplicate(id));
         }
@@ -582,6 +593,10 @@ impl Store {
     ) -> Result<Vec<std::result::Result<AddUpstream, String>>> {
         let mut conn = self.conn.lock().unwrap();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let users: i64 = tx.query_row("SELECT COUNT(*) FROM proxy_users", [], |row| row.get(0))?;
+        if users == 0 {
+            anyhow::bail!("{NO_PROXY_USERS_ERR}");
+        }
         let mut outcomes = Vec::with_capacity(rows.len());
         for (name, spec, group) in rows {
             if let Some(id) = upstream_id(&tx, spec)? {
@@ -792,6 +807,7 @@ mod tests {
         use crate::upstream::{parse_line, Scheme};
 
         let store = Store::open(":memory:")?;
+        store.add_user("u", "p")?;
         let spec = parse_line("socks5h://user:pass@Proxy.Example:1080", Scheme::Http).unwrap();
         let inserted = store.add_upstream("vendor", &spec, Some("residential"))?;
         let AddUpstream::Inserted(id) = inserted else {
@@ -836,6 +852,7 @@ mod tests {
         use crate::upstream::{parse_line, Scheme};
 
         let store = Store::open(":memory:")?;
+        store.add_user("u", "p")?;
         let spec = parse_line("proxy.example:80", Scheme::Http).unwrap();
         store.add_upstream("shared", &spec, None)?;
         assert!(store.node_name_taken_by_other("SHARED", "node-key")?);
@@ -865,6 +882,7 @@ mod tests {
     #[test]
     fn upstream_batch_rolls_back_on_database_failure() -> Result<()> {
         let store = Store::open(":memory:")?;
+        store.add_user("u", "p")?;
         store.conn.lock().unwrap().execute_batch(
             "CREATE TRIGGER reject_second_upstream BEFORE INSERT ON upstreams
              WHEN NEW.name = 'second' BEGIN SELECT RAISE(ABORT, 'fixture disk failure'); END;",
@@ -1082,6 +1100,7 @@ mod tests {
         use crate::upstream::{parse_line, Scheme};
 
         let store = Store::open(":memory:")?;
+        store.add_user("u", "p")?;
         let spec1 = parse_line("socks5://[2001:0db8::1]:1080", Scheme::Http).unwrap();
         let spec2 = parse_line("socks5://[2001:db8::1]:1080", Scheme::Http).unwrap();
 
@@ -1101,6 +1120,7 @@ mod tests {
         use crate::upstream::{parse_line, Scheme};
 
         let store = Store::open(":memory:").unwrap();
+        store.add_user("u", "p").unwrap();
         let spec = parse_line("proxy.example:8080", Scheme::Http).unwrap();
 
         // Names containing routing markers should be rejected
@@ -1122,6 +1142,7 @@ mod tests {
         use crate::upstream::{parse_line, Scheme};
 
         let store = Store::open(":memory:")?;
+        store.add_user("u", "p")?;
         let spec = parse_line("http://user:secret123@proxy.example:8080", Scheme::Http).unwrap();
         let inserted = store.add_upstream("test", &spec, None)?;
         let AddUpstream::Inserted(id) = inserted else {
@@ -1132,6 +1153,31 @@ mod tests {
         let debug_output = format!("{:?}", stored);
         assert!(!debug_output.contains("secret123"));
         assert!(debug_output.contains("***"));
+        Ok(())
+    }
+
+    #[test]
+    fn upstream_inserts_require_at_least_one_proxy_user() -> Result<()> {
+        use crate::upstream::{parse_line, Scheme};
+
+        let store = Store::open(":memory:")?;
+        let spec = parse_line("http://proxy.example:8080", Scheme::Http).unwrap();
+        let err = store.add_upstream("ext", &spec, None).unwrap_err();
+        assert!(err.to_string().contains(NO_PROXY_USERS_ERR), "{err}");
+        let batch_err = store
+            .add_upstreams(&[("ext".to_string(), spec.clone(), None)])
+            .unwrap_err();
+        assert!(
+            batch_err.to_string().contains(NO_PROXY_USERS_ERR),
+            "{batch_err}"
+        );
+        assert!(store.list_upstreams()?.is_empty());
+
+        store.add_user("u", "p")?;
+        assert!(matches!(
+            store.add_upstream("ext", &spec, None)?,
+            AddUpstream::Inserted(_)
+        ));
         Ok(())
     }
 }

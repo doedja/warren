@@ -23,6 +23,9 @@ pub fn import_proxies(
     };
 
     let store = Store::open(db_path)?;
+    if !store.auth_required()? {
+        anyhow::bail!("{}", crate::store::NO_PROXY_USERS_ERR);
+    }
     let parsed = parse_list(&content, scheme);
 
     let mut imported = 0;
@@ -232,6 +235,9 @@ async fn import_from_file(
     scheme: Scheme,
 ) -> std::io::Result<(usize, usize, usize)> {
     let content = tokio::fs::read_to_string(path).await?;
+    if !store.auth_required().map_err(io::Error::other)? {
+        return Err(io::Error::other(crate::store::NO_PROXY_USERS_ERR));
+    }
     let parsed = parse_list(&content, scheme);
 
     let mut imported = 0;
@@ -267,6 +273,9 @@ async fn import_from_file(
                     match store.add_upstream(&candidate, &spec, None) {
                         Ok(AddUpstream::Inserted(_)) => imported += 1,
                         Ok(AddUpstream::Duplicate(_)) => duplicates += 1,
+                        Err(e) if e.to_string().contains(crate::store::NO_PROXY_USERS_ERR) => {
+                            return Err(io::Error::other(crate::store::NO_PROXY_USERS_ERR));
+                        }
                         Err(_) => errors += 1,
                     }
                 }
@@ -297,6 +306,7 @@ mod tests {
         let temp_dir = std::env::temp_dir();
         let db_path = temp_dir.join(format!("test-{}.db", rand::random::<u64>()));
         let file_path = temp_dir.join(format!("test-{}.txt", rand::random::<u64>()));
+        Store::open(db_path.to_str().unwrap())?.add_user("u", "p")?;
 
         // Create test file
         let mut file = std::fs::File::create(&file_path)?;
@@ -331,6 +341,7 @@ mod tests {
         let temp_dir = std::env::temp_dir();
         let db_path = temp_dir.join(format!("test-{}.db", rand::random::<u64>()));
         let file_path = temp_dir.join(format!("test-{}.txt", rand::random::<u64>()));
+        Store::open(db_path.to_str().unwrap())?.add_user("u", "p")?;
 
         let mut file = std::fs::File::create(&file_path)?;
         writeln!(file, "http://proxy1.example:8080")?;
@@ -365,6 +376,7 @@ mod tests {
         let temp_dir = std::env::temp_dir();
         let db_path = temp_dir.join(format!("test-{}.db", rand::random::<u64>()));
         let file_path = temp_dir.join(format!("test-{}.txt", rand::random::<u64>()));
+        Store::open(db_path.to_str().unwrap())?.add_user("u", "p")?;
 
         let mut file = std::fs::File::create(&file_path)?;
         writeln!(file, "http://proxy1.example:8080")?;
@@ -401,6 +413,7 @@ mod tests {
         let file_path = temp_dir.join(format!("test-{}.txt", rand::random::<u64>()));
 
         let store = Store::open(db_path.to_str().unwrap())?;
+        store.add_user("u", "p")?;
 
         let mut file = std::fs::File::create(&file_path)?;
         writeln!(file, "http://proxy1.example:8080")?;
@@ -452,6 +465,49 @@ mod tests {
         assert!(mtime2 > mtime1);
 
         // Cleanup
+        let _ = std::fs::remove_file(&file_path);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_import_and_proxy_file_fail_without_proxy_users() -> Result<()> {
+        use std::io::Write;
+
+        let temp_dir = std::env::temp_dir();
+        let db_path = temp_dir.join(format!("test-nouser-{}.db", rand::random::<u64>()));
+        let file_path = temp_dir.join(format!("test-nouser-{}.txt", rand::random::<u64>()));
+
+        let mut file = std::fs::File::create(&file_path)?;
+        writeln!(file, "http://proxy1.example:8080")?;
+        file.sync_all()?;
+
+        let err = import_proxies(
+            file_path.to_str().unwrap(),
+            None,
+            Scheme::Http,
+            db_path.to_str().unwrap(),
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains(
+                "add a proxy user first: external proxies are never served without authentication"
+            ),
+            "{err}"
+        );
+
+        let store = Store::open(db_path.to_str().unwrap())?;
+        let file_err = import_from_file(&store, file_path.to_str().unwrap(), Scheme::Http)
+            .await
+            .unwrap_err();
+        assert!(
+            file_err.to_string().contains(
+                "add a proxy user first: external proxies are never served without authentication"
+            ),
+            "{file_err}"
+        );
+        assert!(store.list_upstreams()?.is_empty());
+
+        let _ = std::fs::remove_file(&db_path);
         let _ = std::fs::remove_file(&file_path);
         Ok(())
     }
