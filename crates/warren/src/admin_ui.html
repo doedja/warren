@@ -194,7 +194,8 @@
   [data-theme="light"] .input, [data-theme="light"] .select, [data-theme="light"] .textarea {
     background-color: var(--surf);
   }
-  .input, .select { height: 32px; padding: 0 10px; }
+  .input, .select { height: 32px; padding: 0 10px; max-width: 100%; min-width: 0; }
+  .input:disabled, .select:disabled { opacity: 0.62; cursor: not-allowed; }
   .select {
     appearance: none;
     -webkit-appearance: none;
@@ -204,10 +205,84 @@
     background-repeat: no-repeat;
     background-position: right 9px center;
   }
+  [data-theme="light"] .select {
+    background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 16 16' fill='none' stroke='%23525d6e' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M4.2 6.2L8 10l3.8-3.8'/%3E%3C/svg%3E");
+  }
   .textarea { padding: 10px 12px; width: 100%; resize: vertical; line-height: 1.5; }
-  .input:hover, .select:hover, .textarea:hover { border-color: var(--border-strong); }
+  .input:hover:not(:disabled), .select:hover:not(:disabled), .textarea:hover:not(:disabled) { border-color: var(--border-strong); }
   .input:focus, .select:focus, .textarea:focus { border-color: var(--accent); background-color: var(--surf); outline: none; }
   .input::placeholder, .textarea::placeholder { color: var(--fg-faint); }
+
+  /* Combo input (matches .select chevron and chrome) */
+  .combo {
+    position: relative;
+    display: flex;
+    align-items: center;
+    width: 100%;
+    min-width: 0;
+  }
+  .combo-input {
+    width: 100%;
+    padding-right: 30px;
+  }
+  .combo-input::-webkit-calendar-picker-indicator {
+    display: none !important;
+  }
+  .combo-btn {
+    position: absolute;
+    right: 1px;
+    top: 1px;
+    bottom: 1px;
+    width: 28px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    border: 0;
+    background: transparent;
+    color: var(--fg-muted);
+    cursor: pointer;
+    border-radius: 0 calc(var(--r-sm) - 1px) calc(var(--r-sm) - 1px) 0;
+    padding: 0;
+  }
+  .combo-btn:hover { color: var(--fg); }
+  .combo-btn svg { width: 12px; height: 12px; pointer-events: none; transition: transform 120ms ease-out; }
+  .combo[data-open="true"] .combo-btn svg { transform: rotate(180deg); }
+  .combo-menu {
+    position: absolute;
+    left: 0;
+    right: 0;
+    top: calc(100% + 4px);
+    z-index: 40;
+    background: var(--surf);
+    border: 1px solid var(--border-strong);
+    border-radius: var(--r-sm);
+    box-shadow: var(--shadow-sm);
+    max-height: 168px;
+    overflow-y: auto;
+    padding: 4px;
+  }
+  .combo-opt {
+    display: block;
+    width: 100%;
+    text-align: left;
+    border: 0;
+    background: transparent;
+    color: var(--fg);
+    font-size: 13px;
+    padding: 6px 8px;
+    border-radius: 4px;
+    cursor: pointer;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .combo-opt:hover, .combo-opt.active { background: var(--surf-hover); }
+  .combo-opt[aria-selected="true"] { color: var(--accent); font-weight: 500; }
+  .combo-empty {
+    padding: 6px 8px;
+    font-size: 12px;
+    color: var(--fg-faint);
+  }
 
   /* Sticky Top Header */
   .topbar {
@@ -334,7 +409,8 @@
     margin: 0 auto;
     padding: 20px 20px 48px;
   }
-  .view { display: flex; flex-direction: column; gap: 16px; }
+  .view { display: flex; flex-direction: column; gap: 16px; min-width: 0; }
+  #pool-content { min-width: 0; }
 
   /* Cards & Sections */
   .card {
@@ -446,7 +522,7 @@
     background: var(--surf-2);
   }
   .banner-info svg { color: var(--accent); }
-  .banner-text { flex: 1; min-width: 0; color: var(--fg); }
+  .banner-text { flex: 1; min-width: 0; color: var(--fg); overflow-wrap: anywhere; }
   .banner-actions { display: flex; align-items: center; gap: 6px; flex: 0 0 auto; }
 
   /* Toolbar */
@@ -530,6 +606,7 @@
     font-size: 11px;
     color: var(--fg-faint);
   }
+  .toolbar .select { max-width: 190px; }
   .toolbar-right {
     margin-left: auto;
     display: flex;
@@ -631,7 +708,7 @@
     align-items: center;
     gap: 9px;
     min-width: 0;
-    max-width: 280px;
+    max-width: 300px;
   }
   .exit-meta { min-width: 0; flex: 1; }
   .exit-title-row {
@@ -643,6 +720,7 @@
   .exit-name {
     font-weight: 500;
     color: var(--fg);
+    min-width: 0;
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
@@ -691,7 +769,7 @@
   }
 
   /* Mobile Pool Cards (hidden >= 720px) */
-  .pool-cards { display: none; flex-direction: column; gap: 7px; }
+  .pool-cards { display: none; flex-direction: column; gap: 7px; min-width: 0; max-width: 100%; }
   .pool-card {
     background: var(--surf);
     border: 1px solid var(--border);
@@ -701,6 +779,9 @@
     flex-direction: column;
     gap: 4px;
     cursor: pointer;
+    min-width: 0;
+    max-width: 100%;
+    overflow: hidden;
   }
   .pool-card.row-disabled { opacity: 0.65; }
   .pool-card-top {
@@ -731,7 +812,13 @@
     padding-left: 15px;
     font-size: 12px;
     color: var(--fg-muted);
-    white-space: nowrap;
+    min-width: 0;
+    overflow: hidden;
+  }
+  .pool-card-meta > span { flex: 0 0 auto; white-space: nowrap; }
+  .pool-card-meta > .pool-card-loc {
+    flex: 0 1 auto;
+    min-width: 0;
     overflow: hidden;
     text-overflow: ellipsis;
   }
@@ -739,10 +826,13 @@
   .pool-card-err {
     padding-left: 15px;
     font-size: 11.5px;
+    line-height: 1.38;
     color: var(--bad-text);
-    white-space: nowrap;
+    display: -webkit-box;
+    -webkit-line-clamp: 2;
+    -webkit-box-orient: vertical;
     overflow: hidden;
-    text-overflow: ellipsis;
+    overflow-wrap: anywhere;
   }
   .pool-card-err.warn { color: var(--warn-text); }
 
@@ -848,8 +938,10 @@
     gap: 16px;
     align-items: start;
   }
+  .connect-layout > .card { min-width: 0; }
   .field-grid {
     display: grid;
+    grid-template-columns: minmax(0, 1fr);
     gap: 14px;
   }
   .field { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
@@ -901,10 +993,13 @@
     background: var(--surf-2);
     font-size: 13px;
     display: flex;
-    align-items: center;
+    align-items: flex-start;
     gap: 8px;
     flex-wrap: wrap;
+    min-width: 0;
   }
+  .test-result .dot { margin-top: 5px; }
+  .test-result > span:not(.dot) { min-width: 0; overflow-wrap: anywhere; }
   .test-result.ok {
     border-color: var(--border);
     border-left: 2px solid var(--ok);
@@ -969,12 +1064,26 @@
     display: flex;
     flex-direction: column;
     gap: 8px;
+    min-width: 0;
   }
   .access-mcard-top {
     display: flex;
     align-items: center;
     justify-content: space-between;
     gap: 8px;
+    min-width: 0;
+  }
+  .access-mcard-top strong {
+    min-width: 0;
+    overflow-wrap: anywhere;
+  }
+  .cell-name {
+    display: inline-block;
+    max-width: 260px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    vertical-align: bottom;
   }
   .access-mcard-actions {
     display: flex;
@@ -1047,7 +1156,7 @@
     color: var(--fg);
     box-shadow: var(--shadow);
   }
-  dialog:focus { outline: none; }
+  dialog:focus, dialog[tabindex]:focus-visible { outline: none; }
   dialog::backdrop { background: var(--backdrop); }
 
   dialog.modal {
@@ -1093,8 +1202,24 @@
     font-weight: 600;
     letter-spacing: -0.01em;
     min-width: 0;
-    word-break: break-word;
+    overflow-wrap: anywhere;
   }
+  .drawer-head-main {
+    display: flex;
+    align-items: flex-start;
+    gap: 9px;
+    min-width: 0;
+    flex: 1;
+  }
+  .drawer-head-main .dot { margin-top: 7px; }
+  .drawer-err-banner {
+    font-size: 12.5px;
+    align-items: flex-start;
+    max-height: 220px;
+    overflow-y: auto;
+  }
+  .drawer-err-banner .banner-text { overflow-wrap: anywhere; }
+  dialog.drawer .badge-group { max-width: 100%; }
   .dlg-body {
     padding: 18px;
     overflow-y: auto;
@@ -1103,6 +1228,7 @@
     flex-direction: column;
     gap: 16px;
   }
+  .dlg-body > * { flex-shrink: 0; }
   .dlg-foot {
     display: flex;
     align-items: center;
@@ -1227,6 +1353,7 @@
     box-shadow: var(--shadow-sm);
     font-size: 13px;
     color: var(--fg);
+    overflow-wrap: anywhere;
   }
   .toast-ok { border-left: 3px solid var(--ok); }
   .toast-warn { border-left: 3px solid var(--warn); }
@@ -1276,7 +1403,8 @@
     .access-cards-mobile { display: flex; }
     .search-wrap { max-width: none; flex: 1 1 100%; }
     .kbd-hint { display: none; }
-    .toolbar-right { margin-left: 0; width: 100%; }
+    .toolbar .select { max-width: 190px; }
+  .toolbar-right { margin-left: 0; width: 100%; }
     .seg { max-width: 100%; overflow-x: auto; scrollbar-width: none; }
     .seg::-webkit-scrollbar { display: none; }
     dialog.drawer {
@@ -1408,6 +1536,7 @@
 
   <!-- CONNECT VIEW -->
   <section class="view" id="view-connect" role="tabpanel" aria-labelledby="tab-connect" hidden>
+    <div id="connect-banners" class="banners" hidden></div>
     <div class="connect-layout">
       <div class="card">
         <div class="card-head">
@@ -1415,7 +1544,10 @@
             <h2 class="card-title">Proxy URL builder</h2>
             <p class="card-sub">Construct a ready-to-run endpoint and verify routing directly from the hub.</p>
           </div>
-          <span class="badge" id="connect-endpoint-badge"></span>
+          <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
+            <span class="badge" id="connect-endpoint-badge"></span>
+            <span class="badge" id="connect-endpoint-flag" hidden></span>
+          </div>
         </div>
         <div class="card-body">
           <div class="field-grid">
@@ -1489,7 +1621,7 @@
             <div class="ref-item"><code>user</code><span class="muted">Any healthy exit</span></div>
             <div class="ref-item"><code>user+name</code><span class="muted">Pin one exit</span></div>
             <div class="ref-item"><code>user-region-US</code><span class="muted">Country or ISO-2</span></div>
-            <div class="ref-item"><code>user-group-home</code><span class="muted">Token or proxy group</span></div>
+            <div class="ref-item"><code>user-group-home</code><span class="muted" id="ref-group-desc">Token or proxy group</span></div>
             <div class="ref-item" id="ref-type-row"><code>user-type-device</code><span class="muted">device or external</span></div>
             <div class="ref-item"><code>user-session-key</code><span class="muted">Sticky exit session</span></div>
           </div>
@@ -1551,11 +1683,12 @@
           <button class="btn btn-primary btn-sm" type="submit">Create token</button>
         </form>
       </div>
-      <div style="padding:10px 18px;border-bottom:1px solid var(--border);background:var(--surf-2)">
+      <div style="padding:10px 18px;border-bottom:1px solid var(--border);background:var(--surf-2);display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap">
         <label class="check-row">
           <input type="checkbox" id="access-autoupd">
           <span>Include <code class="mono">--auto-update</code> in copied install commands</span>
         </label>
+        <span class="muted" id="access-tokens-fallback" style="font-size:12px" hidden></span>
       </div>
       <div id="access-tokens-body"></div>
     </div>
@@ -1652,6 +1785,8 @@
       <span>Enable auto-update on this device</span>
     </label>
 
+    <div id="add-dev-fallback" class="banner banner-warn" style="font-size:12.5px" hidden></div>
+
     <div class="code-box">
       <pre class="code-pre" id="add-dev-cmd"></pre>
       <div class="code-bar">
@@ -1687,8 +1822,13 @@
       </div>
       <div class="field">
         <label class="label" for="imp-group">Group (optional)</label>
-        <input class="input" id="imp-group" list="group-suggestions" placeholder="e.g. vendor-us" autocomplete="off">
-        <datalist id="group-suggestions"></datalist>
+        <div class="combo" data-combo="group">
+          <input class="input combo-input" id="imp-group" placeholder="e.g. vendor-us" autocomplete="off" role="combobox" aria-autocomplete="list" aria-expanded="false" aria-controls="imp-group-menu">
+          <button class="combo-btn" type="button" tabindex="-1" aria-label="Show existing groups">
+            <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4.2 6.2L8 10l3.8-3.8"/></svg>
+          </button>
+          <div class="combo-menu" id="imp-group-menu" role="listbox" hidden></div>
+        </div>
       </div>
     </div>
 
@@ -1722,7 +1862,7 @@
 <!-- EXIT DETAIL DRAWER -->
 <dialog class="drawer" id="detail-drawer" tabindex="-1" aria-labelledby="drawer-title">
   <div class="dlg-head">
-    <div style="display:flex;align-items:center;gap:9px;min-width:0;flex:1">
+    <div class="drawer-head-main">
       <span class="dot" id="drawer-dot" aria-hidden="true"></span>
       <h2 class="dlg-title" id="drawer-title"></h2>
     </div>
@@ -1901,25 +2041,45 @@
     return String(poolId);
   }
 
+  function browserHost() {
+    const host = (location && location.hostname) ? location.hostname : '';
+    if (!host) return '<hub-host>';
+    return (host.includes(':') && !host.startsWith('[')) ? `[${host}]` : host;
+  }
+
   function proxyEndpoint() {
     const i = STATE.info || {};
     if (i.proxy_addr) return i.proxy_addr;
     const port = i.proxy_port || 8000;
-    const host = (location && location.hostname) ? location.hostname : '<hub-host>';
-    return host + ':' + port;
+    return browserHost() + ':' + port;
   }
 
   function nodeEndpoint() {
     const i = STATE.info || {};
     if (i.node_addr) return i.node_addr;
     const port = i.node_port || 7000;
-    const host = (location && location.hostname) ? location.hostname : '<hub-host>';
-    return host + ':' + port;
+    return browserHost() + ':' + port;
   }
 
-  function isAddrInferred() {
-    const i = STATE.info || {};
-    return Boolean(i.addr_inferred || !i.proxy_addr || !i.node_addr);
+  function isProxyAddrFallback() {
+    return Boolean(STATE.info && !STATE.info.proxy_addr);
+  }
+
+  function isNodeAddrFallback() {
+    return Boolean(STATE.info && !STATE.info.node_addr);
+  }
+
+  function isOpenRelay() {
+    if (!STATE.loaded || STATE.loadError) return false;
+    if (STATE.info && STATE.info.auth_required === false && STATE.users.length === 0) return true;
+    return STATE.users.length === 0 && !(STATE.info && STATE.info.proxy_user);
+  }
+
+  function getKnownGroups() {
+    return [...new Set([
+      ...STATE.pool.map((e) => e.group),
+      ...STATE.tokens.map((t) => t.name)
+    ].filter(Boolean))].sort();
   }
 
   function defaultCreds() {
@@ -1928,6 +2088,7 @@
       const pass = u.password != null ? u.password : (STATE.info && STATE.info.proxy_user === u.username ? STATE.info.proxy_pass : null);
       return { username: u.username, password: pass };
     }
+    if (STATE.info && STATE.info.auth_required === false) return null;
     if (STATE.info && STATE.info.proxy_user) {
       return { username: STATE.info.proxy_user, password: STATE.info.proxy_pass || null };
     }
@@ -1954,7 +2115,7 @@
 
   function pinUrlForExit(exit, maskPass) {
     const creds = defaultCreds();
-    if (!maskPass && exit.url && !creds) return exit.url;
+    const useFallback = isProxyAddrFallback();
     if (creds) {
       return buildProxyUrl({
         proto: 'http',
@@ -1963,7 +2124,7 @@
         maskPass
       });
     }
-    if (exit.url && !maskPass) return exit.url;
+    if (!useFallback && !isOpenRelay() && exit.url && !maskPass) return exit.url;
     return buildProxyUrl({ proto: 'http', routingUser: `+${exit.name}`, password: null, maskPass: false });
   }
 
@@ -2135,6 +2296,7 @@
       if (r.status === 404) {
         STATE.features.pool = false;
         STATE.features.upstreams = false;
+        STATE.features.testRoute = false;
       } else if (r.status === 401) {
         const e = new Error('Unauthorized'); e.status = 401; throw e;
       } else if (!r.ok) {
@@ -2266,9 +2428,26 @@
     badge.hidden = pCount === 0;
 
     // Hide external-only chrome when /api/upstreams is unavailable
-    $('add-tab-proxies').hidden = !STATE.features.upstreams;
-    $('conn-route-type-btn').hidden = !STATE.features.upstreams;
-    $('ref-type-row').hidden = !STATE.features.upstreams;
+    const hasUp = STATE.features.upstreams;
+    $('add-tab-seg').hidden = !hasUp;
+    $('add-tab-proxies').hidden = !hasUp;
+    $('add-dlg-title').textContent = hasUp ? 'Add to pool' : 'Add device';
+    if (!hasUp && STATE.addTab === 'proxies') setAddDialogTab('device');
+    $('conn-route-type-btn').hidden = !hasUp;
+    $('ref-type-row').hidden = !hasUp;
+    const grpDesc = $('ref-group-desc');
+    if (grpDesc) grpDesc.textContent = hasUp ? 'Token or proxy group' : 'Enrollment token group';
+    if (!hasUp && STATE.connRoute === 'type') {
+      STATE.connRoute = 'any';
+      STATE.connTarget = '';
+      STATE.hashes.connTarget = '';
+      $('conn-route-seg').querySelectorAll('.seg-btn').forEach((b) => {
+        b.setAttribute('aria-pressed', b.dataset.route === 'any' ? 'true' : 'false');
+      });
+    }
+    if (!hasUp && (STATE.kindFilter === 'device' || STATE.kindFilter === 'external')) {
+      STATE.kindFilter = 'all';
+    }
   }
 
   /* ---------- Pool Rendering ---------- */
@@ -2303,24 +2482,36 @@
         </div>`
       );
     }
-    const openRelay = STATE.loaded && STATE.users.length === 0 && (STATE.info && STATE.info.auth_required === false || STATE.users.length === 0);
-    if (openRelay && STATE.loaded && !STATE.loadError) {
+    if (isOpenRelay()) {
       items.push(
         `<div class="banner banner-bad">
           ${ICONS.alert}
-          <span class="banner-text"><strong>Open relay:</strong> no proxy users configured. Anyone who can reach <code class="mono">${esc(proxyEndpoint())}</code> can use the pool.</span>
+          <span class="banner-text"><strong>Open relay:</strong> no proxy users configured. Anyone who can reach <code class="mono">${esc(proxyEndpoint())}</code> can use the pool without authentication.</span>
           <div class="banner-actions"><button class="btn btn-sm" type="button" data-goto-access="users">Add user</button></div>
         </div>`
       );
     }
-    if (STATE.loaded && !STATE.loadError && STATE.info && STATE.info.addr_inferred && !STATE.dismissedInferredBanner) {
-      items.push(
-        `<div class="banner banner-info">
-          ${ICONS.info}
-          <span class="banner-text">Public address auto-detected as <code class="mono">${esc(proxyEndpoint())}</code>. Pass <code class="mono">--public-proxy-addr</code> if behind NAT or a reverse proxy.</span>
-          <div class="banner-actions"><button class="btn btn-ghost btn-xs" type="button" id="dismiss-inferred-btn">Dismiss</button></div>
-        </div>`
-      );
+    if (STATE.loaded && !STATE.loadError && STATE.info && !STATE.dismissedInferredBanner) {
+      if (isProxyAddrFallback() || isNodeAddrFallback()) {
+        const parts = [];
+        if (isProxyAddrFallback()) parts.push(`proxy <code class="mono">${esc(proxyEndpoint())}</code>`);
+        if (isNodeAddrFallback()) parts.push(`node <code class="mono">${esc(nodeEndpoint())}</code>`);
+        items.push(
+          `<div class="banner banner-info">
+            ${ICONS.info}
+            <span class="banner-text">Public hub address not set — commands fall back to browser host (${parts.join(', ')}). Pass <code class="mono">--public-proxy-addr</code> / <code class="mono">--public-node-addr</code> for remote clients.</span>
+            <div class="banner-actions"><button class="btn btn-ghost btn-xs" type="button" id="dismiss-inferred-btn">Dismiss</button></div>
+          </div>`
+        );
+      } else if (STATE.info.addr_inferred) {
+        items.push(
+          `<div class="banner banner-info">
+            ${ICONS.info}
+            <span class="banner-text">Public address auto-detected as <code class="mono">${esc(proxyEndpoint())}</code>. Pass <code class="mono">--public-proxy-addr</code> if behind NAT or a reverse proxy.</span>
+            <div class="banner-actions"><button class="btn btn-ghost btn-xs" type="button" id="dismiss-inferred-btn">Dismiss</button></div>
+          </div>`
+        );
+      }
     }
 
     const h = items.join('');
@@ -2335,14 +2526,21 @@
     const el = $('pool-empty');
     const proxy = proxyEndpoint();
     const creds = defaultCreds();
-    const inferredPill = (STATE.info && STATE.info.addr_inferred) ? '<span class="badge">inferred</span>' : '';
-    const userNote = creds ? `user <code class="mono">${esc(creds.username)}</code>` : '<span class="muted">no auth configured</span>';
+    const addrPill = isProxyAddrFallback()
+      ? '<span class="badge badge-warn" title="Using browser location.hostname + proxy_port">browser host</span>'
+      : (STATE.info && STATE.info.addr_inferred)
+        ? '<span class="badge">inferred</span>'
+        : '';
+    const userNote = creds ? `user <code class="mono">${esc(creds.username)}</code>` : '<span class="muted">no auth (open relay)</span>';
     const hasUp = STATE.features.upstreams;
+    const emptySub = hasUp
+      ? 'Connect a device you control or import external HTTP/SOCKS proxies to start routing traffic.'
+      : 'Connect a device you control to start routing traffic.';
 
     const html = `
       <div class="empty-head">
         <h2>Your exit pool is empty</h2>
-        <p>Connect a device you control or import external HTTP/SOCKS proxies to start routing traffic.</p>
+        <p>${emptySub}</p>
       </div>
       <div class="choice-grid${hasUp ? '' : ' single'}">
         <div class="choice-card">
@@ -2364,7 +2562,7 @@
           <span class="dot dot-online" aria-hidden="true"></span>
           <span class="muted">Proxy endpoint ready:</span>
           <code class="mono">${esc(proxy)}</code>
-          ${inferredPill}
+          ${addrPill}
           <span class="faint">·</span>
           <span>${userNote}</span>
         </div>
@@ -2425,7 +2623,9 @@
       : `${healthyDev} online`;
     const kpiSub2 = countries.length ? countries.slice(0, 4).join(', ') + (countries.length > 4 ? '…' : '') : 'No geo resolved yet';
     const kpiSub3 = totalActive > 0 ? `${totalActive} active ${totalActive === 1 ? 'connection' : 'connections'}` : 'Idle';
-    const kpiSub4 = totalDials > 0 ? `${totalDials.toLocaleString()} total dials` : 'No dials yet';
+    const kpiSub4 = totalDials > 0
+      ? `${totalDials.toLocaleString()} total ${totalDials === 1 ? 'dial' : 'dials'}`
+      : 'No dials yet';
 
     const kpiHtml = `
       <div class="kpi"><div class="kpi-label">Healthy exits</div><div class="kpi-val">${healthy.length}<small>/ ${total}</small></div><div class="kpi-sub">${esc(kpiSub1)}</div></div>
@@ -2466,13 +2666,8 @@
     const groups = [...new Set(STATE.pool.map((e) => e.group).filter(Boolean))].sort();
     syncSelectOptions($('pool-country'), countries, 'All countries', STATE.countryFilter);
     syncSelectOptions($('pool-group'), groups, 'All groups', STATE.groupFilter);
-
-    // Group datalist for import modal
-    const dlHtml = groups.map((g) => `<option value="${esc(g)}"></option>`).join('');
-    if (STATE.hashes.groupDl !== dlHtml) {
-      STATE.hashes.groupDl = dlHtml;
-      $('group-suggestions').innerHTML = dlHtml;
-    }
+    $('pool-country').hidden = countries.length === 0 && !STATE.countryFilter;
+    $('pool-group').hidden = groups.length === 0 && !STATE.groupFilter;
 
     const btnTestExt = $('btn-test-ext');
     btnTestExt.hidden = !(STATE.features.upstreams && extCount > 0);
@@ -2526,7 +2721,7 @@
       let succHtml = '<span class="faint">—</span>';
       if (pct) {
         const bad = e.success_rate < 95;
-        const tip = `${e.dials.toLocaleString()} dials${e.fails ? ', ' + e.fails + ' fails' : ''}`;
+        const tip = `${e.dials.toLocaleString()} ${e.dials === 1 ? 'dial' : 'dials'}${e.fails ? ', ' + e.fails + (e.fails === 1 ? ' fail' : ' fails') : ''}`;
         succHtml = `<span class="num" style="${bad ? 'color:var(--bad-text)' : ''}" title="${esc(tip)}">${esc(pct)}</span>`;
       }
       let subHtml = '';
@@ -2535,11 +2730,11 @@
       } else if (e.status === 'pending') {
         subHtml = '<div class="exit-sub muted">Awaiting initial probe</div>';
       } else if (e.last_error && (e.status === 'down' || e.status === 'degraded')) {
-        subHtml = `<div class="exit-sub${e.status === 'degraded' ? ' warn' : ''}" title="${esc(e.last_error)}">${e.fails ? e.fails + ' fails · ' : ''}${esc(e.last_error)}</div>`;
+        subHtml = `<div class="exit-sub${e.status === 'degraded' ? ' warn' : ''}" title="${esc(e.last_error)}">${e.fails ? e.fails + (e.fails === 1 ? ' fail · ' : ' fails · ') : ''}${esc(e.last_error)}</div>`;
       } else if (e.status === 'down') {
         subHtml = '<div class="exit-sub">Unreachable</div>';
       } else if (e.status === 'degraded') {
-        subHtml = `<div class="exit-sub warn">Degraded (${e.fails || 0} fails)</div>`;
+        subHtml = `<div class="exit-sub warn">Degraded (${e.fails || 0} ${e.fails === 1 ? 'fail' : 'fails'})</div>`;
       }
       const grpHtml = e.group ? `<span class="badge-group" title="Group: ${esc(e.group)}">${esc(e.group)}</span>` : '';
       const canTest = (e.kind === 'external' && STATE.features.upstreams) || (e.kind === 'device' && STATE.features.testRoute);
@@ -2582,13 +2777,13 @@
       const locShort = fmtLocShort(e);
       const metaParts = [];
       metaParts.push(`<span class="mono">${esc(e.ip || (e.status === 'pending' ? 'pending' : '—'))}</span>`);
-      if (locShort) metaParts.push(`<span>${esc(locShort)}</span>`);
+      if (locShort) metaParts.push(`<span class="pool-card-loc" title="${esc(fmtLoc(e))}">${esc(locShort)}</span>`);
       if (e.latency_ms != null) metaParts.push(`<span class="num">${e.latency_ms} ms</span>`);
       if (pct) metaParts.push(`<span class="num" style="${e.success_rate < 95 ? 'color:var(--bad-text)' : ''}">${esc(pct)}</span>`);
 
       let errLine = '';
       if (e.last_error && (e.status === 'down' || e.status === 'degraded')) {
-        errLine = `<div class="pool-card-err${e.status === 'degraded' ? ' warn' : ''}">${esc(e.last_error)}</div>`;
+        errLine = `<div class="pool-card-err${e.status === 'degraded' ? ' warn' : ''}" title="${esc(e.last_error)}">${esc(e.last_error)}</div>`;
       } else if (e.status === 'disabled') {
         errLine = '<div class="pool-card-err" style="color:var(--fg-faint)">Disabled</div>';
       }
@@ -2596,7 +2791,7 @@
       return `<div class="pool-card${e.status === 'disabled' ? ' row-disabled' : ''}" data-exit-id="${esc(e.id)}">
         <div class="pool-card-top">
           <span class="dot dot-${esc(e.status)}" aria-label="${esc(e.status)}"></span>
-          <span class="pool-card-name">${esc(e.name)}</span>
+          <span class="pool-card-name" title="${esc(e.name)}">${esc(e.name)}</span>
           <span class="pool-card-tags">
             <span class="${protoCls}">${esc(protoLabel)}</span>
             ${e.group ? `<span class="badge-group" style="max-width:74px">${esc(e.group)}</span>` : ''}
@@ -2642,7 +2837,7 @@
   /* ---------- Connect Builder ---------- */
   function computeConnectData() {
     let userObj = STATE.users.find((u) => u.username === STATE.connUser) || STATE.users[0] || null;
-    if (!userObj && STATE.info && STATE.info.proxy_user) {
+    if (!userObj && !(STATE.info && STATE.info.auth_required === false) && STATE.info && STATE.info.proxy_user) {
       userObj = { username: STATE.info.proxy_user, password: STATE.info.proxy_pass || null };
     }
     const baseUser = userObj ? userObj.username : '';
@@ -2682,26 +2877,27 @@
     const { baseUser, password, routingUser, routeReady, routeMissingMsg } = computeConnectData();
     const proto = STATE.connProto;
     if (!routeReady && STATE.connFmt !== 'list') {
-      return { text: `# ${routeMissingMsg}`, raw: '', routingUser: '', hasPassword: false };
+      return { text: `# ${routeMissingMsg}`, raw: '', routingUser: '', routeReady: false, hasPassword: false };
     }
 
     const url = buildProxyUrl({ proto, routingUser, password, maskPass });
     const realUrl = buildProxyUrl({ proto, routingUser, password, maskPass: false });
 
     if (STATE.connFmt === 'url') {
-      return { text: url, raw: realUrl, routingUser, hasPassword: Boolean(password) };
+      return { text: url, raw: realUrl, routingUser, routeReady: true, hasPassword: Boolean(password) };
     }
     if (STATE.connFmt === 'curl') {
       return {
         text: `curl -x ${url} https://api.ipify.org`,
         raw: `curl -x ${realUrl} https://api.ipify.org`,
         routingUser,
+        routeReady: true,
         hasPassword: Boolean(password)
       };
     }
     if (STATE.connFmt === 'env') {
       const mk = (u) => `export HTTP_PROXY="${u}"\nexport HTTPS_PROXY="${u}"\nexport ALL_PROXY="${u}"`;
-      return { text: mk(url), raw: mk(realUrl), routingUser, hasPassword: Boolean(password) };
+      return { text: mk(url), raw: mk(realUrl), routingUser, routeReady: true, hasPassword: Boolean(password) };
     }
     // Bulk list filtered by active route selector when applicable
     let candidates = STATE.pool.filter((e) => e.enabled !== false && e.status !== 'disabled');
@@ -2715,7 +2911,7 @@
       candidates = candidates.filter((e) => e.name === STATE.connTarget);
     }
     if (candidates.length === 0) {
-      return { text: '# No matching exits in pool', raw: '', routingUser, hasPassword: Boolean(password) };
+      return { text: '# No matching exits in pool', raw: '', routingUser, routeReady: false, hasPassword: Boolean(password) };
     }
     const mkList = (m) => candidates.map((e) => buildProxyUrl({
       proto,
@@ -2723,26 +2919,73 @@
       password,
       maskPass: m
     })).join('\n');
-    return { text: mkList(maskPass), raw: mkList(false), routingUser, hasPassword: Boolean(password), count: candidates.length };
+    return { text: mkList(maskPass), raw: mkList(false), routingUser, routeReady: true, hasPassword: Boolean(password), count: candidates.length };
+  }
+
+  function renderConnectBanners() {
+    const el = $('connect-banners');
+    const items = [];
+    if (isOpenRelay()) {
+      items.push(
+        `<div class="banner banner-bad">
+          ${ICONS.alert}
+          <span class="banner-text"><strong>Open relay:</strong> proxy authentication is disabled (no proxy users configured). URLs omit credentials and anyone who can reach <code class="mono">${esc(proxyEndpoint())}</code> can use the pool.</span>
+          <div class="banner-actions"><button class="btn btn-sm" type="button" data-goto-access="users">Add user</button></div>
+        </div>`
+      );
+    }
+    if (STATE.loaded && !STATE.loadError && isProxyAddrFallback()) {
+      items.push(
+        `<div class="banner banner-info">
+          ${ICONS.info}
+          <span class="banner-text">Hub <code class="mono">proxy_addr</code> is unset — commands fall back to this browser's host (<code class="mono">${esc(proxyEndpoint())}</code>). Pass <code class="mono">--public-proxy-addr</code> for remote clients.</span>
+        </div>`
+      );
+    }
+    const h = items.join('');
+    if (STATE.hashes.connectBanners !== h) {
+      STATE.hashes.connectBanners = h;
+      el.innerHTML = h;
+      el.hidden = items.length === 0;
+    }
   }
 
   function renderConnect(force) {
     if (STATE.tab !== 'connect' && !force) return;
 
+    renderConnectBanners();
     $('connect-endpoint-badge').textContent = proxyEndpoint();
+    const flagEl = $('connect-endpoint-flag');
+    if (isProxyAddrFallback()) {
+      flagEl.className = 'badge badge-warn';
+      flagEl.textContent = 'browser host fallback';
+      flagEl.title = 'Hub proxy_addr is unset; using location.hostname + proxy_port';
+      flagEl.hidden = false;
+    } else if (STATE.info && STATE.info.addr_inferred) {
+      flagEl.className = 'badge';
+      flagEl.textContent = 'inferred';
+      flagEl.title = 'Public address auto-detected by hub';
+      flagEl.hidden = false;
+    } else {
+      flagEl.hidden = true;
+    }
 
     // Sync user dropdown
     const userSelect = $('conn-user');
     const userNames = STATE.users.map((u) => u.username);
-    if (!userNames.length && STATE.info && STATE.info.proxy_user) userNames.push(STATE.info.proxy_user);
+    if (!userNames.length && !(STATE.info && STATE.info.auth_required === false) && STATE.info && STATE.info.proxy_user) {
+      userNames.push(STATE.info.proxy_user);
+    }
     const uKey = JSON.stringify(userNames);
     if (STATE.hashes.connUsers !== uKey) {
       STATE.hashes.connUsers = uKey;
       if (userNames.length === 0) {
         userSelect.innerHTML = '<option value="">No auth (open relay)</option>';
+        userSelect.disabled = true;
         STATE.connUser = '';
       } else {
         userSelect.innerHTML = userNames.map((u) => `<option value="${esc(u)}">${esc(u)}</option>`).join('');
+        userSelect.disabled = false;
         if (!userNames.includes(STATE.connUser)) STATE.connUser = userNames[0];
         userSelect.value = STATE.connUser;
       }
@@ -2854,12 +3097,23 @@
     $('conn-copy-btn').disabled = !out.raw;
     const testBtn = $('conn-test-btn');
     testBtn.hidden = !STATE.features.testRoute;
-    testBtn.disabled = !out.routingUser || STATE.connFmt === 'list' || (STATE.connTestState && STATE.connTestState.loading);
+    testBtn.disabled = !out.routeReady || STATE.pool.length === 0 || STATE.connFmt === 'list' || (STATE.connTestState && STATE.connTestState.loading);
     testBtn.textContent = (STATE.connTestState && STATE.connTestState.loading) ? 'Testing...' : 'Test route';
 
-    $('conn-output-note').textContent = STATE.connFmt === 'list'
-      ? (out.count ? `${out.count} pinned ${out.count === 1 ? 'URL' : 'URLs'}` : 'No matching exits')
-      : (out.hasPassword && !STATE.connReveal ? 'Password masked — Copy includes full credentials' : 'Ready to paste');
+    const noteParts = [];
+    if (STATE.connFmt === 'list') {
+      noteParts.push(out.count ? `${out.count} pinned ${out.count === 1 ? 'URL' : 'URLs'}` : 'No matching exits');
+    } else if (out.hasPassword && !STATE.connReveal) {
+      noteParts.push('Password masked — Copy includes full credentials');
+    } else if (isOpenRelay()) {
+      noteParts.push('No credentials (open relay)');
+    } else {
+      noteParts.push('Ready to paste');
+    }
+    if (isProxyAddrFallback()) {
+      noteParts.push(`fallback host ${proxyEndpoint()}`);
+    }
+    $('conn-output-note').textContent = noteParts.join(' · ');
 
     // Programmatic export snippet
     const kindParam = STATE.features.upstreams ? '&kind=all' : '';
@@ -2908,27 +3162,35 @@
     const shUrl = installUrl();
     const psUrl = shUrl.replace('install.sh', 'install.ps1');
     const nodeAddr = nodeEndpoint();
+    const useJoinCode = Boolean(tok.join_code && !isNodeAddrFallback());
 
     if (os === 'raw') {
       return `warren node run --hub ${nodeAddr} --token ${tok.token}${tlsFlags()}${au}`;
     }
     if (os === 'win') {
-      if (tok.join_code) return `& ([scriptblock]::Create((irm ${psUrl}))) -Join ${tok.join_code}${winAu}`;
+      if (useJoinCode) return `& ([scriptblock]::Create((irm ${psUrl}))) -Join ${tok.join_code}${winAu}`;
       return `& ([scriptblock]::Create((irm ${psUrl}))) -Hub ${nodeAddr} -Token ${tok.token}${winAu}`;
     }
     if (os === 'android') {
-      const inner = tok.join_code
+      const inner = useJoinCode
         ? `curl -fsSL ${shUrl} | sh -s -- --join ${tok.join_code}${au}`
         : `curl -fsSL ${shUrl} | sh -s -- --hub ${nodeAddr} --token ${tok.token}${tlsFlags()}${au}`;
       return `pkg install -y curl && ${inner}`;
     }
     // unix (Linux / macOS)
-    if (tok.join_code) return `curl -fsSL ${shUrl} | sh -s -- --join ${tok.join_code}${au}`;
+    if (useJoinCode) return `curl -fsSL ${shUrl} | sh -s -- --join ${tok.join_code}${au}`;
     return `curl -fsSL ${shUrl} | sh -s -- --hub ${nodeAddr} --token ${tok.token}${tlsFlags()}${au}`;
   }
 
   function renderAccess() {
     $('access-autoupd').checked = STATE.autoUpdate;
+    const tokFb = $('access-tokens-fallback');
+    if (isNodeAddrFallback()) {
+      tokFb.innerHTML = `Hub <code class="mono">node_addr</code> unset — copied commands use browser host <code class="mono">${esc(nodeEndpoint())}</code>`;
+      tokFb.hidden = false;
+    } else {
+      tokFb.hidden = true;
+    }
 
     // 1. Pending approvals
     const pCard = $('access-pending-card');
@@ -2946,7 +3208,7 @@
         const rows = STATE.pending.map((p) => `
           <tr>
             <td><span class="mono" style="font-weight:600;color:var(--warn-text)">${esc(p.code)}</span></td>
-            <td><strong>${esc(p.name)}</strong></td>
+            <td><strong class="cell-name" title="${esc(p.name)}">${esc(p.name)}</strong></td>
             <td class="mono muted">${esc(shortKey(p.pubkey))}</td>
             <td class="muted">${esc(fmtDate(p.first_seen))}</td>
             <td class="ta-r">
@@ -3059,7 +3321,17 @@
     });
     if (!focusInsideTokens && STATE.hashes.tokens !== tHash) {
       STATE.hashes.tokens = tHash;
-      if (STATE.tokens.length === 0) {
+      const fbEl = $('add-dev-fallback');
+    if (isNodeAddrFallback()) {
+      fbEl.innerHTML = `${ICONS.alert}<span class="banner-text">Hub <code class="mono">node_addr</code> is unset — fell back to browser host <code class="mono">${esc(nodeEndpoint())}</code>. Replace it with your hub's reachable address for remote devices.</span>`;
+      fbEl.hidden = false;
+      $('add-dev-hint').textContent = `Using browser host ${nodeEndpoint()} (hub node_addr unset).`;
+    } else {
+      fbEl.hidden = true;
+      $('add-dev-hint').textContent = 'Paste into a terminal on the target device.';
+    }
+
+    if (STATE.tokens.length === 0) {
         tokensEl.innerHTML = '<div style="padding:18px;font-size:13px" class="muted">No enrollment tokens yet. Create one above to generate per-OS install commands.</div>';
       } else {
         const rows = STATE.tokens.map((t) => {
@@ -3135,7 +3407,7 @@
       } else {
         const rows = STATE.keys.map((k) => `
           <tr>
-            <td><strong>${esc(k.name)}</strong></td>
+            <td><strong class="cell-name" title="${esc(k.name)}">${esc(k.name)}</strong></td>
             <td>
               <div class="secret-cell">
                 <span class="mono muted">${esc(shortKey(k.pubkey))}</span>
@@ -3167,26 +3439,31 @@
   /* ---------- Activity Tab Rendering ---------- */
   function renderActivity() {
     const i = STATE.info || {};
-    const infoHash = JSON.stringify(i);
+    const infoHash = JSON.stringify({ info: i, users: STATE.users.length });
     if (STATE.hashes.hubInfo !== infoHash) {
       STATE.hashes.hubInfo = infoHash;
-      const inferred = i.addr_inferred ? '<span class="badge">inferred</span>' : '';
+      const proxyBadge = isProxyAddrFallback()
+        ? '<span class="badge badge-warn" title="Using browser location.hostname + proxy_port">fallback</span>'
+        : (i.addr_inferred ? '<span class="badge">inferred</span>' : '');
+      const nodeBadge = isNodeAddrFallback()
+        ? '<span class="badge badge-warn" title="Using browser location.hostname + node_port">fallback</span>'
+        : (i.addr_inferred ? '<span class="badge">inferred</span>' : '');
       const adminPort = i.admin_port != null ? ':' + i.admin_port : (location.port ? ':' + location.port : '—');
       const tlsStatus = i.tls ? 'TLS enabled' : 'Plaintext';
-      const authStatus = (i.auth_required === false || STATE.users.length === 0) ? 'Open relay' : 'Auth required';
+      const authStatus = isOpenRelay() ? 'Open relay' : 'Auth required';
       $('activity-hub-info').innerHTML = `
         <div class="info-grid">
           <div class="info-item">
             <span class="label">Proxy endpoint</span>
             <div class="info-val">
-              <code>${esc(proxyEndpoint())}</code>${inferred}
+              <code>${esc(proxyEndpoint())}</code>${proxyBadge}
               <button class="btn btn-ghost btn-xs" type="button" data-copy-val="${esc(proxyEndpoint())}" data-copy-msg="Proxy endpoint copied">Copy</button>
             </div>
           </div>
           <div class="info-item">
             <span class="label">Node link</span>
             <div class="info-val">
-              <code>${esc(nodeEndpoint())}</code>${inferred}
+              <code>${esc(nodeEndpoint())}</code>${nodeBadge}
               <button class="btn btn-ghost btn-xs" type="button" data-copy-val="${esc(nodeEndpoint())}" data-copy-msg="Node link copied">Copy</button>
             </div>
           </div>
@@ -3271,6 +3548,16 @@
     const sel = $('add-dev-token');
     $('add-dev-autoupd').checked = STATE.autoUpdate;
 
+    const fbEl = $('add-dev-fallback');
+    if (isNodeAddrFallback()) {
+      fbEl.innerHTML = `${ICONS.alert}<span class="banner-text">Hub <code class="mono">node_addr</code> is unset — fell back to browser host <code class="mono">${esc(nodeEndpoint())}</code>. Replace it with your hub's reachable address for remote devices.</span>`;
+      fbEl.hidden = false;
+      $('add-dev-hint').textContent = `Using browser host ${nodeEndpoint()} (hub node_addr unset).`;
+    } else {
+      fbEl.hidden = true;
+      $('add-dev-hint').textContent = 'Paste into a terminal on the target device.';
+    }
+
     if (STATE.tokens.length === 0) {
       sel.innerHTML = '<option value="">No tokens yet — create a group first</option>';
       sel.disabled = true;
@@ -3338,6 +3625,11 @@
       renderImportPreview();
     } catch (err) {
       if (seq !== STATE.impSeq) return;
+      if (err.status === 404) {
+        STATE.features.upstreams = false;
+        renderAll();
+        return;
+      }
       STATE.impPreview = { error: err.message || 'Validation failed' };
       STATE.impPreviewLoading = false;
       renderImportPreview();
@@ -3521,7 +3813,13 @@
             </div>
             <div class="field">
               <label class="label" for="drawer-group-in">Group (leave blank to clear)</label>
-              <input class="input" id="drawer-group-in" list="group-suggestions" value="${esc(exit.group || '')}" placeholder="None">
+              <div class="combo" data-combo="group">
+                <input class="input combo-input" id="drawer-group-in" value="${esc(exit.group || '')}" placeholder="None" autocomplete="off" role="combobox" aria-autocomplete="list" aria-expanded="false" aria-controls="drawer-group-menu">
+                <button class="combo-btn" type="button" tabindex="-1" aria-label="Show existing groups">
+                  <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4.2 6.2L8 10l3.8-3.8"/></svg>
+                </button>
+                <div class="combo-menu" id="drawer-group-menu" role="listbox" hidden></div>
+              </div>
             </div>
             <div><button class="btn btn-primary btn-sm" type="submit">Save changes</button></div>
           </form>
@@ -3568,13 +3866,13 @@
         ${exit.group ? `<span class="badge-group">${esc(exit.group)}</span>` : ''}
       </div>
 
-      ${exit.last_error ? `<div class="banner banner-bad" style="font-size:12.5px"><span class="banner-text mono" style="word-break:break-word">${esc(exit.last_error)}</span></div>` : ''}
+      ${exit.last_error ? `<div class="banner banner-bad drawer-err-banner"><span class="banner-text mono">${esc(exit.last_error)}</span></div>` : ''}
 
       <div class="stat-pairs">
-        <div class="stat-pair"><div class="stat-pair-k">Exit IP</div><div class="stat-pair-v mono">${esc(exit.ip || '—')}</div></div>
+        <div class="stat-pair"><div class="stat-pair-k">Exit IP</div><div class="stat-pair-v mono" title="${esc(exit.ip || '')}">${esc(exit.ip || '—')}</div></div>
         <div class="stat-pair"><div class="stat-pair-k">Location</div><div class="stat-pair-v" title="${esc(fmtLoc(exit))}">${esc(fmtLoc(exit))}</div></div>
         <div class="stat-pair"><div class="stat-pair-k">Latency</div><div class="stat-pair-v num">${exit.latency_ms != null ? exit.latency_ms + ' ms' : '—'}</div></div>
-        <div class="stat-pair"><div class="stat-pair-k">Success rate</div><div class="stat-pair-v num">${esc(pct)} <span class="faint">(${exit.dials || 0} dials${exit.fails ? ', ' + exit.fails + ' fails' : ''})</span></div></div>
+        <div class="stat-pair"><div class="stat-pair-k">Success rate</div><div class="stat-pair-v num" title="${esc(pct + ' (' + (exit.dials || 0) + ((exit.dials || 0) === 1 ? ' dial' : ' dials') + (exit.fails ? ', ' + exit.fails + (exit.fails === 1 ? ' fail' : ' fails') : '') + ')')}">${esc(pct)} <span class="faint">(${exit.dials || 0} ${(exit.dials || 0) === 1 ? 'dial' : 'dials'}${exit.fails ? ', ' + exit.fails + (exit.fails === 1 ? ' fail' : ' fails') : ''})</span></div></div>
         <div class="stat-pair"><div class="stat-pair-k">Relayed</div><div class="stat-pair-v num">${esc(fmtBytes(exit.bytes))}</div></div>
         <div class="stat-pair"><div class="stat-pair-k">Active</div><div class="stat-pair-v num">${exit.active || 0}</div></div>
         ${exit.kind === 'device' ? `
@@ -3590,6 +3888,7 @@
         <div class="code-box">
           <pre class="code-pre" style="padding:10px 12px;font-size:12px">${esc(pinShown)}</pre>
           <div class="code-bar">
+            ${isProxyAddrFallback() ? `<span class="faint" style="font-size:11.5px">Fallback host (${esc(proxyEndpoint())})</span>` : '<span></span>'}
             <div class="code-bar-actions">
               ${hasPass ? `<button class="btn btn-xs" type="button" id="drawer-reveal-btn">${STATE.drawerRevealUrl ? 'Hide' : 'Reveal'}</button>` : ''}
               <button class="btn btn-xs" type="button" id="drawer-copy-pin">Copy pin URL</button>
@@ -3715,8 +4014,8 @@
   }
 
   async function runConnectTest() {
-    const { routingUser } = computeConnectData();
-    if (!routingUser) return;
+    const { routingUser, routeReady } = computeConnectData();
+    if (!routeReady) return;
     STATE.connTestState = { loading: true };
     renderConnect(true);
     try {
@@ -3733,6 +4032,124 @@
       }
       renderConnect(true);
     }
+  }
+
+  /* ---------- Consistent Combo Inputs ---------- */
+  function closeAllCombos(exceptEl) {
+    document.querySelectorAll('.combo[data-open="true"]').forEach((c) => {
+      if (c === exceptEl) return;
+      c.dataset.open = 'false';
+      const inp = c.querySelector('.combo-input');
+      const menu = c.querySelector('.combo-menu');
+      if (inp) inp.setAttribute('aria-expanded', 'false');
+      if (menu) menu.hidden = true;
+    });
+  }
+
+  function renderComboMenu(combo, showAll) {
+    const inp = combo.querySelector('.combo-input');
+    const menu = combo.querySelector('.combo-menu');
+    if (!inp || !menu) return;
+    const all = getKnownGroups();
+    const q = showAll ? '' : inp.value.trim().toLowerCase();
+    const cur = inp.value.trim();
+    const items = q ? all.filter((g) => g.toLowerCase().includes(q)) : all;
+    if (items.length === 0) {
+      menu.innerHTML = `<div class="combo-empty">${all.length === 0 ? 'No existing groups yet — type a new name' : 'No matching group — press Enter to use as new'}</div>`;
+    } else {
+      menu.innerHTML = items.map((g) =>
+        `<button class="combo-opt" type="button" role="option" data-combo-val="${esc(g)}" aria-selected="${g === cur ? 'true' : 'false'}">${esc(g)}</button>`
+      ).join('');
+    }
+  }
+
+  function openCombo(combo, showAll) {
+    closeAllCombos(combo);
+    renderComboMenu(combo, showAll);
+    combo.dataset.open = 'true';
+    const inp = combo.querySelector('.combo-input');
+    const menu = combo.querySelector('.combo-menu');
+    if (inp) inp.setAttribute('aria-expanded', 'true');
+    if (menu) menu.hidden = false;
+  }
+
+  function wireCombos() {
+    document.addEventListener('click', (ev) => {
+      const btn = ev.target.closest('.combo-btn');
+      if (btn) {
+        const combo = btn.closest('.combo');
+        const isOpen = combo.dataset.open === 'true';
+        if (isOpen) closeAllCombos(null);
+        else {
+          openCombo(combo, true);
+          const inp = combo.querySelector('.combo-input');
+          if (inp) inp.focus();
+        }
+        return;
+      }
+      const opt = ev.target.closest('.combo-opt');
+      if (opt) {
+        const combo = opt.closest('.combo');
+        const inp = combo.querySelector('.combo-input');
+        if (inp) {
+          inp.value = opt.dataset.comboVal;
+          inp.dispatchEvent(new Event('input', { bubbles: true }));
+          inp.focus();
+        }
+        closeAllCombos(null);
+        return;
+      }
+      if (!ev.target.closest('.combo')) {
+        closeAllCombos(null);
+      }
+    });
+
+    document.addEventListener('input', (ev) => {
+      if (!ev.target.classList || !ev.target.classList.contains('combo-input')) return;
+      const combo = ev.target.closest('.combo');
+      if (combo && combo.dataset.open === 'true') {
+        renderComboMenu(combo, false);
+      }
+    });
+
+    document.addEventListener('keydown', (ev) => {
+      if (!ev.target.classList || !ev.target.classList.contains('combo-input')) return;
+      const combo = ev.target.closest('.combo');
+      if (!combo) return;
+      const isOpen = combo.dataset.open === 'true';
+      if (ev.key === 'ArrowDown') {
+        ev.preventDefault();
+        if (!isOpen) openCombo(combo, true);
+        const opts = [...combo.querySelectorAll('.combo-opt')];
+        if (!opts.length) return;
+        const idx = opts.findIndex((o) => o.classList.contains('active'));
+        opts.forEach((o) => o.classList.remove('active'));
+        const next = opts[(idx + 1) % opts.length];
+        next.classList.add('active');
+        next.scrollIntoView({ block: 'nearest' });
+      } else if (ev.key === 'ArrowUp' && isOpen) {
+        ev.preventDefault();
+        const opts = [...combo.querySelectorAll('.combo-opt')];
+        if (!opts.length) return;
+        const idx = opts.findIndex((o) => o.classList.contains('active'));
+        opts.forEach((o) => o.classList.remove('active'));
+        const prev = opts[idx <= 0 ? opts.length - 1 : idx - 1];
+        prev.classList.add('active');
+        prev.scrollIntoView({ block: 'nearest' });
+      } else if (ev.key === 'Enter' && isOpen) {
+        const active = combo.querySelector('.combo-opt.active');
+        if (active) {
+          ev.preventDefault();
+          ev.target.value = active.dataset.comboVal;
+          ev.target.dispatchEvent(new Event('input', { bubbles: true }));
+          closeAllCombos(null);
+        }
+      } else if (ev.key === 'Escape' && isOpen) {
+        ev.preventDefault();
+        ev.stopPropagation();
+        closeAllCombos(null);
+      }
+    });
   }
 
   /* ---------- Event Delegation & Bindings ---------- */
@@ -3752,6 +4169,7 @@
       dlg.addEventListener('click', (ev) => {
         if (ev.target === dlg) dlg.close();
       });
+      dlg.addEventListener('close', () => closeAllCombos(null));
     });
 
     // Pool toolbar & controls
@@ -3826,7 +4244,10 @@
       if (copyExit) {
         ev.stopPropagation();
         const ex = STATE.pool.find((e) => e.id === copyExit.dataset.copyExit);
-        if (ex) copyToClipboard(pinUrlForExit(ex, false), `Copied pin URL for ${ex.name}`);
+        if (ex) {
+          const suffix = isProxyAddrFallback() ? ` (fallback host ${proxyEndpoint()})` : '';
+          copyToClipboard(pinUrlForExit(ex, false), `Copied pin URL for ${ex.name}${suffix}`);
+        }
         return;
       }
       const testExit = ev.target.closest('[data-test-exit]');
@@ -3846,6 +4267,11 @@
     });
 
     // Connect tab events
+    $('view-connect').addEventListener('click', (ev) => {
+      if (ev.target.closest('[data-goto-access]')) {
+        setTab('access');
+      }
+    });
     $('conn-user').addEventListener('change', (ev) => {
       STATE.connUser = ev.target.value;
       STATE.connTestState = null;
@@ -3912,7 +4338,10 @@
     });
     $('conn-copy-btn').addEventListener('click', () => {
       const out = buildConnectOutput(false);
-      if (out.raw) copyToClipboard(out.raw, 'Copied to clipboard');
+      if (out.raw) {
+        const msg = isProxyAddrFallback() ? `Copied (fallback host ${proxyEndpoint()})` : 'Copied to clipboard';
+        copyToClipboard(out.raw, msg);
+      }
     });
     $('conn-test-btn').addEventListener('click', runConnectTest);
     $('conn-copy-api-btn').addEventListener('click', () => {
@@ -4026,9 +4455,10 @@
           }
         };
         if (STATE.users.length === 1) {
+          const extNote = STATE.features.upstreams ? ' (refused if external proxies exist)' : '';
           openConfirmModal({
             title: 'Delete last proxy user?',
-            message: `Removing "${username}" leaves zero proxy users. Anyone who can reach ${proxyEndpoint()} will be able to use the pool without authentication (refused if external proxies exist).`,
+            message: `Removing "${username}" leaves zero proxy users. Anyone who can reach ${proxyEndpoint()} will be able to use the pool without authentication${extNote}.`,
             okLabel: 'Delete user',
             onConfirm: doDelete
           });
@@ -4050,7 +4480,9 @@
         const tok = STATE.tokens.find((t) => t.token === copyJoin.dataset.copyJoin);
         if (tok) {
           const os = copyJoin.dataset.joinOs;
-          copyToClipboard(buildInstallCmd(tok, os), `Copied ${os === 'unix' ? 'Linux/macOS' : os === 'win' ? 'Windows' : 'Android'} install command`);
+          const label = os === 'unix' ? 'Linux/macOS' : os === 'win' ? 'Windows' : 'Android';
+          const suffix = isNodeAddrFallback() ? ` (fallback host ${nodeEndpoint()})` : '';
+          copyToClipboard(buildInstallCmd(tok, os), `Copied ${label} install command${suffix}`);
         }
         return;
       }
@@ -4186,7 +4618,8 @@
       renderAccess();
     });
     $('add-dev-copy').addEventListener('click', () => {
-      copyToClipboard($('add-dev-cmd').textContent, 'Install command copied');
+      const msg = isNodeAddrFallback() ? `Install command copied (fallback host ${nodeEndpoint()})` : 'Install command copied';
+      copyToClipboard($('add-dev-cmd').textContent, msg);
     });
     $('add-dev-new-toggle').addEventListener('click', () => {
       const f = $('add-dev-new-form');
@@ -4229,7 +4662,8 @@
         return;
       }
       if (ev.target.closest('#drawer-copy-pin')) {
-        copyToClipboard(pinUrlForExit(exit, false), `Copied pin URL for ${exit.name}`);
+        const suffix = isProxyAddrFallback() ? ` (fallback host ${proxyEndpoint()})` : '';
+        copyToClipboard(pinUrlForExit(exit, false), `Copied pin URL for ${exit.name}${suffix}`);
         return;
       }
       if (ev.target.closest('#drawer-test-btn')) {
@@ -4354,6 +4788,7 @@
 
   /* ---------- Init ---------- */
   renderThemeButton();
+  wireCombos();
   wireEvents();
   pollAll(true);
   setInterval(() => pollAll(false), 5000);
