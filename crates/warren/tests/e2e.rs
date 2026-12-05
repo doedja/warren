@@ -53,6 +53,7 @@ async fn end_to_end_proxy_through_node() {
                 probe_results: None,
                 probe: None,
                 geo_lookup: None,
+                probe_target: warren::hub::ProbeTarget::parse("http://api.ipify.org/").unwrap(),
             }
         })
         .await;
@@ -161,6 +162,7 @@ async fn rejects_bad_auth_and_allows_good() {
                 probe_results: None,
                 probe: None,
                 geo_lookup: None,
+                probe_target: warren::hub::ProbeTarget::parse("http://api.ipify.org/").unwrap(),
             }
         })
         .await;
@@ -241,6 +243,7 @@ async fn routes_to_named_device_and_rejects_unknown() {
                 probe_results: None,
                 probe: None,
                 geo_lookup: None,
+                probe_target: warren::hub::ProbeTarget::parse("http://api.ipify.org/").unwrap(),
             }
         })
         .await;
@@ -366,6 +369,7 @@ async fn end_to_end_udp_associate() {
                 probe_results: None,
                 probe: None,
                 geo_lookup: None,
+                probe_target: warren::hub::ProbeTarget::parse("http://api.ipify.org/").unwrap(),
             },
         )
         .await;
