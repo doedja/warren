@@ -32,10 +32,10 @@ httparse = "1"
 percent-encoding = "2"
 webpki-roots = "1"
 # Node identity: ed25519 keypair, signed enrollment.
-ed25519-dalek = { version = "2", features = ["rand_core"] }
+ed25519-dalek = "3"
 
 # Persistence + admin surface.
-rusqlite = { version = "0.32", features = ["bundled"] }
+rusqlite = { version = "0.43", features = ["bundled"] }
 axum = "0.7"
 # Stream multiplexing on the node<->hub link: one connection carries the control
 # channel plus one logical stream per proxied request (replaces conn-per-request).
