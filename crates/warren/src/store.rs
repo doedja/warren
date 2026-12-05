@@ -30,6 +30,10 @@ impl Store {
                 name TEXT NOT NULL,
                 code TEXT NOT NULL,
                 first_seen INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS settings (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
             );",
         )?;
         // Older hubs stored a blank `WARREN_ENROLL_TOKEN` (Compose's default) as a
@@ -223,6 +227,22 @@ impl Store {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare("SELECT username FROM proxy_users")?;
         let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+        let mut result = Vec::new();
+        for row in rows {
+            result.push(row?);
+        }
+        Ok(result)
+    }
+
+    /// List all proxy users with their passwords and usernames. Used by the
+    /// dashboard (which is admin-gated, so the passwords are no more exposed
+    /// than the other secrets already shown there).
+    pub fn list_users_with_passwords(&self) -> Result<Vec<(String, String)>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare("SELECT username, password FROM proxy_users")?;
+        let rows = stmt.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?;
         let mut result = Vec::new();
         for row in rows {
             result.push(row?);
@@ -439,6 +459,32 @@ impl Store {
             rusqlite::params![pubkey],
         )?;
         Ok(n > 0)
+    }
+
+    // --- settings (simple key-value storage) ----------------------------------
+
+    /// Get a setting value by key. Returns None if the key doesn't exist.
+    pub fn get_setting(&self, key: &str) -> Result<Option<String>> {
+        let conn = self.conn.lock().unwrap();
+        match conn.query_row(
+            "SELECT value FROM settings WHERE key = ?1",
+            rusqlite::params![key],
+            |r| r.get::<_, String>(0),
+        ) {
+            Ok(val) => Ok(Some(val)),
+            Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    /// Set a setting value. Creates or updates the key.
+    pub fn set_setting(&self, key: &str, value: &str) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT OR REPLACE INTO settings (key, value) VALUES (?1, ?2)",
+            rusqlite::params![key, value],
+        )?;
+        Ok(())
     }
 }
 
