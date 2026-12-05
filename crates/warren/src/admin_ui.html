@@ -157,8 +157,8 @@
 
   .btn-danger {
     background: transparent;
-    border-color: var(--border);
-    color: var(--fg-muted);
+    border-color: color-mix(in srgb, var(--bad) 32%, var(--border));
+    color: var(--bad-text);
   }
   .btn-danger:hover:not(:disabled) {
     color: var(--bad-text);
@@ -354,7 +354,7 @@
     font-weight: 500;
     cursor: pointer;
     white-space: nowrap;
-    transition: background-color 120ms ease-out, color 120ms ease-out;
+    transition: background-color 100ms ease-out, color 100ms ease-out, border-color 100ms ease-out;
   }
   .nav-tab:hover { color: var(--fg); background: var(--surf-2); }
   .nav-tab[aria-selected="true"] {
@@ -593,7 +593,7 @@
     font-weight: 500;
     cursor: pointer;
     white-space: nowrap;
-    transition: background-color 120ms ease-out, color 120ms ease-out;
+    transition: background-color 100ms ease-out, color 100ms ease-out, border-color 100ms ease-out;
   }
   .seg-btn:hover { color: var(--fg); }
   .seg-btn[aria-pressed="true"], .seg-btn[aria-selected="true"] {
@@ -1823,6 +1823,10 @@
 
   <!-- Import Proxies pane -->
   <div class="dlg-body" id="add-pane-proxies" hidden>
+    <div id="imp-no-user-banner" class="banner banner-warn" style="font-size:12.5px" hidden>
+      <span class="banner-text">Add a proxy user first — external proxies are never served without authentication.</span>
+      <button class="btn btn-primary btn-xs" type="button" data-go-add-user>Go to Access → Add user</button>
+    </div>
     <div class="field">
       <label class="label" for="imp-text">Proxy list (one per line)</label>
       <textarea class="textarea mono" id="imp-text" rows="6" spellcheck="false" placeholder="socks5h://alice:secret@198.51.100.4:1080&#10;203.0.113.9:8080:bob:pass&#10;192.0.2.55:3128&#10;# comments and blank lines are ignored"></textarea>
@@ -2043,6 +2047,12 @@
     return Math.floor(d / 86400) + 'd';
   }
 
+  function fmtLastChecked(ts) {
+    if (ts === undefined) return '—';
+    if (ts === null || ts <= 0) return 'Not checked yet';
+    return fmtAgo(ts) + ' ago';
+  }
+
   function fmtPct(rate) {
     if (rate == null || Number.isNaN(Number(rate))) return null;
     // Floor to 1 decimal so failures never round up to 100.0%.
@@ -2203,7 +2213,7 @@
     el.className = 'toast toast-' + (kind || 'info');
     el.textContent = msg;
     stack.appendChild(el);
-    while (stack.children.length > 4) stack.removeChild(stack.firstChild);
+    while (stack.children.length > 3) stack.removeChild(stack.firstChild);
     setTimeout(() => {
       if (el.parentNode) el.parentNode.removeChild(el);
     }, 3400);
@@ -2778,9 +2788,12 @@
       } else if (e.status === 'pending') {
         subHtml = '<div class="exit-sub muted">Awaiting initial probe</div>';
       } else if (e.last_error && (e.status === 'down' || e.status === 'degraded')) {
-        subHtml = `<div class="exit-sub${e.status === 'degraded' ? ' warn' : ''}" title="${esc(e.last_error)}">${e.fails ? e.fails + (e.fails === 1 ? ' fail · ' : ' fails · ') : ''}${esc(e.last_error)}</div>`;
+        const prefix = e.fails
+          ? e.fails + (e.fails === 1 ? ' fail · ' : ' fails · ')
+          : (e.status === 'down' ? 'Down · ' : 'Degraded · ');
+        subHtml = `<div class="exit-sub${e.status === 'degraded' ? ' warn' : ''}" title="${esc(e.last_error)}">${prefix}${esc(e.last_error)}</div>`;
       } else if (e.status === 'down') {
-        subHtml = '<div class="exit-sub">Unreachable</div>';
+        subHtml = '<div class="exit-sub">Down · Unreachable</div>';
       } else if (e.status === 'degraded') {
         subHtml = `<div class="exit-sub warn">Degraded (${e.fails || 0} ${e.fails === 1 ? 'fail' : 'fails'})</div>`;
       }
@@ -2832,12 +2845,15 @@
       let errLine = '';
       if (e.last_error && (e.status === 'down' || e.status === 'degraded' || e.status === 'pending')) {
         const isWarn = e.status === 'degraded' || e.status === 'pending';
-        const prefix = e.status === 'pending' ? 'Retrying · ' : '';
+        const prefix = e.status === 'pending' ? 'Retrying · ' : (e.status === 'down' ? 'Down · ' : 'Degraded · ');
         errLine = `<div class="pool-card-err${isWarn ? ' warn' : ''}" title="${esc(e.last_error)}">${prefix}${esc(e.last_error)}</div>`;
+      } else if (e.status === 'down') {
+        errLine = '<div class="pool-card-err">Down · Unreachable</div>';
       } else if (e.status === 'disabled') {
         errLine = '<div class="pool-card-err" style="color:var(--fg-faint)">Disabled</div>';
       }
 
+      const hasMeta = Boolean(e.ip || locShort || e.latency_ms != null || pct || !errLine);
       return `<div class="pool-card${e.status === 'disabled' ? ' row-disabled' : ''}" data-exit-id="${esc(e.id)}">
         <div class="pool-card-top">
           <span class="dot dot-${esc(e.status)}" aria-label="${esc(e.status)}"></span>
@@ -2848,7 +2864,7 @@
           </span>
           <button class="btn btn-ghost btn-xs" type="button" data-copy-exit="${esc(e.id)}" aria-label="Copy proxy URL for ${esc(e.name)}" title="Copy pin URL" style="padding:0 5px">${ICONS.copy}</button>
         </div>
-        <div class="pool-card-meta">${metaParts.join('<span class="sep">·</span>')}</div>
+        ${hasMeta ? `<div class="pool-card-meta">${metaParts.join('<span class="sep">·</span>')}</div>` : ''}
         ${errLine}
       </div>`;
     }).join('');
@@ -3513,10 +3529,11 @@
           </div>
           <div class="info-item">
             <span class="label">Hub version &amp; ports</span>
-            <div class="info-val">
+            <div class="info-val" style="gap:6px 8px">
               <span class="mono">${esc(i.version ? 'v' + i.version : '—')}</span>
-              <span class="faint">·</span>
-              <span class="muted">admin ${esc(adminPort)} · ${esc(tlsStatus)} · ${esc(authStatus)}</span>
+              <span class="muted">admin ${esc(adminPort)}</span>
+              <span class="muted">${esc(tlsStatus)}</span>
+              <span class="muted">${esc(authStatus)}</span>
             </div>
           </div>
         </div>
@@ -3571,6 +3588,7 @@
     STATE.addDeviceNamesAtOpen = new Set(STATE.pool.filter((e) => e.kind === 'device').map((e) => e.name));
     setAddDialogTab(chosen);
     renderAddDevicePane();
+    renderImportPreview();
     if (!dlg.open) {
       dlg.showModal();
       if (chosen === 'proxies') $('imp-text').focus();
@@ -3676,10 +3694,11 @@
       }
       let errMsg = err.message || 'Validation failed';
       if (!err.hasBody) {
-        if (err.status === 413) errMsg = 'Proxy list too large (max 256 KiB / 2000 lines)';
+        if (err.status === 409) errMsg = 'Add a proxy user first — external proxies are never served without authentication.';
+        else if (err.status === 413) errMsg = 'Proxy list too large (max 256 KiB / 2000 lines)';
         else if (err.status === 422) errMsg = "Invalid group name (use letters, digits, '.', '_', '-') or default scheme";
       }
-      STATE.impPreview = { error: errMsg };
+      STATE.impPreview = { error: errMsg, needsUser: err.status === 409 };
       STATE.impPreviewLoading = false;
       renderImportPreview();
     }
@@ -3690,6 +3709,10 @@
     const listEl = $('imp-preview-list');
     const titleEl = $('imp-preview-title');
     const submitBtn = $('imp-submit-btn');
+    const noUserBanner = $('imp-no-user-banner');
+    if (noUserBanner) {
+      noUserBanner.hidden = !(STATE.loaded && STATE.users.length === 0);
+    }
 
     if (STATE.impPreviewLoading) {
       titleEl.textContent = 'Validating via hub parser...';
@@ -3709,9 +3732,14 @@
     }
 
     if (p.error) {
-      titleEl.textContent = 'Validation error';
-      statsEl.innerHTML = '<span class="badge badge-bad">Error</span>';
-      listEl.innerHTML = `<div class="preview-row"><span class="preview-err">${esc(p.error)}</span></div>`;
+      titleEl.textContent = p.needsUser ? 'Proxy user required' : 'Validation error';
+      statsEl.innerHTML = p.needsUser
+        ? '<span class="badge badge-warn">Setup required</span>'
+        : '<span class="badge badge-bad">Error</span>';
+      listEl.innerHTML = `<div class="preview-row" style="justify-content:space-between;flex-wrap:wrap;gap:8px">
+        <span class="preview-err">${esc(p.error)}</span>
+        ${p.needsUser ? '<button class="btn btn-primary btn-xs" type="button" data-go-add-user>Go to Access → Add user</button>' : ''}
+      </div>`;
       submitBtn.disabled = true;
       submitBtn.textContent = 'Import proxies';
       return;
@@ -3785,10 +3813,16 @@
     } catch (err) {
       let errMsg = err.message;
       if (!err.hasBody) {
-        if (err.status === 413) errMsg = 'Proxy list too large (max 256 KiB / 2000 lines)';
+        if (err.status === 409) errMsg = 'Add a proxy user first in Access → Add user';
+        else if (err.status === 413) errMsg = 'Proxy list too large (max 256 KiB / 2000 lines)';
         else if (err.status === 422) errMsg = "Invalid group name (use letters, digits, '.', '_', '-') or default scheme";
       }
-      toast('Import failed: ' + errMsg, 'bad');
+      if (err.status === 409) {
+        STATE.impPreview = { error: errMsg, needsUser: true };
+        toast(errMsg + ' (open Access → Add user)', 'bad');
+      } else {
+        toast('Import failed: ' + errMsg, 'bad');
+      }
       renderImportPreview();
     }
   }
@@ -3931,9 +3965,11 @@
         <div class="stat-pair"><div class="stat-pair-k">Relayed</div><div class="stat-pair-v num">${esc(fmtBytes(exit.bytes))}</div></div>
         <div class="stat-pair"><div class="stat-pair-k">Active</div><div class="stat-pair-v num">${exit.active || 0}</div></div>
         ${exit.kind === 'device' ? `
-          <div class="stat-pair"><div class="stat-pair-k">Connected</div><div class="stat-pair-v" title="${esc(fmtDate(exit.since))}">${esc(fmtAgo(exit.since))} ago</div></div>
+          <div class="stat-pair"><div class="stat-pair-k">Connected</div><div class="stat-pair-v" title="${esc(fmtDate(exit.since))}">${exit.since ? esc(fmtAgo(exit.since)) + ' ago' : '—'}</div></div>
           <div class="stat-pair"><div class="stat-pair-k">Agent version</div><div class="stat-pair-v mono">${exit.version ? 'v' + esc(exit.version) : '—'}</div></div>
         ` : `
+          <div class="stat-pair"><div class="stat-pair-k">Last checked</div><div class="stat-pair-v" title="${exit.last_checked ? esc(fmtDate(exit.last_checked)) : 'Not checked yet'}">${esc(fmtLastChecked(exit.last_checked))}</div></div>
+          <div class="stat-pair"><div class="stat-pair-k">Protocol</div><div class="stat-pair-v mono">${esc(protoLabel)}</div></div>
           <div class="stat-pair" style="grid-column:1/-1"><div class="stat-pair-k">Upstream endpoint</div><div class="stat-pair-v mono" title="${esc(exit.endpoint || '')}">${esc(exit.endpoint || '—')}</div></div>
         `}
       </div>
@@ -3959,8 +3995,9 @@
   }
 
   function updateOpenDialogs() {
-    if ($('add-dialog').open && STATE.addTab === 'device') {
-      renderAddDevicePane();
+    if ($('add-dialog').open) {
+      if (STATE.addTab === 'device') renderAddDevicePane();
+      else renderImportPreview();
     }
     if ($('detail-drawer').open) {
       renderDetailDrawer(false);
@@ -4427,7 +4464,11 @@
         toast(`Added proxy user ${username}`, 'ok');
         await pollAll(true);
       } catch (err) {
-        const msg = (!err.hasBody && err.status === 400) ? 'Invalid username or password' : err.message;
+        const msg = (!err.hasBody && err.status === 400)
+          ? 'Invalid username or password'
+          : (!err.hasBody && err.status === 409)
+            ? 'That proxy user already exists'
+            : err.message;
         toast('Could not add user: ' + msg, 'bad');
       }
     });
@@ -4507,7 +4548,7 @@
             toast(`Deleted user ${username}`, 'ok');
             await pollAll(true);
           } catch (err) {
-            if (err.status === 409) {
+            if (!err.hasBody && err.status === 409) {
               toast('Cannot delete the last user while external proxies exist (prevents open relay)', 'bad');
             } else {
               toast('Delete failed: ' + err.message, 'bad');
@@ -4596,7 +4637,7 @@
           toast(`Rotated password for ${username}`, 'ok');
           await pollAll(true);
         } catch (err) {
-          if (err.status === 404 || err.status === 405) {
+          if (err.status === 405 || (!err.hasBody && err.status === 404)) {
             STATE.features.patchUser = false;
             STATE.rotatingUser = null;
             toast('Password rotation requires a newer hub', 'warn');
@@ -4657,12 +4698,26 @@
     });
 
     // + Add dialog events
+    $('add-dialog').addEventListener('click', (ev) => {
+      if (ev.target.closest('[data-go-add-user]')) {
+        $('add-dialog').close();
+        setTab('access');
+        const inp = $('new-user-name');
+        if (inp) {
+          inp.scrollIntoView({ behavior: 'smooth', block: 'center' });
+          inp.focus();
+        }
+      }
+    });
     $('add-tab-seg').addEventListener('click', (ev) => {
       const btn = ev.target.closest('[data-add-tab]');
       if (!btn) return;
       setAddDialogTab(btn.dataset.addTab);
       if (btn.dataset.addTab === 'device') renderAddDevicePane();
-      else $('imp-text').focus();
+      else {
+        renderImportPreview();
+        $('imp-text').focus();
+      }
     });
     $('add-dev-token').addEventListener('change', (ev) => {
       STATE.addTokenVal = ev.target.value;
@@ -4788,7 +4843,7 @@
           await pollAll(true);
           renderDetailDrawer(true);
         } catch (err) {
-          if (err.status === 409) toast('That name is already taken', 'bad');
+          if (!err.hasBody && err.status === 409) toast('That name is already taken', 'bad');
           else if (!err.hasBody && err.status === 422) toast("Invalid name or group (use letters, digits, '.', '_', '-')", 'bad');
           else toast('Save failed: ' + err.message, 'bad');
         }
@@ -4806,9 +4861,9 @@
           await pollAll(true);
           renderDetailDrawer(true);
         } catch (err) {
-          if (err.status === 409) toast('That proxy endpoint is already imported', 'bad');
+          if (!err.hasBody && err.status === 409) toast('That proxy endpoint is already imported', 'bad');
           else if (!err.hasBody && err.status === 422) toast('Invalid proxy URL format', 'bad');
-          else toast('Invalid proxy URL: ' + err.message, 'bad');
+          else toast('Update failed: ' + err.message, 'bad');
         }
       }
     });

@@ -179,6 +179,26 @@ impl Store {
         })
     }
 
+    fn validate_selector_label(field: &str, name: &str) -> Result<()> {
+        if name.is_empty() {
+            anyhow::bail!("{field} cannot be empty");
+        }
+        if !name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+        {
+            anyhow::bail!(
+                "{field} may only contain letters, digits, '.', '_', '-' (it is also the user-group-NAME routing selector)"
+            );
+        }
+        for marker in ["-session-", "-region-", "-group-", "-type-"] {
+            if name.contains(marker) {
+                anyhow::bail!("{field} may not contain '{marker}' (reserved routing selector)");
+            }
+        }
+        Ok(())
+    }
+
     /// A token's name doubles as its group label and, through that, the
     /// `user-group-NAME` proxy-routing selector. So it must be selector-safe:
     /// a name with whitespace or `:`/`@`/`+`/`&` breaks the copied curl, and one
@@ -187,23 +207,14 @@ impl Store {
     /// Restrict to `[A-Za-z0-9._-]` (which also keeps it curl- and shell-safe)
     /// and forbid the reserved routing markers.
     pub fn validate_token_name(name: &str) -> Result<()> {
-        if name.is_empty() {
-            anyhow::bail!("token name cannot be empty");
-        }
-        if !name
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
-        {
-            anyhow::bail!(
-                "token name may only contain letters, digits, '.', '_', '-' (it is also the user-group-NAME routing selector)"
-            );
-        }
-        for marker in ["-session-", "-region-", "-group-", "-type-"] {
-            if name.contains(marker) {
-                anyhow::bail!("token name may not contain '{marker}' (reserved routing selector)");
-            }
-        }
-        Ok(())
+        Self::validate_selector_label("token name", name)
+    }
+
+    /// Upstream group labels share the `user-group-NAME` selector grammar with
+    /// enrollment token names, but report "group name" in error messages so API
+    /// clients and the dashboard show field-specific validation text.
+    pub fn validate_group_name(name: &str) -> Result<()> {
+        Self::validate_selector_label("group name", name)
     }
 
     /// An enrollment token is a secret that rides in newline-separated join
@@ -353,6 +364,19 @@ impl Store {
         Ok(())
     }
 
+    /// Create a new proxy user without overwriting an existing one. Returns
+    /// `Ok(false)` when `username` already exists so the admin API can return
+    /// 409 instead of silently replacing credentials.
+    pub fn create_user(&self, username: &str, password: &str) -> Result<bool> {
+        Self::validate_username(username, password)?;
+        let conn = self.conn.lock().unwrap();
+        let inserted = conn.execute(
+            "INSERT OR IGNORE INTO proxy_users (username, password) VALUES (?1, ?2)",
+            rusqlite::params![username, password],
+        )?;
+        Ok(inserted > 0)
+    }
+
     pub fn list_users(&self) -> Result<Vec<String>> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare("SELECT username FROM proxy_users")?;
@@ -475,7 +499,7 @@ impl Store {
         }
         validate_upstream_name(name)?;
         if let Some(group) = group {
-            Self::validate_token_name(group)?;
+            Self::validate_group_name(group)?;
         }
         if name_taken(&tx, name, None, None)? {
             anyhow::bail!("exit name is already in use");
@@ -546,7 +570,7 @@ impl Store {
         }
         let group = update.group.unwrap_or(existing.group.as_deref());
         if let Some(group) = group {
-            Self::validate_token_name(group)?;
+            Self::validate_group_name(group)?;
         }
         let spec = update.spec.unwrap_or(&existing.spec);
         if upstream_id(&tx, spec)?.is_some_and(|other_id| other_id != id) {
@@ -608,7 +632,7 @@ impl Store {
                 continue;
             }
             if let Some(group) = group {
-                if let Err(error) = Self::validate_token_name(group) {
+                if let Err(error) = Self::validate_group_name(group) {
                     outcomes.push(Err(error.to_string()));
                     continue;
                 }
