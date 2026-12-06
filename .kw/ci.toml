@@ -1,0 +1,47 @@
+# warren's checks, run on the kenari hub with `kw ci` (one hub job per [[job]],
+# one verdict). This replaced the GitHub Actions CI; .github/workflows/ci.yml is
+# kept only for a manual run. Release binaries are still built by release.yml.
+
+# fmt, clippy (warnings are errors), build, and the whole test suite.
+[[job]]
+name = "check"
+run = "rustup component add rustfmt clippy && cargo fmt --all --check && cargo clippy --all-targets --all-features -- -D warnings && cargo build --verbose && cargo test --verbose"
+with = ["rust"]
+timeout = 60
+
+# Build with the exact declared MSRV (rust-version in Cargo.toml), so a
+# dependency or new syntax cannot quietly push the real minimum above it. The
+# floor is rusqlite >= 0.41 (first release bundling a SQLite without
+# RUSTSEC-2026-0459). Keep this in sync with Cargo.toml.
+[[job]]
+name = "msrv"
+run = "rustup toolchain install 1.89 --profile minimal && cargo +1.89 build --verbose"
+with = ["rust"]
+timeout = 45
+
+# Fail on dependencies with a known RUSTSEC advisory.
+[[job]]
+name = "audit"
+run = "cargo install cargo-audit --locked && cargo audit"
+with = ["rust"]
+timeout = 30
+
+# The launchd service-install paths only compile on macOS: check them on a real
+# Mac.
+[[job]]
+name = "macos"
+run = "rustup component add clippy && cargo clippy --all-targets --all-features -- -D warnings && cargo build --verbose"
+os = "macos"
+with = ["rust"]
+timeout = 60
+
+# Same for the schtasks paths on Windows. Nightly only, so a pull request's
+# verdict does not wait on a Windows device that is offline; run it on demand
+# with `kw ci --job windows`.
+[[job]]
+name = "windows"
+run = "rustup component add clippy && cargo clippy --all-targets --all-features -- -D warnings && cargo build --verbose"
+os = "windows"
+with = ["rust"]
+timeout = 90
+nightly = true

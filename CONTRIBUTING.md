@@ -6,7 +6,7 @@ Thanks for taking a look. warren is one Rust workspace with two crates:
 ## Build and test
 
 ```bash
-cargo build --release     # stable Rust >= 1.74; binary at target/release/warren
+cargo build --release     # stable Rust >= 1.89; binary at target/release/warren
 cargo test                # unit tests plus the end-to-end tests under crates/warren/tests
 cargo clippy --all-targets
 cargo fmt --all
@@ -14,6 +14,12 @@ cargo fmt --all
 
 CI runs `cargo fmt --all --check`, clippy, and the test suite. Run all four
 locally before opening a pull request, since a formatting miss alone fails CI.
+
+CI runs on the kenari hub, not GitHub Actions: the jobs live in
+[`.kw/ci.toml`](.kw/ci.toml) (fmt, clippy, tests, the 1.89 MSRV build,
+`cargo audit`, a macOS build, and a nightly Windows build). With `kw` set up,
+`kw ci` runs them all against your current commit and prints one verdict;
+`kw ci --job check` runs just one.
 
 ## Trying a change end to end
 
