@@ -1,7 +1,7 @@
 name: CI
 
 # CI runs on the kenari hub: `kw ci` runs the jobs in .kw/ci.toml (fmt, clippy,
-# build + tests, MSRV, cargo audit, macOS, nightly Windows) and gives one
+# build + tests, MSRV, cargo audit, macOS, Windows) and gives one
 # verdict. This workflow no longer runs on push or pull request; it is kept for
 # a manual run from the Actions tab. To bring it back, restore:
 #   on:

@@ -17,7 +17,7 @@ locally before opening a pull request, since a formatting miss alone fails CI.
 
 CI runs on the kenari hub, not GitHub Actions: the jobs live in
 [`.kw/ci.toml`](.kw/ci.toml) (fmt, clippy, tests, the 1.89 MSRV build,
-`cargo audit`, a macOS build, and a nightly Windows build). With `kw` set up,
+`cargo audit`, a macOS build, and a Windows cross-build). With `kw` set up,
 `kw ci` runs them all against your current commit and prints one verdict;
 `kw ci --job check` runs just one.
 

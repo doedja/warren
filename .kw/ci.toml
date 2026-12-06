@@ -35,11 +35,22 @@ os = "macos"
 with = ["rust"]
 timeout = 60
 
-# Same for the schtasks paths on Windows. Nightly only, so a pull request's
-# verdict does not wait on a Windows device that is offline; run it on demand
-# with `kw ci --job windows`.
+# Same for the Windows-only paths (the schtasks service install): clippy and a
+# full build for Windows, cross-compiled on a Linux runner with zig as the C
+# compiler for ring and the bundled SQLite. Pinned to x86_64, where the Colab
+# runners are.
 [[job]]
 name = "windows"
+run = "export PATH=$HOME/.local/bin:$PATH && (pip3 install --user -q --break-system-packages cargo-zigbuild==0.24.1 ziglang==0.17.1 || pip3 install --user -q cargo-zigbuild==0.24.1 ziglang==0.17.1) && rustup target add x86_64-pc-windows-gnu && rustup component add clippy && cargo-zigbuild clippy --target x86_64-pc-windows-gnu --all-targets --all-features -- -D warnings && cargo zigbuild --target x86_64-pc-windows-gnu"
+arch = "x86_64"
+with = ["rust"]
+timeout = 45
+
+# The same check on a real Windows machine with the MSVC toolchain the release
+# uses. Nightly only, so a pull request's verdict does not wait on a Windows
+# device that is offline; run it on demand with `kw ci --job windows-native`.
+[[job]]
+name = "windows-native"
 run = "rustup component add clippy && cargo clippy --all-targets --all-features -- -D warnings && cargo build --verbose"
 os = "windows"
 with = ["rust"]
