@@ -16,6 +16,12 @@ REPO="doedja/warren"
 # connection drop mid-stream must not execute a half-downloaded script.
 main() {
 
+# Escalate only when needed: root runs commands directly, others use sudo.
+sudo=""
+if [ "$(id -u)" != "0" ] && command -v sudo >/dev/null 2>&1; then
+  sudo="sudo"
+fi
+
 # Clean uninstall: stop the service, remove the key, remove the binary.
 if [ "$1" = "--uninstall" ] || [ "$1" = "uninstall" ]; then
   if command -v warren >/dev/null 2>&1; then
@@ -30,11 +36,11 @@ fi
 # Uninstall hub service
 if [ "$1" = "--uninstall-hub" ]; then
   if command -v systemctl >/dev/null 2>&1; then
-    sudo systemctl stop warren-hub 2>/dev/null || true
-    sudo systemctl disable warren-hub 2>/dev/null || true
-    sudo rm -f /etc/systemd/system/warren-hub.service
-    sudo systemctl daemon-reload
-    echo "warren: hub service removed" >&2
+    $sudo systemctl stop warren-hub 2>/dev/null || true
+    $sudo systemctl disable warren-hub 2>/dev/null || true
+    $sudo rm -f /etc/systemd/system/warren-hub.service
+    $sudo systemctl daemon-reload
+    echo "warren: hub service removed (state kept in /var/lib/warren)" >&2
   else
     echo "warren: systemd not found; cannot uninstall hub service" >&2
     exit 1
@@ -60,13 +66,19 @@ if [ "${1:-}" = "hub" ] || { [ "${1:-}" = "--hub" ] && [ "$#" -eq 1 ]; }; then
     echo "warren: the hub installer needs root or sudo." >&2
     exit 1
   fi
-  # Extra flags go into the unit's ExecStart line. Refuse anything systemd or
-  # the shell could reinterpret (spaces, quotes, $, %, backslash) rather than
-  # attempt to escape it.
+  # Extra flags go into the unit's ExecStart line. Allow only characters that
+  # neither systemd nor the shell reinterpret (no spaces, quotes, $, %, ;, globs)
+  # rather than attempt to escape them. Secrets are refused: the unit file is
+  # world-readable, and the hub generates and stores its own.
   hub_flags=""
   for a in "$@"; do
     case "$a" in
-      *[[:space:]]* | *\'* | *\"* | *\$* | *%* | *\\*)
+      --admin-token* | --proxy-pass* | --enroll-token*)
+        echo "warren: don't pass $a to the installer (it would sit in a world-readable unit file)." >&2
+        echo "        The hub generates its own; change it later in the dashboard." >&2
+        exit 1
+        ;;
+      *[!A-Za-z0-9_./:=,@+-]*)
         echo "warren: unsupported character in hub flag: $a" >&2
         exit 1
         ;;
@@ -148,8 +160,10 @@ install_hub() {
   since="$(date '+%Y-%m-%d %H:%M:%S')"
   $sudo install -m 0644 "$unit" /etc/systemd/system/warren-hub.service
   $sudo systemctl daemon-reload
-  $sudo systemctl enable warren-hub >/dev/null 2>&1
-  $sudo systemctl restart warren-hub
+  if ! $sudo systemctl enable warren-hub >/dev/null 2>&1 || ! $sudo systemctl restart warren-hub; then
+    echo "warren: could not start the hub service; see: journalctl -u warren-hub" >&2
+    exit 1
+  fi
 
   # Wait for this start (not an older one in the journal) to finish setting
   # itself up, then print the banner from the hub's own stored settings.
@@ -251,37 +265,44 @@ if [ -z "$bin" ]; then
 fi
 chmod +x "$bin"
 
-# Pick an install location.
-sudo=""
-if [ "$(id -u)" != "0" ] && command -v sudo >/dev/null 2>&1; then
-  sudo="sudo"
-fi
 
 # If a node service is already running, stop it first so its binary can be
 # replaced (a running executable cannot be overwritten: ETXTBSY on Linux). It
 # is restarted below by `node install`.
-if command -v systemctl >/dev/null 2>&1; then
-  $sudo systemctl stop warren-node >/dev/null 2>&1 || true
-  if [ "$mode" = hub ]; then
-    $sudo systemctl stop warren-hub >/dev/null 2>&1 || true
+if [ "$mode" = node ] && [ "$#" -gt 0 ]; then
+  if command -v systemctl >/dev/null 2>&1; then
+    $sudo systemctl stop warren-node >/dev/null 2>&1 || true
+  fi
+  if command -v launchctl >/dev/null 2>&1; then
+    launchctl unload "$HOME/Library/LaunchAgents/com.warren.node.plist" >/dev/null 2>&1 || true
   fi
 fi
-if command -v launchctl >/dev/null 2>&1; then
-  launchctl unload "$HOME/Library/LaunchAgents/com.warren.node.plist" >/dev/null 2>&1 || true
-fi
+
+# Replace the binary by writing a sibling file and renaming it over the old
+# one: a hub (or node) still running the old binary keeps its open copy, where
+# a plain `cp` onto it would fail with ETXTBSY and abort the update.
+put_bin() {
+  $2 cp "$bin" "$1.new"
+  $2 chmod 755 "$1.new"
+  $2 mv -f "$1.new" "$1"
+}
 
 # Install to /usr/local/bin when root or it is writable; otherwise to
 # ~/.local/bin (no sudo prompt for a plain binary install).
-if [ "$(id -u)" = "0" ] || [ -w /usr/local/bin ]; then
+if [ "$mode" = hub ]; then
+  # The hub runs as a root service, so its binary must not be user-writable.
   dest="/usr/local/bin/warren"
-  cp "$bin" "$dest"
+  $sudo mkdir -p /usr/local/bin
+  put_bin "$dest" "$sudo"
+elif [ "$(id -u)" = "0" ] || [ -w /usr/local/bin ]; then
+  dest="/usr/local/bin/warren"
+  put_bin "$dest"
 else
   mkdir -p "$HOME/.local/bin"
   dest="$HOME/.local/bin/warren"
-  cp "$bin" "$dest"
+  put_bin "$dest"
   echo "warren: installed to $dest (add \$HOME/.local/bin to PATH)." >&2
 fi
-chmod +x "$dest"
 echo "warren: installed at $dest" >&2
 
 if [ "$mode" = hub ]; then
