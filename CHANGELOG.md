@@ -5,6 +5,27 @@ workflow publishes each version's section here as its GitHub release notes.
 
 [Keep a Changelog]: https://keepachangelog.com/en/1.1.0/
 
+## [0.5.1] - 2026-12-06
+
+Dependency-only release: clears every `cargo audit` warning in 0.5.0. No
+behavior or protocol change; 0.5.1 nodes and hubs work with 0.5.0 and older
+ones exactly as before.
+
+### Security
+
+- Removed `heapless` 0.7.17 and the crates it pulled in, by turning off
+  `postcard`'s unused default feature (warren only needs `alloc`):
+  - nine `heapless` soundness advisories, RUSTSEC-2026-0574 through
+    RUSTSEC-2026-0582;
+  - the unmaintained `atomic-polyfill` (RUSTSEC-2023-0089);
+  - the yanked `spin` 0.9.8.
+
+  `postcard` stays at 1.1.3, so the wire format is unchanged.
+- `tokio` 1.54.1 fixes RUSTSEC-2026-0386 (`AsyncFd` I/O safety).
+- `pin-project-lite` 0.2.19 replaces the yanked 0.2.17.
+- CI's dependency audit now fails on unsound or yanked crates, not only on
+  vulnerabilities.
+
 ## [0.5.0] - 2026-12-06
 
 Major release: external proxies, dashboard redesign, and zero-config hub startup.
@@ -434,7 +455,8 @@ Security and robustness release from a full-codebase audit. Update nodes
 - Dashboard refresh: a stat strip, setup stepper, version badge, and unified copy
   buttons.
 
-[Unreleased]: https://github.com/doedja/warren/compare/v0.5.0...HEAD
+[Unreleased]: https://github.com/doedja/warren/compare/v0.5.1...HEAD
+[0.5.1]: https://github.com/doedja/warren/releases/tag/v0.5.1
 [0.5.0]: https://github.com/doedja/warren/releases/tag/v0.5.0
 [0.4.11]: https://github.com/doedja/warren/releases/tag/v0.4.11
 [0.4.10]: https://github.com/doedja/warren/releases/tag/v0.4.10
