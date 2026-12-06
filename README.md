@@ -28,11 +28,11 @@ and the node.
 everything and shows you what to do next.
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/doedja/warren/main/install.sh | sh -s -- --hub
+curl -fsSL https://raw.githubusercontent.com/doedja/warren/main/install.sh | sh -s -- hub
 ```
 
-The installer downloads the binary, sets up a systemd/launchd service, and starts
-the hub. It prints a startup banner:
+The installer downloads the binary, sets up a systemd service, and starts the
+hub (no systemd? run `warren hub` directly, or use Docker below). It prints a startup banner:
 
 ```
 
@@ -363,11 +363,13 @@ recommended).
 **Hub install:**
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/doedja/warren/main/install.sh | sh -s -- --hub
+curl -fsSL https://raw.githubusercontent.com/doedja/warren/main/install.sh | sh -s -- hub
 ```
 
-Installs the binary and registers a systemd/launchd service with state in
-`/var/lib/warren`. The service starts on boot.
+Installs the binary and registers a systemd service (`warren-hub`) with state in
+`/var/lib/warren`; it starts on boot. Extra hub flags go after `hub`, e.g.
+`sh -s -- hub --public-node-addr 203.0.113.7:7000`. Remove it with
+`sh -s -- --uninstall-hub`.
 
 **Node install:**
 
