@@ -5,7 +5,7 @@ workflow publishes each version's section here as its GitHub release notes.
 
 [Keep a Changelog]: https://keepachangelog.com/en/1.1.0/
 
-## [0.5.0] - TBD
+## [0.5.0] - 2026-12-06
 
 Major release: external proxies, dashboard redesign, and zero-config hub startup.
 
@@ -34,8 +34,11 @@ Major release: external proxies, dashboard redesign, and zero-config hub startup
 - **`warren hub --info`** prints the banner from stored settings (addresses,
   tokens, join command) without starting the hub. Useful to recover setup details
   after the initial run.
-- **`install.sh --hub`** installs the hub as a systemd/launchd service with state
-  in `/var/lib/warren`. Zero-flag production deployment.
+- **Hub installer:** `curl -fsSL .../install.sh | sh -s -- hub` installs the hub
+  as a systemd service (`warren-hub`) with state in `/var/lib/warren` and prints
+  the banner. Extra hub flags go after `hub`; `--uninstall-hub` removes it.
+  Node installs (`--join CODE`, or the older `--hub HOST:PORT` that auto-update
+  uses) are unchanged.
 - **`warren proxy import`**, `warren proxy list`, `warren proxy rm` for external
   proxy management from the CLI.
 - **Extended `/api/info`:** now includes `node_port`, `proxy_port`, `admin_port`,
@@ -46,9 +49,26 @@ Major release: external proxies, dashboard redesign, and zero-config hub startup
   external proxies with status, location, latency, and success rate.
 - **Route testing:** `/api/test-route` accepts a routing username and tests the
   selected exit without proxying real traffic.
+- **Upstream admin API:** `/api/upstreams` (list), `/api/upstreams/import` (with
+  `dry_run` preview), `PATCH`/`DELETE /api/upstreams/:id`, per-proxy and bulk
+  health tests, and `/api/upstreams/prune` to remove proxies marked down.
+  `/api/proxies?kind=device|external|all` (default `device`, unchanged output).
+- **`--probe-url` / `WARREN_PROBE_URL`** sets the plain-HTTP endpoint used to
+  learn each exit's IP (default `http://api.ipify.org/`), for networks that
+  cannot reach it.
 
 ### Changed
 
+- **External proxies are never served without proxy authentication.** If the
+  hub has no proxy users, routing ignores external proxies, every import path
+  refuses (`409` from the API), and the last user cannot be deleted while
+  external proxies exist.
+- **Admin API errors** now return `{"error": "..."}` with a plain-English reason
+  (status codes unchanged).
+- **`GET /api/users`** now includes each user's password (behind admin auth) so
+  the dashboard can build ready-to-paste proxy URLs.
+- **Failover across exits** is capped at 30 s in total, so a pool with several
+  dead exits fails fast instead of timing out per exit.
 - **Dashboard redesign.** Four tabs (Pool, Connect, Access, Activity) replace the
   old single-page layout. The Pool tab shows a unified table of devices and
   external proxies with filtering, search, and per-exit actions. The Connect tab
@@ -414,7 +434,10 @@ Security and robustness release from a full-codebase audit. Update nodes
 - Dashboard refresh: a stat strip, setup stepper, version badge, and unified copy
   buttons.
 
-[Unreleased]: https://github.com/doedja/warren/compare/v0.4.9...HEAD
+[Unreleased]: https://github.com/doedja/warren/compare/v0.5.0...HEAD
+[0.5.0]: https://github.com/doedja/warren/releases/tag/v0.5.0
+[0.4.11]: https://github.com/doedja/warren/releases/tag/v0.4.11
+[0.4.10]: https://github.com/doedja/warren/releases/tag/v0.4.10
 [0.4.9]: https://github.com/doedja/warren/releases/tag/v0.4.9
 [0.4.8]: https://github.com/doedja/warren/releases/tag/v0.4.8
 [0.4.7]: https://github.com/doedja/warren/releases/tag/v0.4.7

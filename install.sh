@@ -1,9 +1,13 @@
 #!/bin/sh
-# warren node installer.
+# warren installer.
 #   curl -fsSL https://raw.githubusercontent.com/doedja/warren/main/install.sh | sh
-#   ... | sh -s -- --hub HOST:7000 --token TOKEN [--tls --hub-fingerprint FP] [--name NAME]
-# With args, it installs the binary and registers a boot service. Without args,
-# it just installs the binary and prints the next step.
+#   ... | sh -s -- hub [HUB FLAGS]                 install + start a hub (systemd)
+#   ... | sh -s -- --join CODE [--name NAME]       install + start a node
+#   ... | sh -s -- --hub HOST:7000 --token TOKEN [--tls --hub-fingerprint FP]
+#                                                  node, older style (auto-update uses it)
+#   ... | sh -s -- --uninstall | --uninstall-hub
+# With node args, it installs the binary and registers a boot service. Without
+# args, it just installs the binary and prints the next step.
 set -e
 
 REPO="doedja/warren"
@@ -11,6 +15,12 @@ REPO="doedja/warren"
 # Everything runs inside main(), called on the last line: under `curl | sh` a
 # connection drop mid-stream must not execute a half-downloaded script.
 main() {
+
+# Escalate only when needed: root runs commands directly, others use sudo.
+sudo=""
+if [ "$(id -u)" != "0" ] && command -v sudo >/dev/null 2>&1; then
+  sudo="sudo"
+fi
 
 # Clean uninstall: stop the service, remove the key, remove the binary.
 if [ "$1" = "--uninstall" ] || [ "$1" = "uninstall" ]; then
@@ -26,11 +36,11 @@ fi
 # Uninstall hub service
 if [ "$1" = "--uninstall-hub" ]; then
   if command -v systemctl >/dev/null 2>&1; then
-    sudo systemctl stop warren-hub 2>/dev/null || true
-    sudo systemctl disable warren-hub 2>/dev/null || true
-    sudo rm -f /etc/systemd/system/warren-hub.service
-    sudo systemctl daemon-reload
-    echo "warren: hub service removed" >&2
+    $sudo systemctl stop warren-hub 2>/dev/null || true
+    $sudo systemctl disable warren-hub 2>/dev/null || true
+    $sudo rm -f /etc/systemd/system/warren-hub.service
+    $sudo systemctl daemon-reload
+    echo "warren: hub service removed (state kept in /var/lib/warren)" >&2
   else
     echo "warren: systemd not found; cannot uninstall hub service" >&2
     exit 1
@@ -40,6 +50,42 @@ fi
 
 os="$(uname -s)"
 arch="$(uname -m)"
+
+# Hub mode: `sh -s -- hub [HUB FLAGS]`. A bare `--hub` (nothing after it) is
+# accepted too. `--hub HOST:PORT` is the node installer's flag, and it is what
+# every auto-updating node re-runs from main, so it must keep meaning "node".
+mode=node
+if [ "${1:-}" = "hub" ] || { [ "${1:-}" = "--hub" ] && [ "$#" -eq 1 ]; }; then
+  mode=hub
+  shift
+  if ! command -v systemctl >/dev/null 2>&1; then
+    echo "warren: the hub installer needs systemd. Run 'warren hub' yourself instead." >&2
+    exit 1
+  fi
+  if [ "$(id -u)" != "0" ] && ! command -v sudo >/dev/null 2>&1; then
+    echo "warren: the hub installer needs root or sudo." >&2
+    exit 1
+  fi
+  # Extra flags go into the unit's ExecStart line. Allow only characters that
+  # neither systemd nor the shell reinterpret (no spaces, quotes, $, %, ;, globs)
+  # rather than attempt to escape them. Secrets are refused: the unit file is
+  # world-readable, and the hub generates and stores its own.
+  hub_flags=""
+  for a in "$@"; do
+    case "$a" in
+      --admin-token* | --proxy-pass* | --enroll-token*)
+        echo "warren: don't pass $a to the installer (it would sit in a world-readable unit file)." >&2
+        echo "        The hub generates its own; change it later in the dashboard." >&2
+        exit 1
+        ;;
+      *[!A-Za-z0-9_./:=,@+-]*)
+        echo "warren: unsupported character in hub flag: $a" >&2
+        exit 1
+        ;;
+    esac
+    hub_flags="$hub_flags $a"
+  done
+fi
 
 # Termux (Android) has no systemd/launchd, so it gets its own setup path below:
 # a Termux:Boot script + wake lock + battery-exemption prompt instead of a service.
@@ -87,6 +133,56 @@ setup_termux() {
   echo "Starting the node now (logs: ~/warren-node.log)..." >&2
   nohup "$dest" node run "$@" >"$HOME/warren-node.log" 2>&1 &
   echo "warren: node running in the background (pid $!)." >&2
+}
+
+# Hub service: one systemd unit, state (DB + TLS cert) in /var/lib/warren.
+# The hub generates and persists every secret itself, so nothing secret is
+# written into the world-readable unit file. $dest is the installed binary.
+install_hub() {
+  echo "warren: installing hub service..." >&2
+  $sudo mkdir -p /var/lib/warren
+  $sudo chmod 700 /var/lib/warren
+  unit="$tmp/warren-hub.service"
+  {
+    echo "[Unit]"
+    echo "Description=warren hub"
+    echo "Wants=network-online.target"
+    echo "After=network-online.target"
+    echo ""
+    echo "[Service]"
+    echo "ExecStart=$dest hub --db /var/lib/warren/warren.db$hub_flags"
+    echo "Restart=always"
+    echo "RestartSec=5"
+    echo ""
+    echo "[Install]"
+    echo "WantedBy=multi-user.target"
+  } >"$unit"
+  since="$(date '+%Y-%m-%d %H:%M:%S')"
+  $sudo install -m 0644 "$unit" /etc/systemd/system/warren-hub.service
+  $sudo systemctl daemon-reload
+  if ! $sudo systemctl enable warren-hub >/dev/null 2>&1 || ! $sudo systemctl restart warren-hub; then
+    echo "warren: could not start the hub service; see: journalctl -u warren-hub" >&2
+    exit 1
+  fi
+
+  # Wait for this start (not an older one in the journal) to finish setting
+  # itself up, then print the banner from the hub's own stored settings.
+  echo "warren: waiting for the hub to start..." >&2
+  i=0
+  while [ "$i" -lt 20 ]; do
+    if $sudo journalctl -u warren-hub --since "$since" -o cat --no-pager 2>/dev/null | grep -q "warren hub up"; then
+      break
+    fi
+    i=$((i + 1))
+    sleep 1
+  done
+  if [ "$i" -ge 20 ]; then
+    echo "warren: the hub did not report ready within 20 s; check: journalctl -u warren-hub" >&2
+  fi
+  $sudo "$dest" hub --info --db /var/lib/warren/warren.db$hub_flags >&2 || true
+  echo "" >&2
+  echo "  status: systemctl status warren-hub    logs: journalctl -fu warren-hub" >&2
+  echo "  remove: curl -fsSL https://raw.githubusercontent.com/$REPO/main/install.sh | sh -s -- --uninstall-hub" >&2
 }
 
 # asset = warren-<os>-<arch>.tar.gz (see .github/workflows/release.yml)
@@ -169,37 +265,49 @@ if [ -z "$bin" ]; then
 fi
 chmod +x "$bin"
 
-# Pick an install location.
-sudo=""
-if [ "$(id -u)" != "0" ] && command -v sudo >/dev/null 2>&1; then
-  sudo="sudo"
-fi
 
 # If a node service is already running, stop it first so its binary can be
 # replaced (a running executable cannot be overwritten: ETXTBSY on Linux). It
 # is restarted below by `node install`.
-if command -v systemctl >/dev/null 2>&1; then
-  $sudo systemctl stop warren-node >/dev/null 2>&1 || true
+if [ "$mode" = node ] && [ "$#" -gt 0 ]; then
+  if command -v systemctl >/dev/null 2>&1; then
+    $sudo systemctl stop warren-node >/dev/null 2>&1 || true
+  fi
+  if command -v launchctl >/dev/null 2>&1; then
+    launchctl unload "$HOME/Library/LaunchAgents/com.warren.node.plist" >/dev/null 2>&1 || true
+  fi
 fi
-if command -v launchctl >/dev/null 2>&1; then
-  launchctl unload "$HOME/Library/LaunchAgents/com.warren.node.plist" >/dev/null 2>&1 || true
-fi
+
+# Replace the binary by writing a sibling file and renaming it over the old
+# one: a hub (or node) still running the old binary keeps its open copy, where
+# a plain `cp` onto it would fail with ETXTBSY and abort the update.
+put_bin() {
+  $2 cp "$bin" "$1.new"
+  $2 chmod 755 "$1.new"
+  $2 mv -f "$1.new" "$1"
+}
 
 # Install to /usr/local/bin when root or it is writable; otherwise to
 # ~/.local/bin (no sudo prompt for a plain binary install).
-if [ "$(id -u)" = "0" ] || [ -w /usr/local/bin ]; then
+if [ "$mode" = hub ]; then
+  # The hub runs as a root service, so its binary must not be user-writable.
   dest="/usr/local/bin/warren"
-  cp "$bin" "$dest"
+  $sudo mkdir -p /usr/local/bin
+  put_bin "$dest" "$sudo"
+elif [ "$(id -u)" = "0" ] || [ -w /usr/local/bin ]; then
+  dest="/usr/local/bin/warren"
+  put_bin "$dest"
 else
   mkdir -p "$HOME/.local/bin"
   dest="$HOME/.local/bin/warren"
-  cp "$bin" "$dest"
+  put_bin "$dest"
   echo "warren: installed to $dest (add \$HOME/.local/bin to PATH)." >&2
 fi
-chmod +x "$dest"
 echo "warren: installed at $dest" >&2
 
-if [ "$#" -gt 0 ] && [ "$termux" = 1 ]; then
+if [ "$mode" = hub ]; then
+  install_hub
+elif [ "$#" -gt 0 ] && [ "$termux" = 1 ]; then
   # Android: no systemd/launchd; wire up wake-lock + boot-restart + start now.
   setup_termux "$@"
 elif [ "$#" -gt 0 ]; then
@@ -218,80 +326,12 @@ elif [ "$#" -gt 0 ]; then
   else
     "$dest" node install "$@"
   fi
-elif [ "$1" = "--hub" ]; then
-  # Install hub as a systemd service
-  if ! command -v systemctl >/dev/null 2>&1; then
-    echo "warren: systemd not found; --hub requires systemd" >&2
-    exit 1
-  fi
-  
-  shift  # remove --hub
-  ADMIN_TOKEN="$1"
-  if [ -n "$ADMIN_TOKEN" ]; then
-    shift  # remove token if provided
-  fi
-  
-  echo "warren: setting up hub service..." >&2
-  
-  # Create state directory
-  $sudo mkdir -p /var/lib/warren
-  
-  # Create systemd service file
-  SERVICE_FILE="/tmp/warren-hub.service.$$"
-  {
-    echo "[Unit]"
-    echo "Description=Warren Hub"
-    echo "After=network.target"
-    echo ""
-    echo "[Service]"
-    echo "Type=simple"
-    echo "ExecStart=$dest hub --db /var/lib/warren/warren.db"
-    if [ -n "$ADMIN_TOKEN" ]; then
-      echo "Environment=WARREN_ADMIN_TOKEN=$ADMIN_TOKEN"
-    fi
-    echo "Restart=always"
-    echo "RestartSec=5"
-    echo "StandardOutput=journal"
-    echo "StandardError=journal"
-    echo ""
-    echo "[Install]"
-    echo "WantedBy=multi-user.target"
-  } >"$SERVICE_FILE"
-  
-  # Install and start the service
-  $sudo mv "$SERVICE_FILE" /etc/systemd/system/warren-hub.service
-  $sudo systemctl daemon-reload
-  $sudo systemctl enable warren-hub
-  $sudo systemctl start warren-hub
-  
-  echo "warren: hub service started" >&2
-  echo "" >&2
-  
-  # Wait for the banner to appear in logs (up to 10 seconds)
-  echo "warren: waiting for hub to start..." >&2
-  for i in 1 2 3 4 5 6 7 8 9 10; do
-    if $sudo journalctl -u warren-hub -n 100 --no-pager 2>/dev/null | grep -q "warren hub is up"; then
-      break
-    fi
-    sleep 1
-  done
-  
-  # Print the banner from logs
-  echo "========================================" >&2
-  $sudo journalctl -u warren-hub -n 100 --no-pager 2>/dev/null | sed -n '/warren hub is up/,/^======/p' | sed 's/^[^]]*] //' >&2
-  echo "" >&2
-  echo "To view hub status and logs:" >&2
-  echo "  systemctl status warren-hub" >&2
-  echo "  journalctl -fu warren-hub" >&2
-  echo "" >&2
-  echo "To see this banner again: journalctl -u warren-hub -n 100 | grep -A 20 'warren hub is up'" >&2
 else
   echo "" >&2
-  echo "Next: run the node (Mode B with a token, or Mode A and approve it in the dashboard):" >&2
-  echo "  warren node run --hub HOST:7000 --token TOKEN [--tls --hub-fingerprint FP]" >&2
-  echo "  warren node run --hub HOST:7000            # no token: shows a pending code to approve" >&2
+  echo "Next:" >&2
+  echo "  hub:  curl -fsSL https://raw.githubusercontent.com/$REPO/main/install.sh | sh -s -- hub" >&2
+  echo "  node: warren node run --join CODE      # CODE from the hub's banner or dashboard" >&2
 fi
-
 }
 
 main "$@"
