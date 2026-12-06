@@ -7,4 +7,4 @@ description = "transport-agnostic wire messages between hub and node, serialized
 
 [dependencies]
 serde.workspace = true
-postcard = { version = "1", features = ["alloc"] }
+postcard = { version = "1", default-features = false, features = ["alloc"] }
