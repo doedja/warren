@@ -69,7 +69,9 @@ jobs:
       - name: Build on MSRV
         run: cargo build --verbose
 
-  # Fail on dependencies with a known RUSTSEC advisory.
+  # Fail on dependencies with a known RUSTSEC advisory, and on ones flagged
+  # unsound or yanked (both usually fixed by an update). "Unmaintained" stays a
+  # warning: often no fixed release exists to move to.
   audit:
     runs-on: ubuntu-latest
     steps:
@@ -82,4 +84,4 @@ jobs:
         with:
           tool: cargo-audit
       - name: Audit
-        run: cargo audit
+        run: cargo audit --deny unsound --deny yanked
