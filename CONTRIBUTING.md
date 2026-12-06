@@ -6,7 +6,7 @@ Thanks for taking a look. warren is one Rust workspace with two crates:
 ## Build and test
 
 ```bash
-cargo build --release     # stable Rust >= 1.74; binary at target/release/warren
+cargo build --release     # stable Rust >= 1.89; binary at target/release/warren
 cargo test                # unit tests plus the end-to-end tests under crates/warren/tests
 cargo clippy --all-targets
 cargo fmt --all
