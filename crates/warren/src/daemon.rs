@@ -4,7 +4,7 @@
 use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result};
-use tokio::io::copy_bidirectional;
+use tokio::io::{copy_bidirectional, AsyncReadExt};
 use tokio::sync::watch;
 use tokio::time::{sleep, timeout, Duration};
 use warren_proto::Exit;
@@ -13,10 +13,10 @@ use crate::identity::Identity;
 use crate::ipc::{self, Interface, Listener, Request, Response, Status};
 use crate::link::{Link, LinkState};
 use crate::node::{Agent, Backoff, LinkConfig, LinkEnd, LinkEvents};
-use crate::peers::{device_ref, label};
+use crate::peers::{dashboard, device_ref, label};
 use crate::router::{Router, Stream};
 use crate::settings::{Paths, Settings};
-use crate::{localproxy, net, service};
+use crate::{localproxy, net, service, tray};
 
 /// How often a device asks whether it has been approved. The hub refuses two
 /// handshakes in the same second.
@@ -25,6 +25,8 @@ const APPROVAL_POLL: Duration = Duration::from_millis(2200);
 const NAME_TAKEN_RETRY: Duration = Duration::from_secs(30);
 /// `warren status` should answer promptly even when the hub doesn't.
 const STATUS_TIMEOUT: Duration = Duration::from_secs(3);
+/// How soon someone watching learns what only the hub knows: who came and went.
+const WATCH_PEERS: Duration = Duration::from_secs(30);
 
 pub struct Daemon {
     paths: Paths,
@@ -49,6 +51,7 @@ pub enum Stop {
 pub async fn run(paths: Paths, mut shutdown: watch::Receiver<bool>, stop: Stop) -> Result<()> {
     if paths.system {
         service::protect(&paths.dir)?;
+        tray::prepare();
     }
     paths.create()?;
     let listener = Listener::bind(&paths)
@@ -267,6 +270,7 @@ impl Daemon {
     async fn obey(&self, request: Request, mut stream: Stream) {
         let mut dialed = None;
         let result = match request {
+            Request::Watch => return self.watch(stream).await,
             Request::Status => Ok(Response::Status(Box::new(self.status().await))),
             Request::Up(change) => {
                 let before = self.settings.borrow().link();
@@ -310,6 +314,38 @@ impl Daemon {
         }
     }
 
+    /// Report the status now and whenever it changes, until nobody listens.
+    async fn watch(&self, stream: Stream) {
+        let (mut from, mut to) = tokio::io::split(stream);
+        let mut link = self.link.watch();
+        let mut settings = self.settings.subscribe();
+        let mut interface = self.interface.subscribe();
+        let mut told = None;
+        loop {
+            link.borrow_and_update();
+            settings.borrow_and_update();
+            interface.borrow_and_update();
+            let status = self.status().await;
+            if told.as_ref() != Some(&status) {
+                let news = Response::Status(Box::new(status.clone()));
+                told = Some(status);
+                if ipc::write_line(&mut to, &news).await.is_err() {
+                    return;
+                }
+            }
+            tokio::select! {
+                _ = link.changed() => {}
+                _ = settings.changed() => {}
+                _ = interface.changed() => {}
+                () = sleep(WATCH_PEERS) => {}
+                asked = from.read_u8() => match asked {
+                    Ok(_) => told = None,
+                    Err(_) => return,
+                },
+            }
+        }
+    }
+
     async fn status(&self) -> Status {
         let link = self.link.state();
         let network = match link {
@@ -321,7 +357,12 @@ impl Daemon {
             _ => None,
         };
         let settings = self.settings.borrow().clone();
+        let dashboard = network.as_ref().and_then(|n| {
+            let hub = settings.hub.as_ref()?;
+            dashboard(hub, n.dashboard_url.clone(), n.dashboard_port)
+        });
         Status {
+            dashboard,
             version: env!("CARGO_PKG_VERSION").to_string(),
             hub: settings.hub,
             name: settings.name,

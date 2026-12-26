@@ -71,6 +71,18 @@ pub struct Network {
     pub hub_version: String,
     pub me: Me,
     pub peers: Vec<Peer>,
+    /// Where the hub's dashboard is, see [`dashboard`].
+    pub dashboard_url: Option<String>,
+    pub dashboard_port: Option<u16>,
+}
+
+/// The dashboard's address: the one its owner gave, else its port on the hub, at
+/// the address (`HOST:PORT`) that works from here.
+pub fn dashboard(hub: &str, url: Option<String>, port: Option<u16>) -> Option<String> {
+    url.or_else(|| {
+        let host = hub.rsplit_once(':')?.0;
+        port.map(|port| format!("http://{host}:{port}"))
+    })
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -190,6 +202,18 @@ mod tests {
         assert_eq!(addr_ip(258), Ipv4Addr::new(198, 19, 1, 2));
         assert_eq!(ip_addr(Ipv4Addr::new(198, 19, 1, 2)), Some(258));
         assert_eq!(ip_addr(Ipv4Addr::new(198, 18, 1, 2)), None);
+    }
+
+    #[test]
+    fn finds_the_dashboard() {
+        let at = |url: Option<&str>, port| dashboard("[::1]:7000", url.map(Into::into), port);
+        assert_eq!(at(None, Some(9000)), Some("http://[::1]:9000".into()));
+        assert_eq!(
+            at(Some("https://d.example"), Some(1)).unwrap(),
+            "https://d.example"
+        );
+        // It may be open on the hub alone.
+        assert_eq!(at(None, None), None);
     }
 
     #[test]

@@ -13,7 +13,7 @@ use crate::ipc::{Client, Interface, Request, Status};
 use crate::link::LinkState;
 use crate::peers::{describe_exit, label, Peer};
 use crate::settings::{Change, Join, Paths};
-use crate::{hub, identity, node, service};
+use crate::{hub, identity, node, service, tray};
 
 /// How long `warren up` keeps an eye on a hub that isn't answering.
 const GIVE_UP_AFTER: Duration = Duration::from_secs(12);
@@ -49,6 +49,10 @@ pub struct UpArgs {
     /// Run here until interrupted instead of as a background service.
     #[arg(long)]
     pub foreground: bool,
+    /// Don't put an icon in the menu bar or system tray (default: on a desktop,
+    /// when joining a network).
+    #[arg(long)]
+    pub no_tray: bool,
 }
 
 /// Which of a pair of opposite flags was given, if either.
@@ -108,7 +112,11 @@ pub async fn up(args: UpArgs) -> Result<()> {
     };
     let client = with_this_version(client).await?;
     client.call(Request::Up(change)).await?;
-    follow().await
+    follow().await?;
+    if args.hub.is_some() && !args.no_tray {
+        tray::offer().await;
+    }
+    Ok(())
 }
 
 /// After installing a newer warren, the service still runs the old one. Set it up
@@ -568,6 +576,8 @@ mod tests {
             link: LinkState::Online,
             network: Some(Network {
                 hub_version: "0".into(),
+                dashboard_url: None,
+                dashboard_port: None,
                 me: Me {
                     name: "laptop".into(),
                     ip: Some([198, 19, 0, 2].into()),
@@ -588,6 +598,7 @@ mod tests {
             interface: Interface::On {
                 name: "warren0".into(),
             },
+            dashboard: None,
         }
     }
 

@@ -4,7 +4,7 @@
 use anyhow::Result;
 use clap::{CommandFactory, Parser, Subcommand};
 use warren::settings::Paths;
-use warren::{cli, daemon, hub, node, service};
+use warren::{cli, daemon, hub, node, service, tray};
 
 #[derive(Parser, Debug)]
 #[command(
@@ -35,6 +35,8 @@ enum Command {
         /// A device or proxy, a country, a group, "any", or "off".
         exit: Option<String>,
     },
+    /// Show warren in the menu bar or system tray, now and at login.
+    Tray(tray::TrayArgs),
     /// ssh to a device by name.
     Ssh {
         /// DEVICE or USER@DEVICE
@@ -120,6 +122,9 @@ enum ProxyCommand {
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    if tray::is_the_program() {
+        return tray::run().await;
+    }
     let cli = Cli::parse();
     let long_running = matches!(
         cli.command,
@@ -137,6 +142,7 @@ async fn main() -> Result<()> {
         Command::Down => cli::down().await,
         Command::Status { json } => cli::status(json).await,
         Command::Use { exit } => cli::use_exit(exit).await,
+        Command::Tray(args) => tray::command(args).await,
         Command::Ssh { target, args } => cli::ssh(target, args),
         Command::Nc { host, port } => cli::nc(host, port).await,
         Command::Leave => cli::leave().await,

@@ -115,7 +115,7 @@ pub fn install_node(argv: &[String]) -> Result<()> {
 
 /// The binary the device service runs. (install.sh and install.ps1 know these
 /// places too.)
-fn service_binary() -> PathBuf {
+pub(crate) fn service_binary() -> PathBuf {
     if cfg!(windows) {
         let programs = std::env::var("ProgramFiles").unwrap_or_else(|_| r"C:\Program Files".into());
         PathBuf::from(programs).join("warren").join("warren.exe")
@@ -241,7 +241,11 @@ pub fn uninstall() -> Result<()> {
             }
         );
     }
+    crate::tray::remove();
     let mut binaries: Vec<PathBuf> = std::env::current_exe().into_iter().collect();
+    if cfg!(windows) {
+        binaries.push(service_binary().with_file_name("warren-tray.exe"));
+    }
     if remove_device_service() && !binaries.contains(&service_binary()) {
         binaries.push(service_binary());
     }
@@ -484,7 +488,7 @@ pub(crate) fn ps_single_quote(s: &str) -> String {
 
 /// Escape XML text so plist string values containing `&`, `<`, `>`, or quotes
 /// (e.g. a binary path or argument) produce a well-formed plist.
-fn xml_escape(s: &str) -> String {
+pub(crate) fn xml_escape(s: &str) -> String {
     s.replace('&', "&amp;")
         .replace('<', "&lt;")
         .replace('>', "&gt;")
@@ -587,6 +591,20 @@ fn login_user() -> Option<LoginUser> {
         gid: output("id", &["-g", &user])?.parse().ok()?,
         home: home_for_user(&user),
     })
+}
+
+/// The home of the user who ran this with sudo, if one did.
+pub(crate) fn home_behind_sudo() -> Option<PathBuf> {
+    if !is_admin() || cfg!(windows) {
+        return None;
+    }
+    if cfg!(target_os = "macos") {
+        return login_user().map(|user| user.home.into());
+    }
+    let user = std::env::var("SUDO_USER").ok()?;
+    // name:password:uid:gid:about:home:shell
+    let entry = output("getent", &["passwd", &user])?;
+    entry.split(':').nth(5).map(PathBuf::from)
 }
 
 /// The GUI/console session owner, or None when it is root/loginwindow (no human
