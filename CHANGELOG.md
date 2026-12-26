@@ -48,6 +48,8 @@ traffic through any of them.
 - **Devices from before 0.6 keep working** and only share their connection, as
   before. Run `warren up HUB` on one to move it over; it keeps its name and
   approval. Then turn on "can use the network" for it in the dashboard.
+- Two devices can't have names that lead to the same `NAME.warren`, such as
+  `home_pc` and `home-pc`. Those that already do can stay.
 - Building from source needs Rust 1.91 (was 1.89).
 - `warren node` still works but is no longer shown in the help.
 
@@ -58,6 +60,8 @@ traffic through any of them.
 - When a device goes offline or is shutting down, connections being made through it
   move on to another at once instead of waiting 15 seconds.
 - A device that reconnected within the same second was turned down once.
+- `--admin-token` without `--admin-listen` turned the dashboard off. Now it only
+  sets the password.
 
 ### Security
 
@@ -67,6 +71,9 @@ traffic through any of them.
   only that one afterwards. A join code carries the fingerprint and trusts nothing
   else. The code a waiting device shows depends on the certificate it saw, so one
   that was shown an impostor's can't be approved on the real hub.
+
+- Only the device that was asked to make a connection can report that it failed;
+  any device could, for any connection.
 
 ### Known limits
 

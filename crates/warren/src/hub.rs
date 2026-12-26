@@ -1918,47 +1918,22 @@ pub async fn run(mut args: HubArgs) -> Result<()> {
         });
     }
 
-    // Dashboard on by default: generate and persist admin token if not provided.
-    // Check in order: command line flag, env var, persisted in DB.
+    // The dashboard is on unless turned off. Its password is the one given (and
+    // kept for next time), the one from before, or a new one.
     let admin = if args.no_dashboard {
-        // Explicitly disabled
         None
     } else {
-        match (args.admin_listen, args.admin_token) {
-            (Some(l), Some(t)) => {
-                // Explicit admin token provided, persist it for next time
-                store.set_setting("admin_token", &t)?;
-                Some((l, t))
-            }
-            (Some(l), None) => {
-                // Admin listen address but no token - check DB or generate
-                let token = match store.get_setting("admin_token")? {
-                    Some(t) => t,
-                    None => {
-                        let t = gen_token();
-                        store.set_setting("admin_token", &t)?;
-                        t
-                    }
-                };
-                Some((l, token))
-            }
-            (None, Some(_)) => {
-                // Token but no listen address - ignore token
-                None
-            }
-            (None, None) => {
-                // Dashboard on by default: bind to 0.0.0.0:9000
-                let token = match store.get_setting("admin_token")? {
-                    Some(t) => t,
-                    None => {
-                        let t = gen_token();
-                        store.set_setting("admin_token", &t)?;
-                        t
-                    }
-                };
-                Some(("0.0.0.0:9000".to_string(), token))
-            }
+        let stored = store.get_setting("admin_token")?;
+        let given = args.admin_token.is_some();
+        let token = args
+            .admin_token
+            .or(stored.clone())
+            .unwrap_or_else(gen_token);
+        if given || stored.is_none() {
+            store.set_setting("admin_token", &token)?;
         }
+        let listen = args.admin_listen;
+        Some((listen.unwrap_or_else(|| "0.0.0.0:9000".into()), token))
     };
 
     // Persist the effective dashboard listen address (or "off" when disabled)
