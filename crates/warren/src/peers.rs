@@ -102,6 +102,12 @@ impl Network {
     /// Work out which exit a person means: a device or proxy name first, then a
     /// country (or the start of one, if only one matches), then a group.
     pub fn find_exit(&self, want: &str) -> Result<Exit, String> {
+        if !self.me.access {
+            // The hub shows such a device no others, so nothing below would match.
+            return Err("this device may only share its connection; \
+                        allow it to use the network in the dashboard"
+                .into());
+        }
         let want = want.trim();
         if want.eq_ignore_ascii_case("any") {
             return Ok(Exit::Any);
@@ -226,6 +232,8 @@ mod tests {
             ],
             ..Default::default()
         };
+        assert!(net.find_exit("phone").unwrap_err().contains("only share"));
+        net.me.access = true;
         net.me.name = "me".into();
         net.peers[1].group = Some("mobile".into());
         assert_eq!(net.find_exit("home-pc"), Ok(Exit::Name("Home PC".into())));

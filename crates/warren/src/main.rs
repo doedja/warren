@@ -50,6 +50,8 @@ enum Command {
     Leave,
     /// Install the latest release.
     Update,
+    /// Remove warren from this device.
+    Uninstall,
 
     /// Run the hub, the server that connects your devices.
     Hub(hub::HubArgs),
@@ -77,7 +79,11 @@ enum Command {
     Daemon,
     /// What `up` runs as administrator.
     #[command(hide = true)]
-    InstallService,
+    InstallService {
+        /// Who may control the service without administrator rights.
+        #[arg(long)]
+        operator: Option<String>,
+    },
 }
 
 #[derive(Subcommand, Debug)]
@@ -151,7 +157,8 @@ async fn main() -> Result<()> {
             )
             .await
         }
-        Command::InstallService => service::install_device(),
+        Command::Uninstall => service::uninstall(),
+        Command::InstallService { operator } => service::install_device(operator),
         Command::Proxy(command) => proxy(command),
     }
 }

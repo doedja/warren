@@ -26,9 +26,14 @@ fi
 # Clean uninstall: stop the service, remove the key, remove the binary.
 if [ "$1" = "--uninstall" ] || [ "$1" = "uninstall" ]; then
   if command -v warren >/dev/null 2>&1; then
-    $sudo "$(command -v warren)" uninstall || true
+    # Before 0.6 it was `node uninstall`.
+    $sudo "$(command -v warren)" uninstall || $sudo "$(command -v warren)" node uninstall || true
   else
     echo "warren: binary not on PATH; nothing to run. Remove it manually if present." >&2
+  fi
+  if [ -f "$HOME/.termux/boot/start-warren.sh" ]; then
+    rm -f "$HOME/.termux/boot/start-warren.sh"
+    pkill -x warren >/dev/null 2>&1 || true
   fi
   echo "warren: uninstalled." >&2
   exit 0

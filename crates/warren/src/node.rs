@@ -10,7 +10,7 @@
 //! `--hub-fingerprint` (or accepted blindly with `--insecure`, dev only).
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -291,6 +291,7 @@ pub struct Agent {
     /// Shared across reconnects so a node that reconnects during the update
     /// stagger does not schedule a second one.
     update_pending: Arc<AtomicBool>,
+    last_sign_in: AtomicU64,
 }
 
 /// Acquire (or release) a Termux CPU wake lock so Android Doze does not suspend
@@ -675,7 +676,24 @@ impl Agent {
             link,
             in_flight: Arc::new(AtomicU32::new(0)),
             update_pending: Arc::new(AtomicBool::new(false)),
+            last_sign_in: AtomicU64::new(0),
         }
+    }
+
+    /// The time to sign in with, in seconds. The hub takes each only once, so a
+    /// quick reconnect uses the next one instead of waiting for it.
+    fn sign_in_time(&self) -> u64 {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        let last = self.last_sign_in.load(Ordering::Relaxed);
+        // Much later than now only means that the clock was set back.
+        let time = match last >= now && last < now + 30 {
+            true => last + 1,
+            false => now,
+        };
+        self.last_sign_in.store(time, Ordering::Relaxed);
+        time
     }
 
     /// Connect once and serve until the link ends or `shutdown` flips.
@@ -742,10 +760,7 @@ impl Agent {
         // so every return path below tears the connection down without a manual call.
         let (opener, driver) = mux::client(conn);
 
-        let timestamp = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
+        let timestamp = self.sign_in_time();
         let hello = Hello {
             protocol_version: version,
             pubkey: self.identity.pubkey(),

@@ -3,8 +3,11 @@
 # everything removed again. Needs a build in target/debug and rights to become
 # administrator without a password, so: CI machines, not yours.
 set -euo pipefail
-warren=target/debug/warren
-hub=$(mktemp -d)/hub.db
+# A copy, since removing warren removes the file that is running.
+home=$(mktemp -d)
+cp target/debug/warren* target/debug/wintun.dll "$home" 2>/dev/null || true
+warren=$home/warren
+hub=$home/hub.db
 
 say() { printf '\n== %s\n' "$*"; }
 until_true() {
@@ -19,7 +22,7 @@ waiting() { code=$($warren approve --db "$hub" | sed -n 's/.*warren approve //p'
 interface_is_on() { $warren status --json | tr -d ' \n\r' | grep -q '"interface":{"on"'; }
 trouble() {
   say "it failed; what the hub, the device and the system say"
-  cat hub.log up.log || true
+  cat hub.log up.log /var/log/warren.log || true
   $warren status || true
   if command -v journalctl >/dev/null; then sudo journalctl -u warren --no-pager | tail -50; fi
 }
@@ -39,16 +42,25 @@ cat up.log
 grep "first (198.19.0.2) is connected to 127.0.0.1" up.log
 until_true interface_is_on
 
-say "down and up again"
+say "down and up again, which is quick"
 $warren down
 $warren status
 $warren up | grep "is connected"
+began=$SECONDS
 until_true interface_is_on
+[ $((SECONDS - began)) -lt 8 ]
 
 say "and away"
 $warren leave
-if command -v sudo >/dev/null && [ "${RUNNER_OS:-}" != Windows ]; then sudo $warren uninstall; else $warren uninstall; fi
-if $warren status; then
+if [ "${RUNNER_OS:-}" = Windows ]; then $warren uninstall; else sudo "$warren" uninstall; fi
+for left in "$home/warren" /usr/local/bin/warren /etc/systemd/system/warren.service \
+  /Library/LaunchDaemons/com.warren.device.plist "${PROGRAMFILES:-}/warren/warren.exe"; do
+  if [ -e "$left" ]; then
+    echo "$left is still there"
+    exit 1
+  fi
+done
+if target/debug/warren status; then
   echo "the service is still there"
   exit 1
 fi
