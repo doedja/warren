@@ -245,7 +245,7 @@ esac
 # Release assets are version-stamped (warren-<tag>-<os>-<arch>.tar.gz), so resolve
 # the latest tag first instead of using the /latest/download/ shortcut.
 fetch() { if command -v curl >/dev/null 2>&1; then curl -fsSL "$1"; else wget -qO- "$1"; fi; }
-tag="$(fetch "https://api.github.com/repos/$REPO/releases/latest" | grep -m1 '"tag_name"' | cut -d'"' -f4)"
+tag="$(fetch "https://api.github.com/repos/$REPO/releases/latest" | grep '"tag_name"' | cut -d'"' -f4)"
 if [ -z "$tag" ]; then
   echo "warren: could not resolve the latest release tag." >&2
   exit 1

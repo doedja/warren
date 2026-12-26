@@ -304,11 +304,19 @@ fn field<'a>(output: &'a str, key: &str) -> Option<&'a str> {
     })
 }
 
-/// The interface behind the default route. The system keeps this apart from the
-/// routes themselves, so ours don't confuse it.
+/// What the system says about the network behind the default route. It keeps this
+/// apart from the routes themselves, so ours don't confuse it. Some networks have
+/// only IPv6.
+fn primary(key: &str) -> Option<String> {
+    ["IPv4", "IPv6"].iter().find_map(|kind| {
+        let output = scutil(&format!("show State:/Network/Global/{kind}\n")).ok()?;
+        field(&output, key).map(str::to_string)
+    })
+}
+
+/// The interface behind the default route.
 pub fn physical_interface() -> Option<u32> {
-    let output = scutil("show State:/Network/Global/IPv4\n").ok()?;
-    let name = CString::new(field(&output, "PrimaryInterface")?).ok()?;
+    let name = CString::new(primary("PrimaryInterface")?).ok()?;
     // SAFETY: a valid C string that outlives the call.
     let index = unsafe { libc::if_nametoindex(name.as_ptr()) };
     (index != 0).then_some(index)
@@ -317,8 +325,7 @@ pub fn physical_interface() -> Option<u32> {
 /// The resolvers this computer would use without warren: set by hand, else what
 /// the network announced.
 pub fn resolvers() -> Vec<IpAddr> {
-    let global = scutil("show State:/Network/Global/IPv4\n").unwrap_or_default();
-    let Some(service) = field(&global, "PrimaryService") else {
+    let Some(service) = primary("PrimaryService") else {
         return Vec::new();
     };
     ["Setup", "State"]

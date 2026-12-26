@@ -5,6 +5,15 @@ workflow publishes each version's section here as its GitHub release notes.
 
 [Keep a Changelog]: https://keepachangelog.com/en/1.1.0/
 
+## [0.6.1] - 2026-12-26
+
+### Fixed
+
+- **Exits on networks that have only IPv6**, such as some phone hotspots: with an
+  exit in use, a device there could not find its hub again, so it had no internet
+  until `warren use off`. Nothing went around the exit.
+- The installer no longer prints a harmless `curl: (23)` error.
+
 ## [0.6.0] - 2026-12-26
 
 warren is now a private network of your devices, and still a proxy pool. Join

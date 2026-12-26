@@ -34,6 +34,9 @@ jobs:
       - name: Set up a device the way people do
         timeout-minutes: 3
         run: .github/try-it.sh
+      - name: Use an exit from a network with only IPv6
+        timeout-minutes: 3
+        run: sudo .github/ipv6-only.sh
 
   # macOS and Windows have their own code for services, the network interface and
   # the control socket, so check those on the real thing. On Intel Macs Homebrew
