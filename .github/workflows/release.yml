@@ -20,7 +20,10 @@ jobs:
       - uses: taiki-e/create-gh-release-action@eba8ea96c86cca8a37f1b56e94b4d13301fba651 # v1
         with:
           token: ${{ secrets.GITHUB_TOKEN }}
-          # Publish the matching version's section from CHANGELOG.md as the release
+          # Nobody sees a draft, so until the last job publishes it, installers
+          # and `warren update` keep getting the version before.
+          draft: true
+          # Use the matching version's section from CHANGELOG.md as the release
           # notes. allow-missing keeps the release from failing if a tag has no entry.
           changelog: CHANGELOG.md
           allow-missing-changelog: true
@@ -68,3 +71,20 @@ jobs:
           # the archive name without its extension).
           checksum: sha256
           token: ${{ secrets.GITHUB_TOKEN }}
+
+  # Only when every build succeeded. If one didn't, "Re-run failed jobs" does
+  # that one again, and then this.
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check every download, then publish them together
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          gh release download "$TAG"
+          ls -l
+          cat -- *.sha256 | sha256sum --check --strict
+          gh release edit "$TAG" --draft=false
