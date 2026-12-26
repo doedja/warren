@@ -216,6 +216,11 @@ mod transport {
         pub async fn accept(&self) -> io::Result<UnixStream> {
             Ok(self.listener.accept().await?.0)
         }
+
+        /// Whoever could open the socket may give orders.
+        pub async fn admit(&self, stream: UnixStream) -> io::Result<UnixStream> {
+            Ok(stream)
+        }
     }
 
     impl Drop for Listener {
@@ -234,7 +239,6 @@ mod transport {
     use serde::{Deserialize, Serialize};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::{TcpListener, TcpStream};
-    use tokio::time::{timeout, Duration};
 
     use crate::settings::Paths;
 
@@ -287,14 +291,17 @@ mod transport {
         }
 
         pub async fn accept(&self) -> io::Result<TcpStream> {
-            loop {
-                let (mut stream, _) = self.listener.accept().await?;
-                let mut secret = vec![0; self.secret.len()];
-                let read = timeout(Duration::from_secs(1), stream.read_exact(&mut secret)).await;
-                if matches!(read, Ok(Ok(_))) && secret == self.secret.as_bytes() {
-                    return Ok(stream);
-                }
+            Ok(self.listener.accept().await?.0)
+        }
+
+        /// Any program can connect. Only who can read the file has the secret.
+        pub async fn admit(&self, mut stream: TcpStream) -> io::Result<TcpStream> {
+            let mut secret = vec![0; self.secret.len()];
+            stream.read_exact(&mut secret).await?;
+            if secret != self.secret.as_bytes() {
+                return Err(io::ErrorKind::PermissionDenied.into());
             }
+            Ok(stream)
         }
     }
 

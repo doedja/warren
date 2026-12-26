@@ -49,11 +49,12 @@ pub enum Stop {
 pub async fn run(paths: Paths, mut shutdown: watch::Receiver<bool>, stop: Stop) -> Result<()> {
     paths.create()?;
     if paths.system {
-        service::protect(&paths.dir);
+        service::protect(&paths.dir)?;
     }
     let listener = Listener::bind(&paths)
         .await
         .context("open the control socket")?;
+    let listener = Arc::new(listener);
     let settings = Settings::load(&paths.settings())?;
     if let Some(operator) = &settings.operator {
         listener.allow(operator);
@@ -91,7 +92,14 @@ pub async fn run(paths: Paths, mut shutdown: watch::Receiver<bool>, stop: Stop) 
     };
     let interface = async {
         match prepared {
-            Ok(()) => net::run(daemon.router.clone(), daemon.interface.clone()).await,
+            Ok(()) => {
+                let remember = |ip| {
+                    if daemon.settings.borrow().address != Some(ip) {
+                        daemon.change(|s| s.address = Some(ip));
+                    }
+                };
+                net::run(daemon.router.clone(), daemon.interface.clone(), remember).await;
+            }
             Err(reason) => {
                 let state = Interface::Unavailable { reason };
                 daemon.interface.send_replace(state);
@@ -225,9 +233,9 @@ impl Daemon {
         backoff.next_delay()
     }
 
-    async fn serve_commands(self: &Arc<Self>, listener: &Listener) -> Result<()> {
+    async fn serve_commands(self: &Arc<Self>, listener: &Arc<Listener>) -> Result<()> {
         loop {
-            let mut stream = match listener.accept().await {
+            let stream = match listener.accept().await {
                 Ok(stream) => stream,
                 Err(error) => {
                     tracing::warn!(%error, "control socket");
@@ -235,15 +243,24 @@ impl Daemon {
                     continue;
                 }
             };
-            let request = timeout(Duration::from_secs(5), ipc::read_line(&mut stream)).await;
-            let Ok(Ok(request)) = request else { continue };
-            if let Request::Up(change) = &request {
-                if let Some(operator) = &change.operator {
-                    listener.allow(operator);
+            let (daemon, listener) = (self.clone(), listener.clone());
+            tokio::spawn(async move {
+                let request = async {
+                    let mut stream = listener.admit(stream).await?;
+                    let request = ipc::read_line(&mut stream).await?;
+                    Ok::<_, std::io::Error>((request, stream))
+                };
+                let request = timeout(Duration::from_secs(5), request).await;
+                let Ok(Ok((request, stream))) = request else {
+                    return;
+                };
+                if let Request::Up(change) = &request {
+                    if let Some(operator) = &change.operator {
+                        listener.allow(operator);
+                    }
                 }
-            }
-            let daemon = self.clone();
-            tokio::spawn(async move { daemon.obey(request, Box::new(stream)).await });
+                daemon.obey(request, Box::new(stream)).await;
+            });
         }
     }
 

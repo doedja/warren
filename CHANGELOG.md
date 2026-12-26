@@ -23,8 +23,8 @@ traffic through any of them.
   198.19.0.0/16.
 - **`warren use DEVICE`** sends all of a computer's TCP, UDP and DNS through a
   device, a country or a group, or through an external proxy (no UDP).
-  `warren use off` stops. If the exit goes away, traffic stops rather than leaving
-  from your own address.
+  `warren use off` stops. If the exit or the hub goes away, traffic stops rather
+  than leaving from your own address, also after a restart.
 - **A proxy on `localhost:1080`** on every device, HTTP and SOCKS5, without a
   password. A username picks the exit: `http://japan@localhost:1080`.
 - **`warren ssh`** and **`warren nc`** reach devices where there is no network
@@ -71,7 +71,6 @@ traffic through any of them.
   only that one afterwards. A join code carries the fingerprint and trusts nothing
   else. The code a waiting device shows depends on the certificate it saw, so one
   that was shown an impostor's can't be approved on the real hub.
-
 - Only the device that was asked to make a connection can report that it failed;
   any device could, for any connection.
 
@@ -81,6 +80,8 @@ traffic through any of them.
 - Exits carry IPv4. IPv6 is refused while one is in use.
 - On a Mac that uses an exit, connections coming in from the internet may not get
   their replies. Those from its own network are fine.
+- While a computer starts, programs that run before warren does still use its own
+  connection.
 
 ## [0.5.1] - 2026-12-06
 

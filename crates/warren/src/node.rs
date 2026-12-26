@@ -9,6 +9,7 @@
 //! With `--tls` the node link is TLS; the hub cert is pinned by
 //! `--hub-fingerprint` (or accepted blindly with `--insecure`, dev only).
 
+use std::net::SocketAddr;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
@@ -18,6 +19,7 @@ use anyhow::{anyhow, Context, Result};
 use clap::{Args, Subcommand};
 use rand::Rng;
 use tokio::io::{copy_bidirectional, split};
+use tokio::net::TcpStream;
 use tokio::net::UdpSocket;
 use tokio::sync::{mpsc, watch};
 use tokio_rustls::rustls::pki_types::ServerName;
@@ -332,7 +334,7 @@ async fn drain_in_flight(in_flight: &AtomicU32) {
 }
 
 /// True if dotted version `remote` is numerically greater than `local`.
-fn version_gt(remote: &str, local: &str) -> bool {
+pub fn version_gt(remote: &str, local: &str) -> bool {
     let parse = |s: &str| {
         s.split('.')
             .map(|p| p.parse::<u64>().unwrap_or(0))
@@ -466,7 +468,9 @@ fn self_update_now(r: &LinkConfig) -> bool {
         .is_ok()
     {
         // Release the locked exe so the helper can overwrite it. The helper
-        // restarts the service (install.ps1 ends with schtasks /Run).
+        // restarts the service (install.ps1 ends with schtasks /Run). It needs
+        // name lookups that don't go to us.
+        crate::net::clean_up();
         std::process::exit(0);
     }
     tracing::warn!("auto-update: failed to spawn the Windows updater; reinstall manually");
@@ -498,18 +502,22 @@ fn sh_single_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
 }
 
-/// Build the `curl install.sh | sh -s -- ...` command that re-installs this node.
+/// A shell command that runs install.sh with these arguments.
+pub fn installer(args: &str) -> String {
+    let url = crate::hub::INSTALL_SH;
+    format!(
+        "{{ command -v curl >/dev/null && curl -fsSL {url} || wget -qO- {url}; }} | sh -s -- {args}"
+    )
+}
+
+/// Build the command that re-installs this node.
 /// `--auto-update` is always appended so the setting survives the reinstall.
 #[cfg(unix)]
 fn unix_update_cmd(r: &LinkConfig) -> String {
-    let url = crate::hub::INSTALL_SH;
     if r.managed {
-        return format!("curl -fsSL {url} | sh -s -- --upgrade");
+        return installer("--upgrade");
     }
-    let mut cmd = format!(
-        "curl -fsSL {url} | sh -s -- --hub {}",
-        sh_single_quote(&r.hub)
-    );
+    let mut cmd = installer(&format!("--hub {}", sh_single_quote(&r.hub)));
     if let Some(t) = &r.token {
         cmd.push_str(&format!(" --token {}", sh_single_quote(t)));
     }
@@ -622,11 +630,19 @@ fn default_key_file() -> String {
 
 /// Connect to the hub, wrapping in TLS if a connector is configured. Also
 /// returns the fingerprint of the certificate it showed.
-async fn dial_conn(addr: &str, connector: &Option<TlsConnector>) -> Result<(Conn, Option<String>)> {
+async fn dial_conn(
+    addr: &str,
+    connector: &Option<TlsConnector>,
+) -> Result<(Conn, Option<String>, Way)> {
     let (host, port) = split_host_port(addr)?;
     let tcp = egress::connect(host, port)
         .await
         .with_context(|| format!("connect {addr}"))?;
+    notice_silence(&tcp);
+    let way = Way {
+        from: tcp.local_addr()?,
+        to: tcp.peer_addr()?,
+    };
     match connector {
         Some(c) => {
             // "warren" is a 'static str, so this ServerName is 'static. The
@@ -634,10 +650,30 @@ async fn dial_conn(addr: &str, connector: &Option<TlsConnector>) -> Result<(Conn
             let domain = ServerName::try_from("warren").map_err(|_| anyhow!("bad servername"))?;
             let tls = c.connect(domain, tcp).await?;
             let fingerprint = tls::peer_fingerprint(&tls);
-            Ok((Conn::ClientTls(tls), fingerprint))
+            Ok((Conn::ClientTls(tls), fingerprint, way))
         }
-        None => Ok((Conn::Plain(tcp), None)),
+        None => Ok((Conn::Plain(tcp), None, way)),
     }
+}
+
+/// The addresses a connection to the hub runs between.
+#[derive(Clone, Copy)]
+struct Way {
+    from: SocketAddr,
+    to: SocketAddr,
+}
+
+/// Have the system check on a silent connection, and give up on one that doesn't
+/// answer within half a minute.
+fn notice_silence(tcp: &TcpStream) {
+    let socket = socket2::SockRef::from(tcp);
+    let keepalive = socket2::TcpKeepalive::new()
+        .with_time(Duration::from_secs(15))
+        .with_interval(Duration::from_secs(5))
+        .with_retries(3);
+    let _ = socket.set_tcp_keepalive(&keepalive);
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    let _ = socket.set_tcp_user_timeout(Some(Duration::from_secs(30)));
 }
 
 /// Split `host:port`, taking the brackets off an IPv6 host.
@@ -659,6 +695,7 @@ enum Greeted {
         opener: mux::Opener,
         ctrl: mux::MuxStream,
         driver: mux::DriverHandle,
+        way: Way,
     },
     /// The hub only speaks an older protocol.
     TooNew,
@@ -704,19 +741,25 @@ impl Agent {
         shutdown: watch::Receiver<bool>,
     ) -> LinkEnd {
         let mut version = PROTOCOL_VERSION;
+        let mut stop = shutdown.clone();
         loop {
-            match self.greet(config, events, version).await {
+            let greeted = tokio::select! {
+                greeted = self.greet(config, events, version) => greeted,
+                Ok(_) = stop.wait_for(|stop| *stop) => return LinkEnd::Closed,
+            };
+            match greeted {
                 Ok(Greeted::Welcome {
                     opener,
                     ctrl,
                     driver,
+                    way,
                 }) => {
                     // An older hub reads the device's group off the token every time.
                     if version > SHARE_ONLY_VERSION {
                         events.welcomed();
                     }
                     return match self
-                        .serve(config, version, opener, ctrl, driver, shutdown)
+                        .serve(config, version, (opener, ctrl, driver), way, shutdown)
                         .await
                     {
                         Ok(()) => LinkEnd::Closed,
@@ -747,7 +790,7 @@ impl Agent {
         // Whole handshake is bounded by CONNECT_TIMEOUT so a transport-up but
         // enroll-stalled hub cannot wedge us forever; a timeout returns Err and
         // the caller backs off and retries.
-        let (conn, fingerprint) =
+        let (conn, fingerprint, way) =
             tokio::time::timeout(CONNECT_TIMEOUT, dial_conn(&config.hub, &connector))
                 .await
                 .map_err(|_| anyhow!("connect to hub timed out"))??;
@@ -800,6 +843,7 @@ impl Agent {
                     opener,
                     ctrl,
                     driver,
+                    way,
                 }
             }
             HelloReply::Pending { code } => {
@@ -837,9 +881,8 @@ impl Agent {
         &self,
         config: &LinkConfig,
         version: u16,
-        opener: mux::Opener,
-        ctrl: mux::MuxStream,
-        _driver: mux::DriverHandle,
+        (opener, ctrl, _driver): (mux::Opener, mux::MuxStream, mux::DriverHandle),
+        way: Way,
         mut shutdown_rx: watch::Receiver<bool>,
     ) -> Result<()> {
         let modern = version >= warren_proto::CLIENT_MIN_VERSION;
@@ -879,6 +922,8 @@ impl Agent {
             }
         });
 
+        let moved = egress::moved(way.from, way.to);
+        tokio::pin!(moved);
         let res: Result<()> = (async {
         'read: loop {
             // Already draining: stop taking new dials, let the loop exit cleanly.
@@ -887,6 +932,9 @@ impl Agent {
             }
             tokio::select! {
                 _ = shutdown_rx.changed() => break 'read Ok(()),
+                () = &mut moved => {
+                    break 'read Err(anyhow!("this computer moved to another network"));
+                }
                 read = tokio::time::timeout(mux::LINK_READ_TIMEOUT, read_msg(&mut rd)) => match read {
                     Ok(Ok(msg)) => match msg {
                         HubToNode::Ping { nonce } => {

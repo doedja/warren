@@ -35,6 +35,9 @@ percent-encoding = "2"
 webpki-roots = "1"
 # Node identity: ed25519 keypair, signed enrollment.
 ed25519-dalek = "3"
+# Keepalives, and pinning sockets to the physical network. In the tree through
+# tokio anyway.
+socket2 = { version = "0.6", features = ["all"] }
 
 # Persistence + admin surface.
 rusqlite = { version = "0.43", features = ["bundled"] }
@@ -52,10 +55,6 @@ smoltcp = { version = "0.14", default-features = false, features = ["std", "medi
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
-# Pinning sockets to the physical network. Already in the tree through tokio.
-[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
-socket2 = { version = "0.6", features = ["all"] }
-
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = [
   "Win32_Foundation",
@@ -63,6 +62,7 @@ windows-sys = { version = "0.61", features = [
   "Win32_NetworkManagement_Ndis",
   "Win32_Networking_WinSock",
   "Win32_Security",
+  "Win32_Security_Authorization",
   "Win32_System_LibraryLoader",
   "Win32_System_Threading",
   "Win32_UI_Shell",

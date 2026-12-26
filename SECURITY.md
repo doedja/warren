@@ -45,6 +45,13 @@ judging severity:
 - **On the device.** The local proxy on `localhost:1080` has no password: any
   program or user on that computer can use it. The control socket is open to root
   and to the user who set warren up.
+- **Behind the device.** A computer that forwards traffic for others, such as a
+  router or one running containers or virtual machines, lets them use its network
+  interface too: they can reach your devices by address, and their traffic takes
+  the exit. Keep them off with your firewall if you don't want that.
+- **Exits.** While a computer uses an exit, nothing else than warren's own link to
+  the hub is meant to leave directly, except to the network it is on. The time
+  between the computer's start and warren's is not covered.
 - **The proxy.** Client access is a username and password. Someone who has them
   can go anywhere the exits can, which includes the exits' local networks, and any
   device by its name or address (`NAME.warren`), except those with `--shields-up`.

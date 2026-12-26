@@ -34,7 +34,7 @@ use warren_proto::{Exit, UdpDatagram};
 
 use crate::egress::{self, Bypass};
 use crate::ipc::Interface;
-use crate::link::{Link, LinkState};
+use crate::link::LinkState;
 use crate::peers::{ip_addr, RESOLVER};
 use crate::router::{Router, Stream};
 use crate::wire::{read_msg, write_msg};
@@ -64,6 +64,9 @@ const UDP_REFUSED: Duration = Duration::from_secs(10);
 const UPKEEP: Duration = Duration::from_secs(5);
 /// Ask the hub this often whether this device may still use the network.
 const MEMBERSHIP: Duration = Duration::from_secs(60);
+/// How long to wait before trying again after trouble with the interface.
+const FIRST_RETRY: Duration = Duration::from_secs(1);
+const LAST_RETRY: Duration = Duration::from_secs(30);
 
 /// Get ready for an interface, before anything connects. Says why there can't be
 /// one.
@@ -80,15 +83,28 @@ fn bypass(exit: bool) {
     egress::set_bypass(Some(Bypass { exit, interface }));
 }
 
-/// Run the interface for as long as this device is on a network. Reports how it
-/// goes through `state`. Needs [`prepare`].
-pub async fn run(router: Router, state: Arc<watch::Sender<Interface>>) {
-    let mut link = router.link.watch();
-    loop {
-        let Some(ip) = usable_address(&router.link, &mut link).await else {
-            return;
-        };
-        let reason = match serve(&router, ip, &state).await {
+/// Undo what the interface changed about this computer, for when the process that
+/// did it is gone or about to be. Without rights there is nothing to undo.
+pub fn clean_up() {
+    if crate::service::is_admin() {
+        system::clean_up();
+    }
+}
+
+/// Run the interface for as long as this device is on a network. While all traffic
+/// is to go through an exit it stays up without the hub too, so that traffic stops
+/// instead of going around the exit. Reports how it goes through `state`, and hands
+/// out this device's address to `remember` for that. Needs [`prepare`].
+pub async fn run(
+    router: Router,
+    state: Arc<watch::Sender<Interface>>,
+    remember: impl Fn(Ipv4Addr),
+) {
+    let mut wait = FIRST_RETRY;
+    while let Some(ip) = usable_address(&router).await {
+        remember(ip);
+        let began = Instant::now();
+        let reason = match serve(&router, ip, &state, &remember).await {
             Ok(()) => {
                 state.send_replace(Interface::Off);
                 continue;
@@ -97,25 +113,39 @@ pub async fn run(router: Router, state: Arc<watch::Sender<Interface>>) {
         };
         tracing::warn!(%reason, "network interface");
         state.send_replace(Interface::Unavailable { reason });
-        sleep(Duration::from_secs(30)).await;
+        // Something that passes shouldn't leave traffic without its exit for long.
+        if began.elapsed() > LAST_RETRY {
+            wait = FIRST_RETRY;
+        }
+        sleep(wait).await;
+        wait = (wait * 2).min(LAST_RETRY);
     }
 }
 
-/// Wait until this device is online with an address and allowed to use it.
-async fn usable_address(link: &Link, state: &mut watch::Receiver<LinkState>) -> Option<Ipv4Addr> {
+/// Wait until this device is online with an address and allowed to use it, or
+/// has to keep traffic from going around its exit.
+async fn usable_address(router: &Router) -> Option<Ipv4Addr> {
+    let mut link = router.link.watch();
+    let mut settings = router.settings();
     loop {
-        state
-            .wait_for(|state| *state == LinkState::Online)
-            .await
-            .ok()?;
-        if let Ok(network) = link.peers().await {
-            if let Some(ip) = network.me.ip.filter(|_| network.me.access) {
-                return Some(ip);
+        let held = settings.borrow_and_update().exit_address();
+        if held.is_some() {
+            return held;
+        }
+        if *link.borrow_and_update() == LinkState::Online {
+            if let Ok(network) = router.link.peers().await {
+                if let Some(ip) = network.me.ip.filter(|_| network.me.access) {
+                    return Some(ip);
+                }
             }
         }
         // Not allowed (yet), or an older hub: someone may change either. Or the
         // connection was just ending, and the next one can come any moment.
-        let _ = timeout(Duration::from_secs(15), state.changed()).await;
+        tokio::select! {
+            changed = link.changed() => changed.ok()?,
+            changed = settings.changed() => changed.ok()?,
+            () = sleep(Duration::from_secs(15)) => {}
+        }
     }
 }
 
@@ -130,7 +160,12 @@ impl Drop for Restore {
 }
 
 /// Bring the interface up and carry its traffic until `warren down`.
-async fn serve(router: &Router, ip: Ipv4Addr, state: &watch::Sender<Interface>) -> Result<()> {
+async fn serve(
+    router: &Router,
+    ip: Ipv4Addr,
+    state: &watch::Sender<Interface>,
+    remember: &impl Fn(Ipv4Addr),
+) -> Result<()> {
     let (system, device) = System::start(ip)?;
     let mut system = Restore(system);
     egress::set_resolvers(Some(system::resolvers));
@@ -160,7 +195,7 @@ async fn serve(router: &Router, ip: Ipv4Addr, state: &watch::Sender<Interface>) 
                     None => break,
                 }
             }
-            flush(&engine, &device).await?;
+            flush(&engine, &device).await;
         }
     };
     let write = async {
@@ -168,11 +203,11 @@ async fn serve(router: &Router, ip: Ipv4Addr, state: &watch::Sender<Interface>) 
             tokio::select! {
                 () = engine.tcp.ready() => {}
                 packet = outgoing.recv() => match packet {
-                    Some(packet) => device.send(&packet).await?,
+                    Some(packet) => give(&device, &packet).await,
                     None => return Ok(()),
                 },
             }
-            flush(&engine, &device).await?;
+            flush(&engine, &device).await;
         }
     };
     let steer = async {
@@ -192,7 +227,12 @@ async fn serve(router: &Router, ip: Ipv4Addr, state: &watch::Sender<Interface>) 
             if *link.borrow_and_update() == LinkState::Online && news {
                 checked = Instant::now();
                 if let Ok(network) = router.link.peers().await {
-                    if network.me.ip != Some(ip) || !network.me.access {
+                    let me = &network.me;
+                    if let Some(new) = me.ip.filter(|new| *new != ip) {
+                        remember(new);
+                        return Ok(());
+                    }
+                    if !exit && !(me.access && me.ip.is_some()) {
                         return Ok(());
                     }
                 }
@@ -216,15 +256,23 @@ async fn serve(router: &Router, ip: Ipv4Addr, state: &watch::Sender<Interface>) 
 }
 
 /// Send the packets TCP has ready.
-async fn flush(engine: &Engine, device: &system::Device) -> std::io::Result<()> {
+async fn flush(engine: &Engine, device: &system::Device) {
     loop {
         let packets = engine.tcp.poll();
         if packets.is_empty() {
-            return Ok(());
+            return;
         }
         for packet in packets {
-            device.send(&packet).await?;
+            give(device, &packet).await;
         }
+    }
+}
+
+/// Hand a packet to the system. One it doesn't take is lost, as on any network.
+/// (If the interface is gone, reading from it says so.)
+async fn give(device: &system::Device, packet: &[u8]) {
+    if let Err(error) = device.send(packet).await {
+        tracing::debug!(%error, "lost a packet");
     }
 }
 

@@ -63,11 +63,11 @@ arch="$(uname -m)"
 mode=node
 case "${1:-}" in
   up) mode=up; shift ;;
+  hub) mode=hub; shift ;;
+  --hub) if [ "$#" -eq 1 ]; then mode=hub; shift; fi ;;
   --upgrade) mode=upgrade; shift ;;
 esac
-if [ "${1:-}" = "hub" ] || { [ "${1:-}" = "--hub" ] && [ "$#" -eq 1 ]; }; then
-  mode=hub
-  shift
+if [ "$mode" = hub ]; then
   if ! command -v systemctl >/dev/null 2>&1; then
     echo "warren: the hub installer needs systemd. Run 'warren hub' yourself instead." >&2
     exit 1
@@ -330,7 +330,8 @@ put_bin() {
 if [ "$mode" = upgrade ]; then
   # Wherever it is now, which may be more than one place.
   dest=""
-  for old in /usr/local/bin/warren "$HOME/.local/bin/warren" "$(command -v warren || true)"; do
+  for old in /usr/local/bin/warren /Library/PrivilegedHelperTools/warren \
+    "$HOME/.local/bin/warren" "$(command -v warren || true)"; do
     if [ -n "$old" ] && [ -f "$old" ] && [ "$old" != "$dest" ]; then
       dest="$old"
       if [ -w "$(dirname "$old")" ]; then put_bin "$old"; else put_bin "$old" "$sudo"; fi
