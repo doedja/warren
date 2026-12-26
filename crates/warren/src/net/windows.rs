@@ -22,7 +22,7 @@ use windows_sys::Win32::NetworkManagement::IpHelper::{
     MIB_IPFORWARD_TABLE2, MIB_IPINTERFACE_ROW,
 };
 use windows_sys::Win32::Networking::WinSock::{
-    AF_INET, AF_INET6, AF_UNSPEC, SOCKADDR, SOCKADDR_IN, SOCKADDR_IN6,
+    ADDRESS_FAMILY, AF_INET, AF_INET6, AF_UNSPEC, SOCKADDR, SOCKADDR_IN, SOCKADDR_IN6,
 };
 use windows_sys::Win32::System::LibraryLoader::{
     GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32,
@@ -378,13 +378,17 @@ fn run(command: &str, args: &[&str]) -> Result<()> {
 }
 
 /// The interface behind the default route. Ours is never that: its routes are
-/// halves.
+/// halves. Some networks have only IPv6.
 pub fn physical_interface() -> Option<u32> {
+    default_interface(AF_INET).or_else(|| default_interface(AF_INET6))
+}
+
+fn default_interface(family: ADDRESS_FAMILY) -> Option<u32> {
     let mut table: *mut MIB_IPFORWARD_TABLE2 = std::ptr::null_mut();
     // SAFETY: the table is only read after the call succeeded, within its stated
     // length, and freed once.
     unsafe {
-        if GetIpForwardTable2(AF_INET, &mut table) != 0 {
+        if GetIpForwardTable2(family, &mut table) != 0 {
             return None;
         }
         let rows = std::slice::from_raw_parts(
@@ -401,7 +405,7 @@ pub fn physical_interface() -> Option<u32> {
             .min_by_key(|row| {
                 // What Windows compares: the route's metric plus its interface's.
                 let mut interface: MIB_IPINTERFACE_ROW = std::mem::zeroed();
-                interface.Family = AF_INET;
+                interface.Family = family;
                 interface.InterfaceIndex = row.InterfaceIndex;
                 match GetIpInterfaceEntry(&mut interface) {
                     0 => u64::from(row.Metric) + u64::from(interface.Metric),
