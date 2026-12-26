@@ -31,6 +31,9 @@ jobs:
       - name: Test the network interface
         timeout-minutes: 5
         run: cargo test --config "target.'cfg(unix)'.runner='sudo -E'" --test service -- --ignored
+      - name: Set up a device the way people do
+        timeout-minutes: 3
+        run: .github/try-it.sh
 
   # macOS and Windows have their own code for services, the network interface and
   # the control socket, so check those on the real thing.
@@ -61,8 +64,19 @@ jobs:
         if: runner.os == 'Windows'
         timeout-minutes: 5
         run: |
-          .github/get-wintun.ps1 target/debug/deps
-          cargo test --test service -- --ignored
+          $built = cargo test --test service --no-run --message-format=json | ConvertFrom-Json
+          $test = ($built | Where-Object executable | Select-Object -Last 1).executable
+          .github/get-wintun.ps1 (Split-Path $test)
+          & $test --ignored
+      - name: Build
+        run: cargo build
+      - name: Fetch the network driver
+        if: runner.os == 'Windows'
+        run: .github/get-wintun.ps1 target/debug
+      - name: Set up a device the way people do
+        timeout-minutes: 3
+        shell: bash
+        run: .github/try-it.sh
 
   # Enforce the declared MSRV (rust-version in Cargo.toml). A build with the
   # exact pinned toolchain fails the job if a dependency or new syntax pushes the

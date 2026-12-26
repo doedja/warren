@@ -1128,33 +1128,15 @@ impl Hub {
     ) -> Result<BoxExitIo, String> {
         match &exit.dialer {
             ExitDialer::Node { tx, .. } => {
-                let conn_id = self.next_conn_id();
-                let nonce = rand::random::<u64>();
-                let (otx, orx) = oneshot::channel::<DialOutcome>();
-                self.insert_pending(conn_id, nonce, otx).await;
-                if tx
-                    .send(HubToNode::Dial {
-                        conn_id,
-                        nonce,
-                        host: host.to_string(),
-                        port,
-                    })
-                    .is_err()
-                {
-                    self.take_pending(conn_id).await;
-                    return Err("dial send failed".to_string());
-                }
-                match timeout(node_timeout, orx).await {
-                    Ok(Ok(Ok(stream))) => Ok(Box::new(stream)),
-                    outcome => {
-                        self.take_pending(conn_id).await;
-                        Err(match outcome {
-                            Ok(Ok(Err(reason))) => reason,
-                            Ok(Err(_)) => "node link lost during dial".to_string(),
-                            _ => "dial timed out".to_string(),
-                        })
-                    }
-                }
+                let dial = |conn_id, nonce| HubToNode::Dial {
+                    conn_id,
+                    nonce,
+                    host: host.to_string(),
+                    port,
+                };
+                self.ask_device(tx, dial, node_timeout)
+                    .await
+                    .map(|stream| Box::new(stream) as BoxExitIo)
             }
             ExitDialer::Upstream(spec) => {
                 upstream::dial(spec, host, port, node_timeout.min(Duration::from_secs(10)))
@@ -1163,6 +1145,36 @@ impl Hub {
                     .map_err(|error| error.to_string())
             }
         }
+    }
+
+    /// Have a device open a data stream back to us. Fails with the device's own
+    /// reason, or as soon as its link ends.
+    async fn ask_device(
+        &self,
+        tx: &mpsc::UnboundedSender<HubToNode>,
+        request: impl FnOnce(u64, u64) -> HubToNode,
+        wait: Duration,
+    ) -> Result<MuxStream, String> {
+        let conn_id = self.next_conn_id();
+        let nonce = rand::random::<u64>();
+        let (otx, orx) = oneshot::channel::<DialOutcome>();
+        self.insert_pending(conn_id, nonce, otx).await;
+        let sent = tx.send(request(conn_id, nonce));
+        let outcome = tokio::select! {
+            // An answer that made it before the link ended still counts.
+            biased;
+            outcome = timeout(wait, orx) => match outcome {
+                Ok(Ok(outcome)) => return outcome,
+                Ok(Err(_)) => "the device went offline",
+                Err(_) => "dial timed out",
+            },
+            () = tx.closed() => match sent {
+                Ok(()) => "the device went offline",
+                Err(_) => "dial send failed",
+            },
+        };
+        self.take_pending(conn_id).await;
+        Err(outcome.to_string())
     }
 
     /// Dial `host:port` through the best of `exits`, failing over to the next
@@ -1247,29 +1259,13 @@ impl Hub {
         };
         let slot = mux::InFlightGuard::try_new(exit.in_flight.clone(), cap)
             .ok_or_else(|| format!("{} is busy", exit.name))?;
-        // Same conn_id/nonce handshake as a dial.
-        let conn_id = self.next_conn_id();
-        let nonce = rand::random::<u64>();
-        let (otx, orx) = oneshot::channel::<DialOutcome>();
-        self.insert_pending(conn_id, nonce, otx).await;
-        if tx.send(HubToNode::UdpOpen { conn_id, nonce }).is_err() {
-            self.take_pending(conn_id).await;
-            return Err(format!("{} went offline", exit.name));
-        }
-        match timeout(Duration::from_secs(15), orx).await {
-            Ok(Ok(Ok(stream))) => Ok(Connected {
-                stream,
-                exit,
-                _slot: slot,
-            }),
-            outcome => {
-                self.take_pending(conn_id).await;
-                Err(match outcome {
-                    Ok(Ok(Err(reason))) => reason,
-                    _ => format!("{} did not answer", exit.name),
-                })
-            }
-        }
+        let open = |conn_id, nonce| HubToNode::UdpOpen { conn_id, nonce };
+        let stream = self.ask_device(tx, open, Duration::from_secs(15)).await?;
+        Ok(Connected {
+            stream,
+            exit,
+            _slot: slot,
+        })
     }
 
     /// Look up the sticky exit name for a session key if it is still within TTL.

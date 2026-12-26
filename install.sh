@@ -1,13 +1,14 @@
 #!/bin/sh
 # warren installer.
 #   curl -fsSL https://raw.githubusercontent.com/doedja/warren/main/install.sh | sh
-#   ... | sh -s -- hub [HUB FLAGS]                 install + start a hub (systemd)
-#   ... | sh -s -- --join CODE [--name NAME]       install + start a node
-#   ... | sh -s -- --hub HOST:7000 --token TOKEN [--tls --hub-fingerprint FP]
-#                                                  node, older style (auto-update uses it)
+#   ... | sh -s -- hub [HUB FLAGS]        install and start a hub (systemd)
+#   ... | sh -s -- up HUB [UP FLAGS]      install, and put this device on a network;
+#                                         HUB is an address or a join code
+#   ... | sh -s -- --upgrade              get the latest version, restart what runs
 #   ... | sh -s -- --uninstall | --uninstall-hub
-# With node args, it installs the binary and registers a boot service. Without
-# args, it just installs the binary and prints the next step.
+# Without args, it just installs the binary and prints the next step. Devices set
+# up before 0.6 update themselves with the flags they were installed with
+# (--join CODE, or --hub HOST:7000 --token TOKEN ...), so those keep working.
 set -e
 
 REPO="doedja/warren"
@@ -25,7 +26,7 @@ fi
 # Clean uninstall: stop the service, remove the key, remove the binary.
 if [ "$1" = "--uninstall" ] || [ "$1" = "uninstall" ]; then
   if command -v warren >/dev/null 2>&1; then
-    warren node uninstall || true
+    $sudo "$(command -v warren)" uninstall || true
   else
     echo "warren: binary not on PATH; nothing to run. Remove it manually if present." >&2
   fi
@@ -55,6 +56,10 @@ arch="$(uname -m)"
 # accepted too. `--hub HOST:PORT` is the node installer's flag, and it is what
 # every auto-updating node re-runs from main, so it must keep meaning "node".
 mode=node
+case "${1:-}" in
+  up) mode=up; shift ;;
+  --upgrade) mode=upgrade; shift ;;
+esac
 if [ "${1:-}" = "hub" ] || { [ "${1:-}" = "--hub" ] && [ "$#" -eq 1 ]; }; then
   mode=hub
   shift
@@ -99,22 +104,23 @@ fallback() {
   exit 1
 }
 
-# Android/Termux node setup: automate the wake-lock + boot-restart + battery
-# prompt that otherwise have to be done by hand. $dest is the installed binary.
+# Android/Termux setup: automate the wake-lock + boot-restart + battery prompt
+# that otherwise have to be done by hand. $dest is the installed binary, the
+# arguments are the warren command to keep running.
 setup_termux() {
   # CPU wake lock so Doze does not suspend the node (needs the termux-api pkg +
   # the Termux:API app). Best-effort; harmless if unavailable.
   pkg install -y termux-api >/dev/null 2>&1 || true
   termux-wake-lock >/dev/null 2>&1 || true
 
-  # Boot script: re-acquire the lock and start the node on device boot. Runs only
+  # Boot script: re-acquire the lock and start warren on device boot. Runs only
   # once the Termux:Boot app is installed (one F-Droid install, opened once).
   bootdir="$HOME/.termux/boot"
   mkdir -p "$bootdir"
   {
     echo "#!$PREFIX/bin/sh"
     echo "termux-wake-lock 2>/dev/null || true"
-    printf 'exec "%s" node run' "$dest"
+    printf 'exec "%s"' "$dest"
     # Single-quote each arg ('\'' for embedded quotes): inside double quotes a
     # token containing `$` or backquote would expand/corrupt at boot time.
     for a in "$@"; do printf " '%s'" "$(printf '%s' "$a" | sed "s/'/'\\\\''/g")"; done
@@ -127,12 +133,39 @@ setup_termux() {
     -d package:com.termux >/dev/null 2>&1 || true
 
   echo "" >&2
-  echo "Termux node set up. Two one-time taps so it survives sleep + reboot:" >&2
+  echo "warren is set up. Two one-time taps so it survives sleep and reboot:" >&2
   echo "  1. Install Termux:Boot and Termux:API from F-Droid, open each once." >&2
   echo "  2. Accept the battery-optimization dialog that just opened." >&2
-  echo "Starting the node now (logs: ~/warren-node.log)..." >&2
-  nohup "$dest" node run "$@" >"$HOME/warren-node.log" 2>&1 &
-  echo "warren: node running in the background (pid $!)." >&2
+  # One that runs already would hold on to this device's name.
+  pkill -x warren >/dev/null 2>&1 || true
+  nohup "$dest" "$@" >"$HOME/warren.log" 2>&1 &
+  echo "warren: running in the background (log: ~/warren.log)." >&2
+}
+
+# Restart every warren service this machine has, on the new binary. The device's
+# own comes last: it may be the one that started this update.
+restart_services() {
+  if command -v systemctl >/dev/null 2>&1; then
+    for s in warren-hub warren-node warren; do
+      if [ -f "/etc/systemd/system/$s.service" ]; then
+        $sudo systemctl restart "$s"
+        echo "warren: restarted $s" >&2
+      fi
+    done
+  elif [ "$os" = Darwin ]; then
+    agent="$HOME/Library/LaunchAgents/com.warren.node.plist"
+    if [ -f "$agent" ]; then
+      launchctl kickstart -k "gui/$(id -u)/com.warren.node" || true
+    fi
+    if [ -f /Library/LaunchDaemons/com.warren.device.plist ]; then
+      $sudo launchctl kickstart -k system/com.warren.device
+      echo "warren: restarted" >&2
+    fi
+  elif [ "$termux" = 1 ] && [ -x "$HOME/.termux/boot/start-warren.sh" ]; then
+    pkill -x warren >/dev/null 2>&1 || true
+    nohup "$HOME/.termux/boot/start-warren.sh" >"$HOME/warren.log" 2>&1 &
+    echo "warren: restarted" >&2
+  fi
 }
 
 # Hub service: one systemd unit, state (DB + TLS cert) in /var/lib/warren.
@@ -266,7 +299,7 @@ fi
 chmod +x "$bin"
 
 
-# If a node service is already running, stop it first so its binary can be
+# If an older node service is already running, stop it first so its binary can be
 # replaced (a running executable cannot be overwritten: ETXTBSY on Linux). It
 # is restarted below by `node install`.
 if [ "$mode" = node ] && [ "$#" -gt 0 ]; then
@@ -289,8 +322,24 @@ put_bin() {
 
 # Install to /usr/local/bin when root or it is writable; otherwise to
 # ~/.local/bin (no sudo prompt for a plain binary install).
-if [ "$mode" = hub ]; then
-  # The hub runs as a root service, so its binary must not be user-writable.
+if [ "$mode" = upgrade ]; then
+  # Wherever it is now, which may be more than one place.
+  dest=""
+  for old in /usr/local/bin/warren "$HOME/.local/bin/warren" "$(command -v warren || true)"; do
+    if [ -n "$old" ] && [ -f "$old" ] && [ "$old" != "$dest" ]; then
+      dest="$old"
+      if [ -w "$(dirname "$old")" ]; then put_bin "$old"; else put_bin "$old" "$sudo"; fi
+      echo "warren: updated $old to $tag" >&2
+    fi
+  done
+  if [ -z "$dest" ]; then
+    echo "warren: nothing to upgrade; warren isn't installed here." >&2
+    exit 1
+  fi
+  restart_services
+  exit 0
+elif [ "$mode" = hub ] || { [ "$mode" = up ] && [ "$termux" = 0 ] && { [ "$(id -u)" = 0 ] || [ -n "$sudo" ]; }; }; then
+  # These run as root services, so the binary must not be user-writable.
   dest="/usr/local/bin/warren"
   $sudo mkdir -p /usr/local/bin
   put_bin "$dest" "$sudo"
@@ -307,9 +356,17 @@ echo "warren: installed at $dest" >&2
 
 if [ "$mode" = hub ]; then
   install_hub
-elif [ "$#" -gt 0 ] && [ "$termux" = 1 ]; then
+elif [ "$mode" = up ] && [ "$termux" = 1 ]; then
   # Android: no systemd/launchd; wire up wake-lock + boot-restart + start now.
-  setup_termux "$@"
+  setup_termux up --foreground "$@"
+  # Show how joining goes, which may include a code to approve.
+  sleep 4
+  cat "$HOME/warren.log" >&2
+elif [ "$mode" = up ]; then
+  # Installs the service as it needs to, then connects.
+  "$dest" up "$@"
+elif [ "$#" -gt 0 ] && [ "$termux" = 1 ]; then
+  setup_termux node run "$@"
 elif [ "$#" -gt 0 ]; then
   # Register a boot service with the passed args.
   echo "warren: installing node service..." >&2
@@ -329,8 +386,8 @@ elif [ "$#" -gt 0 ]; then
 else
   echo "" >&2
   echo "Next:" >&2
-  echo "  hub:  curl -fsSL https://raw.githubusercontent.com/$REPO/main/install.sh | sh -s -- hub" >&2
-  echo "  node: warren node run --join CODE      # CODE from the hub's banner or dashboard" >&2
+  echo "  warren up HUB      put this device on a network (HUB: its address or a join code)" >&2
+  echo "  warren hub         run a hub here; to keep it running, use this script with: hub" >&2
 fi
 }
 
