@@ -270,15 +270,12 @@ fn admin_token_can_be_overridden() {
     let output1 = startup(&dir, None, Some("hub.example.com:7000"));
     let _token1 = extract_admin_token(&output1);
 
-    // Second start with explicit override (must provide both listen and token)
+    // Second start with explicit override
     let output2 = startup_with(
         &dir,
         None,
         Some("hub.example.com:7000"),
-        &[
-            ("WARREN_ADMIN_LISTEN", "127.0.0.1:9000"),
-            ("WARREN_ADMIN_TOKEN", "my-override-token"),
-        ],
+        &[("WARREN_ADMIN_TOKEN", "my-override-token")],
     );
     let token2 = extract_admin_token(&output2);
 
@@ -287,6 +284,8 @@ fn admin_token_can_be_overridden() {
         token2, "my-override-token",
         "admin token should be overridden"
     );
+    let output3 = startup(&dir, None, Some("hub.example.com:7000"));
+    assert_eq!(extract_admin_token(&output3), "my-override-token");
 }
 
 #[test]
