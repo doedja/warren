@@ -20,6 +20,8 @@ pub const NXDOMAIN: u8 = 3;
 const HEADER: usize = 12;
 /// Per resolver; a lost packet gets one retry.
 const LOOKUP_TIMEOUT: Duration = Duration::from_secs(2);
+/// How long IPv6 addresses may take once there are IPv4 ones.
+const LATECOMERS: Duration = Duration::from_millis(300);
 
 /// The first question of a query.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -100,7 +102,7 @@ pub fn reply(query: &[u8], question: &Question, rcode: u8, ips: &[Ipv4Addr], ttl
     out
 }
 
-fn query(id: u16, name: &str) -> Option<Vec<u8>> {
+fn query(id: u16, name: &str, qtype: u16) -> Option<Vec<u8>> {
     let mut out = Vec::with_capacity(HEADER + name.len() + 6);
     out.extend_from_slice(&id.to_be_bytes());
     out.extend_from_slice(&[0x01, 0, 0, 1, 0, 0, 0, 0, 0, 0]); // recursion desired, one question
@@ -112,13 +114,13 @@ fn query(id: u16, name: &str) -> Option<Vec<u8>> {
         out.extend_from_slice(label.as_bytes());
     }
     out.push(0);
-    out.extend_from_slice(&TYPE_A.to_be_bytes());
+    out.extend_from_slice(&qtype.to_be_bytes());
     out.extend_from_slice(&CLASS_IN.to_be_bytes());
     Some(out)
 }
 
-/// IPv4 addresses in a response to our query `id`. None if it isn't one.
-fn addresses(msg: &[u8], id: u16) -> Option<Vec<Ipv4Addr>> {
+/// The addresses in a response to our query `id`. None if it isn't one.
+fn addresses(msg: &[u8], id: u16) -> Option<Vec<IpAddr>> {
     if u16_at(msg, 0)? != id || msg.get(2)? & 0x80 == 0 {
         return None;
     }
@@ -134,16 +136,34 @@ fn addresses(msg: &[u8], id: u16) -> Option<Vec<Ipv4Addr>> {
         let data = msg.get(at + 10..at + 10 + len)?;
         if let (TYPE_A, Ok(ip)) = (rtype, <[u8; 4]>::try_from(data)) {
             ips.push(ip.into());
+        } else if let (TYPE_AAAA, Ok(ip)) = (rtype, <[u8; 16]>::try_from(data)) {
+            ips.push(ip.into());
         }
         at += 10 + len;
     }
     Some(ips)
 }
 
-/// Look up a name with these resolvers, over the real network.
-pub async fn lookup(name: &str, resolvers: &[IpAddr]) -> io::Result<Vec<Ipv4Addr>> {
+/// Look up a name with these resolvers, over the real network. IPv4 addresses come
+/// first; there are networks where only the others work.
+pub async fn lookup(name: &str, resolvers: &[IpAddr]) -> io::Result<Vec<IpAddr>> {
+    let (host, ask) = (name.to_string(), resolvers.to_vec());
+    let v6 = tokio::spawn(async move { lookup_kind(&host, &ask, TYPE_AAAA).await });
+    let v4 = lookup_kind(name, resolvers, TYPE_A).await;
+    if let Ok(mut ips) = v4 {
+        if !ips.is_empty() {
+            if let Ok(Ok(Ok(more))) = timeout(LATECOMERS, v6).await {
+                ips.extend(more);
+            }
+            return Ok(ips);
+        }
+    }
+    v6.await.map_err(io::Error::other)?
+}
+
+async fn lookup_kind(name: &str, resolvers: &[IpAddr], qtype: u16) -> io::Result<Vec<IpAddr>> {
     let id = rand::random();
-    let query = query(id, name)
+    let query = query(id, name, qtype)
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, format!("bad name {name}")))?;
     let mut last = io::Error::new(io::ErrorKind::NotFound, "no resolver to ask");
     // Two rounds, so one lost packet doesn't fail the lookup.
@@ -184,17 +204,19 @@ pub async fn exchange(query: &[u8], resolver: SocketAddr) -> io::Result<Vec<u8>>
 
 #[cfg(test)]
 mod tests {
+    use std::net::Ipv6Addr;
+
     use super::*;
 
     #[test]
     fn query_and_reply_round_trip() {
-        let msg = query(7, "Home-PC.warren.").unwrap();
+        let msg = query(7, "Home-PC.warren.", TYPE_A).unwrap();
         let q = question(&msg).unwrap();
         assert_eq!(q.name, "home-pc.warren");
         assert_eq!(q.qtype, TYPE_A);
         let ip = Ipv4Addr::new(198, 19, 0, 2);
         let answer = reply(&msg, &q, NOERROR, &[ip], 60);
-        assert_eq!(addresses(&answer, 7), Some(vec![ip]));
+        assert_eq!(addresses(&answer, 7), Some(vec![ip.into()]));
         assert_eq!(addresses(&answer, 8), None);
         let none = reply(&msg, &q, NXDOMAIN, &[], 60);
         assert_eq!(none[3] & 0x0F, NXDOMAIN);
@@ -205,37 +227,55 @@ mod tests {
 
     #[test]
     fn half_a_query_is_no_question() {
-        let msg = query(7, "home-pc.warren").unwrap();
+        let msg = query(7, "home-pc.warren", TYPE_A).unwrap();
         for length in 0..msg.len() {
             assert_eq!(question(&msg[..length]), None, "{length}");
         }
     }
 
     #[test]
+    fn reads_ipv6_addresses() {
+        let msg = query(3, "hub.example", TYPE_AAAA).unwrap();
+        let q = question(&msg).unwrap();
+        assert_eq!(q.qtype, TYPE_AAAA);
+        let mut answer = reply(&msg, &q, NOERROR, &[], 60);
+        answer[7] = 1; // one answer
+        answer.extend_from_slice(&[0xC0, HEADER as u8, 0, 28, 0, 1, 0, 0, 0, 60, 0, 16]);
+        let ip: Ipv6Addr = "64:ff9b::203.0.113.80".parse().unwrap();
+        answer.extend_from_slice(&ip.octets());
+        assert_eq!(addresses(&answer, 3), Some(vec![ip.into()]));
+        // Cut short, it is no answer rather than a wrong one.
+        assert_eq!(addresses(&answer[..answer.len() - 1], 3), None);
+    }
+
+    #[test]
     fn skips_aliases_in_answers() {
-        let msg = query(1, "a.example").unwrap();
+        let msg = query(1, "a.example", TYPE_A).unwrap();
         let q = question(&msg).unwrap();
         let mut answer = reply(&msg, &q, NOERROR, &[], 60);
         answer[7] = 2; // two answers: a CNAME, then the address
         answer.extend_from_slice(&[0xC0, 12, 0, 5, 0, 1, 0, 0, 0, 9, 0, 4, 1, b'b', 0xC0, 12]);
         answer.extend_from_slice(&[0xC0, 12, 0, 1, 0, 1, 0, 0, 0, 9, 0, 4, 9, 9, 9, 9]);
-        assert_eq!(addresses(&answer, 1), Some(vec![Ipv4Addr::new(9, 9, 9, 9)]));
+        assert_eq!(
+            addresses(&answer, 1),
+            Some(vec![Ipv4Addr::new(9, 9, 9, 9).into()])
+        );
     }
 
     #[test]
     fn malformed_messages_are_refused() {
         assert_eq!(question(&[]), None);
         assert_eq!(question(&[0; 12]), None);
-        let mut looping = query(1, "x").unwrap();
+        let mut looping = query(1, "x", TYPE_A).unwrap();
         looping.truncate(HEADER);
         looping.extend_from_slice(&[0xC0, HEADER as u8, 0, 1, 0, 1]);
         assert_eq!(question(&looping), None);
-        let whole = query(1, "example.com").unwrap();
+        let whole = query(1, "example.com", TYPE_A).unwrap();
         for cut in 0..whole.len() - 2 {
             let _ = question(&whole[..cut]);
             let _ = addresses(&whole[..cut], 1);
         }
-        assert!(query(1, "a..b").is_none());
-        assert!(query(1, &"x".repeat(64)).is_none());
+        assert!(query(1, "a..b", TYPE_A).is_none());
+        assert!(query(1, &"x".repeat(64), TYPE_A).is_none());
     }
 }

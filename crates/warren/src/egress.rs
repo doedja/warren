@@ -175,10 +175,7 @@ pub async fn resolve(host: &str, port: u16) -> io::Result<Vec<SocketAddr>> {
     let addrs: Vec<SocketAddr> = if bypass().is_some_and(|b| b.exit) {
         let ips = match in_hosts_file(host) {
             Some(ip) => vec![ip],
-            None => {
-                let found = dns::lookup(host, &resolvers()).await?;
-                found.into_iter().map(IpAddr::from).collect()
-            }
+            None => dns::lookup(host, &resolvers()).await?,
         };
         ips.iter().map(|ip| SocketAddr::new(*ip, port)).collect()
     } else {
