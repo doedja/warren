@@ -37,7 +37,7 @@ use tokio_rustls::TlsAcceptor;
 
 use warren_proto::{
     DataHello, Greeting, Hello, HelloReply, HubToNode, NodeId, NodeToHub, UdpDatagram,
-    CLIENT_MIN_VERSION, SELF_HOST,
+    CLIENT_MIN_VERSION, DEVICE_DOMAIN, SELF_HOST,
 };
 
 use crate::conn::Conn;
@@ -1365,7 +1365,7 @@ impl Hub {
             .map(|n| {
                 let r = n.info.lock().unwrap().clone();
                 let (ok, total, last_error) = stats.get(&n.id.0).cloned().unwrap_or((0, 0, None));
-                let success_rate = success_pct(ok, total);
+                let success_rate = success_pct(ok.into(), total.into());
                 NodeInfo {
                     id: n.id.0.clone(),
                     name: n.name.clone(),
@@ -1400,8 +1400,8 @@ fn unix_now() -> i64 {
 
 /// Success rate as a percent, or None until at least one dial has been tried
 /// (avoids divide-by-zero and shows a dash in the dashboard for fresh nodes).
-fn success_pct(ok: u32, total: u32) -> Option<f64> {
-    (total > 0).then(|| (ok as f64 / total as f64) * 100.0)
+fn success_pct(ok: u64, total: u64) -> Option<f64> {
+    (total > 0).then_some((ok as f64 / total as f64) * 100.0)
 }
 
 /// Random lowercase-alnum token (32 chars).
@@ -3289,8 +3289,9 @@ struct PoolExit {
     endpoint: Option<String>,
     url: Option<String>,
     pubkey: Option<String>,
-    /// Devices: address on the network, e.g. 198.19.0.2.
+    /// Devices: address on the network, e.g. 198.19.0.2, and name there.
     address: Option<String>,
+    hostname: Option<String>,
     /// Devices: does it let others use its internet connection? Always true for
     /// external proxies.
     share: bool,
@@ -3568,6 +3569,8 @@ struct InfoJson {
     pending_count: usize,
     /// Whether node_addr/proxy_addr were auto-detected vs explicitly configured.
     addr_inferred: bool,
+    /// Join code without a token: a device using it waits for approval.
+    join_code: Option<String>,
 }
 
 fn proxy_address(hub: &Hub) -> Option<String> {
@@ -3613,7 +3616,7 @@ fn upstream_info(
         last_error: runtime.last_error.lock().unwrap().clone(),
         active: runtime.in_flight.load(Ordering::Relaxed),
         dials: total,
-        success_rate: (total > 0).then(|| ok as f64 * 100.0 / total as f64),
+        success_rate: success_pct(ok, total),
         bytes: runtime.bytes.load(Ordering::Relaxed),
         created: stored.created,
         url,
@@ -4037,7 +4040,7 @@ async fn api_pool(
             country: report.country,
             city: report.city,
             latency_ms: report.latency_ms,
-            success_rate: success_pct(ok, total),
+            success_rate: success_pct(ok.into(), total.into()),
             dials: total as u64,
             fails: effective_fails(
                 node.fails.load(Ordering::Relaxed),
@@ -4060,6 +4063,9 @@ async fn api_pool(
             }),
             pubkey: Some(node.pubkey.clone()),
             address: node.addr.map(|a| peers::addr_ip(a).to_string()),
+            hostname: node
+                .addr
+                .map(|_| format!("{}.{DEVICE_DOMAIN}", peers::label(&node.name))),
             share: node.share.load(Ordering::Relaxed),
         });
     }
@@ -4125,6 +4131,7 @@ async fn api_pool(
                 }),
                 pubkey: None,
                 address: None,
+                hostname: None,
                 share: true,
             },
         ));
@@ -4270,6 +4277,10 @@ async fn api_info(
         auth_required,
         pending_count,
         addr_inferred,
+        join_code: ctx.hub.public_node_addr.as_deref().map(|addr| {
+            let tls = ctx.hub.tls.is_some();
+            crate::joincode::encode(addr, tls, ctx.hub.fingerprint.as_deref(), None)
+        }),
     }))
 }
 

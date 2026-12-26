@@ -499,7 +499,7 @@ counts, and active UDP associations, for Grafana or alerting.
 ## Build from source
 
 ```bash
-# needs rustup, stable >= 1.89; binary lands at target/release/warren
+# needs rustup, stable >= 1.91; binary lands at target/release/warren
 cargo build --release
 # unit + end-to-end tests
 cargo test

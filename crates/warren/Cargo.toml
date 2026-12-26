@@ -2,8 +2,10 @@
 name = "warren"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
 license.workspace = true
-description = "Residential proxy pool from your own devices. Single binary: hub + node modes."
+description = "Your own private network and proxy pool from the devices you have. One binary: hub, device, command line."
 
 [[bin]]
 name = "warren"
@@ -44,7 +46,7 @@ futures = "0.3"
 tokio-util = { version = "0.7", features = ["compat"] }
 
 # TCP for connections that arrive on the network interface. 0.13 needs Rust 1.91.
-smoltcp = { version = "0.12", default-features = false, features = ["std", "medium-ip", "proto-ipv4", "socket-tcp", "async"] }
+smoltcp = { version = "0.14", default-features = false, features = ["std", "medium-ip", "proto-ipv4", "socket-tcp", "async"] }
 
 # setsid() to detach the unix self-update helper from the service process group.
 [target.'cfg(unix)'.dependencies]
