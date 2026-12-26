@@ -326,7 +326,8 @@ impl System {
         }
         for half in HALVES_V6 {
             // Exits carry IPv4. What goes to the interface as IPv6 ends there,
-            // so programs switch; let through, it would go around the exit.
+            // so programs switch; let through, it would go around the exit. This
+            // fails where IPv6 is turned off.
             let _ = netsh(&["ipv6", change, "route", half, NAME, "store=active"]);
         }
         // "." means every name. The suffix makes a bare `ssh home-pc` work.
@@ -338,6 +339,7 @@ impl System {
              Clear-DnsClientCache"
         ))
         .context("tell Windows about our resolver")?;
+        super::check_ipv6(exit)?;
         self.exit = Some(exit);
         Ok(())
     }

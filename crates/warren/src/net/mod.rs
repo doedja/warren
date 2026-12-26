@@ -23,7 +23,7 @@ mod system;
 mod system;
 
 use std::collections::HashMap;
-use std::net::{Ipv4Addr, SocketAddrV4};
+use std::net::{IpAddr, Ipv4Addr, SocketAddrV4};
 use std::sync::{Arc, Mutex};
 
 use anyhow::Result;
@@ -89,6 +89,29 @@ pub fn clean_up() {
     if crate::service::is_admin() {
         system::clean_up();
     }
+}
+
+/// Exits carry IPv4, so while one is in use IPv6 must have no way out. The commands
+/// that see to it can fail in silence, so ask the system what came of them.
+fn check_ipv6(exit: bool) -> Result<()> {
+    if exit && ipv6_gets_out() {
+        anyhow::bail!("IPv6 would go around the exit, and could not be stopped from it");
+    }
+    Ok(())
+}
+
+/// Would a program's IPv6 traffic leave this computer?
+pub fn ipv6_gets_out() -> bool {
+    let from = std::net::UdpSocket::bind("[::]:0").and_then(|socket| {
+        // This picks the way, and sends nothing.
+        socket.connect("[2606:4700:4700::1111]:53")?;
+        socket.local_addr()
+    });
+    // Our interface has a link-local address at most.
+    from.is_ok_and(|from| match from.ip() {
+        IpAddr::V6(ip) => !ip.is_unicast_link_local() && !ip.is_loopback() && !ip.is_unspecified(),
+        IpAddr::V4(_) => false,
+    })
 }
 
 /// Run the interface for as long as this device is on a network. While all traffic

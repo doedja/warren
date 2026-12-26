@@ -250,6 +250,7 @@ impl System {
         .context("tell macOS about our resolver")?;
         run_cmd_quiet("dscacheutil", &["-flushcache"]);
         run_cmd_quiet("killall", &["-HUP", "mDNSResponder"]);
+        super::check_ipv6(exit)?;
         self.exit = Some(exit);
         Ok(())
     }
