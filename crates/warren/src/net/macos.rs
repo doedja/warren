@@ -194,9 +194,16 @@ impl System {
                 "up",
             ],
         )?;
+        // Without an address of its own kind, it takes no routes for IPv6, not even
+        // ones that refuse it. One like this doesn't look like a way out to programs.
+        let local = format!("fe80::1%{name}");
+        run(
+            "ifconfig",
+            &[&name, "inet6", &local, "prefixlen", "64", "alias"],
+        )?;
         let [a, b, ..] = RESOLVER.octets();
         let network = format!("{a}.{}.0.0/{PREFIX}", b & 0xFE);
-        add_route(&network, &name)?;
+        add_route("-inet", &network, &name, &[])?;
         Ok((System { name, exit: None }, device))
     }
 
@@ -213,7 +220,7 @@ impl System {
         let interface = ["-interface", &self.name];
         for network in ALL {
             if exit {
-                add_route(network, &self.name)?;
+                add_route("-inet", network, &self.name, &[])?;
             } else {
                 let route = ["-q", "-n", "delete", "-inet", "-net", network];
                 run_cmd_quiet("route", &[&route[..], &interface].concat());
@@ -224,9 +231,7 @@ impl System {
         // ones on loopback would also stop sockets bound to the real one.
         for network in ALL_V6 {
             if exit {
-                let route = ["-q", "-n", "add", "-inet6", "-net", network];
-                let args = [&route[..], &interface, &["-reject"]].concat();
-                run("route", &args)?;
+                add_route("-inet6", network, &self.name, &["-reject"])?;
             } else {
                 let route = ["-q", "-n", "delete", "-inet6", "-net", network];
                 run_cmd_quiet("route", &[&route[..], &interface].concat());
@@ -255,20 +260,23 @@ impl System {
     }
 }
 
-fn add_route(network: &str, interface: &str) -> Result<()> {
-    let route = ["-q", "-n", "add", "-inet", "-net", network];
-    run("route", &[&route[..], &["-interface", interface]].concat())
+fn add_route(family: &str, network: &str, interface: &str, flags: &[&str]) -> Result<()> {
+    let route = ["-q", "-n", "add", family, "-net", network];
+    let args = [&route[..], &["-interface", interface], flags].concat();
+    run("route", &args)
 }
 
-/// Run a command that has to work, with what it said if it doesn't.
+/// Run a command that has to work, with what it said if it doesn't. (`route`
+/// reports success either way, so what it said decides.)
 fn run(command: &str, args: &[&str]) -> Result<()> {
     let output = Command::new(command)
         .args(args)
         .output()
         .with_context(|| format!("run {command}"))?;
-    if !output.status.success() {
-        let said = String::from_utf8_lossy(&output.stderr);
-        anyhow::bail!("{command} {}: {}", args.join(" "), said.trim());
+    let said = String::from_utf8_lossy(&output.stderr);
+    let said = said.trim();
+    if !output.status.success() || (command == "route" && !said.is_empty()) {
+        anyhow::bail!("{command} {}: {said}", args.join(" "));
     }
     Ok(())
 }
