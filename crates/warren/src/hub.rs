@@ -1576,6 +1576,8 @@ impl Banner<'_> {
             let db = std::fs::canonicalize(self.db_path)
                 .map(|p| p.display().to_string())
                 .unwrap_or_else(|_| self.db_path.to_string());
+            // The form Windows resolves a path to, which nobody would type.
+            let db = db.strip_prefix(r"\\?\").unwrap_or(&db);
             if db == SERVICE_DB {
                 println!("  show this again: sudo warren hub --info");
             } else {

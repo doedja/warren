@@ -137,10 +137,13 @@ async fn up_here(change: Change) -> Result<()> {
 async fn service_ready() -> Result<Client> {
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
-        if let Some(client) = Client::connect().await? {
+        // While it starts, there is a moment when only root may talk to it.
+        let client = Client::connect().await;
+        if let Ok(Some(client)) = client {
             return Ok(client);
         }
         if Instant::now() > deadline {
+            client?;
             anyhow::bail!("the warren service didn't start; see {}", logs());
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
@@ -151,7 +154,7 @@ fn logs() -> &'static str {
     if cfg!(target_os = "linux") {
         "`journalctl -u warren`"
     } else if cfg!(target_os = "macos") {
-        "`sudo launchctl print system/com.warren.device`"
+        service::MAC_LOG
     } else {
         "the task 'warren' in Task Scheduler"
     }
@@ -159,25 +162,30 @@ fn logs() -> &'static str {
 
 /// Install the service, getting the rights for it if this process lacks them.
 fn install_service() -> Result<()> {
+    let operator = service::operator();
     if service::is_admin() {
-        return service::install_device();
+        return service::install_device(operator);
+    }
+    // Asking for the rights may make us another user, so say who asks.
+    let mut args = vec!["install-service".to_string()];
+    if let Some(operator) = operator {
+        args.extend(["--operator".into(), operator]);
     }
     let exe = std::env::current_exe()?;
     println!("Setting up the warren service. This needs administrator rights once.");
     let status = if cfg!(windows) {
         let script = format!(
-            "$p = Start-Process -FilePath {} -ArgumentList 'install-service' -Verb RunAs \
+            "$p = Start-Process -FilePath {} -ArgumentList {} -Verb RunAs \
              -WindowStyle Hidden -Wait -PassThru; exit $p.ExitCode",
-            service::ps_single_quote(&exe.to_string_lossy())
+            service::ps_single_quote(&exe.to_string_lossy()),
+            // It joins these with spaces, and Windows names may have some.
+            service::ps_single_quote(&service::windows_args(&args)),
         );
         Command::new("powershell")
             .args(["-NoProfile", "-Command", &script])
             .status()
     } else {
-        Command::new("sudo")
-            .arg(&exe)
-            .arg("install-service")
-            .status()
+        Command::new("sudo").arg(&exe).args(&args).status()
     };
     match status {
         Ok(status) if status.success() => Ok(()),

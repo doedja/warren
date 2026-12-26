@@ -9,12 +9,13 @@ use std::process::{Command, Stdio};
 
 use anyhow::{Context, Result};
 
-use crate::settings::Paths;
+use crate::settings::{Paths, Settings};
 
 const NODE: &str = "warren-node";
 const NODE_LAUNCHD: &str = "com.warren.node";
 const DEVICE: &str = "warren";
 const DEVICE_LAUNCHD: &str = "com.warren.device";
+pub const MAC_LOG: &str = "/var/log/warren.log";
 
 /// Is this process root, or an elevated administrator?
 pub fn is_admin() -> bool {
@@ -57,8 +58,18 @@ pub fn operator() -> Option<String> {
     }
 }
 
-/// Install and start the device service. Needs [`is_admin`].
-pub fn install_device() -> Result<()> {
+/// Install and start the device service, which `operator` may then control.
+/// Needs [`is_admin`].
+pub fn install_device(operator: Option<String>) -> Result<()> {
+    if operator.is_some() {
+        // Before it starts: it wouldn't take this from a user it doesn't know.
+        let paths = Paths::system();
+        paths.create()?;
+        protect(&paths.dir);
+        let mut settings = Settings::load(&paths.settings())?;
+        settings.operator = operator;
+        settings.save(&paths.settings())?;
+    }
     let exe = settle_binary()?;
     let exe = exe.to_string_lossy().into_owned();
     // The older service would compete for the same key and name.
@@ -68,7 +79,7 @@ pub fn install_device() -> Result<()> {
         install_systemd(DEVICE, "warren device", &argv)
     } else if cfg!(target_os = "macos") {
         let plist = format!("/Library/LaunchDaemons/{DEVICE_LAUNCHD}.plist");
-        std::fs::write(&plist, launchd_plist(DEVICE_LAUNCHD, &argv))
+        std::fs::write(&plist, launchd_plist(DEVICE_LAUNCHD, &argv, Some(MAC_LOG)))
             .with_context(|| format!("write {plist}"))?;
         load_launchd("system", DEVICE_LAUNCHD, &plist)
     } else {
@@ -97,17 +108,22 @@ pub fn install_node(argv: &[String]) -> Result<()> {
     Ok(())
 }
 
+/// The binary the device service runs.
+fn service_binary() -> PathBuf {
+    if cfg!(windows) {
+        let programs = std::env::var("ProgramFiles").unwrap_or_else(|_| r"C:\Program Files".into());
+        PathBuf::from(programs).join("warren").join("warren.exe")
+    } else {
+        "/usr/local/bin/warren".into()
+    }
+}
+
 /// A service run by root must not run a file someone else can replace, so put
 /// the binary where only root can write unless it is there already.
 fn settle_binary() -> Result<PathBuf> {
     let exe = std::env::current_exe()?;
     let exe = exe.canonicalize().unwrap_or(exe);
-    let home = if cfg!(windows) {
-        let programs = std::env::var("ProgramFiles").unwrap_or_else(|_| r"C:\Program Files".into());
-        PathBuf::from(programs).join("warren").join("warren.exe")
-    } else {
-        PathBuf::from("/usr/local/bin/warren")
-    };
+    let home = service_binary();
     if exe == home.canonicalize().unwrap_or_else(|_| home.clone()) {
         return Ok(home);
     }
@@ -190,12 +206,26 @@ fn old_keys() -> Vec<PathBuf> {
 
 /// Remove both services, their state, and the binary.
 pub fn uninstall() -> Result<()> {
-    // Only the device service's installer needs these rights on macOS, where
-    // the older service belongs to the user.
-    if is_admin() || !cfg!(target_os = "macos") {
-        remove_device_service();
-    } else if Path::new(&format!("/Library/LaunchDaemons/{DEVICE_LAUNCHD}.plist")).exists() {
-        anyhow::bail!("run this with sudo to remove the warren service");
+    let root_owned = if cfg!(target_os = "linux") {
+        [DEVICE, NODE].map(systemd_unit).to_vec()
+    } else if cfg!(target_os = "macos") {
+        vec![format!("/Library/LaunchDaemons/{DEVICE_LAUNCHD}.plist")]
+    } else {
+        vec![service_binary().to_string_lossy().into_owned()]
+    };
+    if !is_admin() && root_owned.iter().any(|file| Path::new(file).exists()) {
+        anyhow::bail!(
+            "warren runs as a service here, so removing it takes {}",
+            if cfg!(windows) {
+                "an administrator terminal"
+            } else {
+                "sudo: `sudo warren uninstall`"
+            }
+        );
+    }
+    let mut binaries: Vec<PathBuf> = std::env::current_exe().into_iter().collect();
+    if remove_device_service() && !binaries.contains(&service_binary()) {
+        binaries.push(service_binary());
     }
     remove_node_service();
     for paths in [Paths::system(), Paths::user()] {
@@ -203,22 +233,20 @@ pub fn uninstall() -> Result<()> {
     }
     for key in old_keys() {
         if std::fs::remove_file(&key).is_ok() {
-            println!("removed node key: {}", key.display());
+            println!("removed {}", key.display());
         }
     }
-    match std::env::current_exe() {
-        // A running .exe cannot delete itself on Windows; the PowerShell
-        // uninstaller removes the install dir, so just point at it here.
-        Ok(exe) if cfg!(windows) => println!("remove the binary to finish: {}", exe.display()),
-        // On Unix, unlinking the running binary is fine (the inode lives until
-        // the process exits). Announce it before the unlink.
-        Ok(exe) => {
-            println!("removing binary: {}", exe.display());
-            if std::fs::remove_file(&exe).is_err() {
-                println!("could not remove {}; delete it to finish", exe.display());
-            }
+    if Path::new(&systemd_unit("warren-hub")).exists() {
+        println!("kept the warren program, since the hub on this computer runs it");
+        return Ok(());
+    }
+    for binary in binaries {
+        // On Unix a program can delete its own file; Windows doesn't let it.
+        if std::fs::remove_file(&binary).is_ok() {
+            println!("removed {}", binary.display());
+        } else if binary.exists() {
+            println!("to finish, delete {}", binary.display());
         }
-        Err(_) => {}
     }
     Ok(())
 }
@@ -233,7 +261,7 @@ fn remove_state(paths: &Paths) {
     let _ = std::fs::remove_dir(&paths.dir);
 }
 
-fn remove_device_service() {
+fn remove_device_service() -> bool {
     let removed = if cfg!(target_os = "linux") {
         remove_systemd(DEVICE)
     } else if cfg!(target_os = "macos") {
@@ -242,6 +270,7 @@ fn remove_device_service() {
             "launchctl",
             &["bootout", &format!("system/{DEVICE_LAUNCHD}")],
         );
+        let _ = std::fs::remove_file(MAC_LOG);
         std::fs::remove_file(plist).is_ok()
     } else {
         remove_windows(DEVICE)
@@ -249,6 +278,7 @@ fn remove_device_service() {
     if removed {
         println!("removed the warren service");
     }
+    removed
 }
 
 /// Stop and remove the older node service, if this device has one.
@@ -387,6 +417,15 @@ fn remove_windows(name: &str) -> bool {
     run_cmd_quiet("schtasks", &["/Delete", "/TN", name, "/F"])
 }
 
+/// One command line from arguments, for programs that are only handed the line.
+pub(crate) fn windows_args(args: &[String]) -> String {
+    let quote = |arg: &String| match arg.contains(' ') {
+        true => format!("\"{arg}\""),
+        false => arg.clone(),
+    };
+    args.iter().map(quote).collect::<Vec<_>>().join(" ")
+}
+
 /// Wrap a value as a PowerShell single-quoted literal (doubling embedded quotes),
 /// so an exe path or argument cannot break out of the -Command string.
 pub(crate) fn ps_single_quote(s: &str) -> String {
@@ -403,7 +442,10 @@ fn xml_escape(s: &str) -> String {
         .replace('\'', "&apos;")
 }
 
-fn launchd_plist(label: &str, argv: &[String]) -> String {
+fn launchd_plist(label: &str, argv: &[String], log: Option<&str>) -> String {
+    let log = log.map_or(String::new(), |log| {
+        format!("<key>StandardOutPath</key><string>{log}</string>\n")
+    });
     let args_xml: String = argv
         .iter()
         .map(|a| format!("    <string>{}</string>\n", xml_escape(a)))
@@ -416,6 +458,7 @@ fn launchd_plist(label: &str, argv: &[String]) -> String {
          <key>ProgramArguments</key><array>\n{args_xml}</array>\n\
          <key>RunAtLoad</key><true/>\n\
          <key>KeepAlive</key><true/>\n\
+         {log}\
          </dict></plist>\n"
     )
 }
@@ -431,7 +474,7 @@ fn install_node_launchd(argv: &[String]) -> Result<()> {
     let dir = format!("{}/Library/LaunchAgents", user.home);
     std::fs::create_dir_all(&dir).ok();
     let plist = format!("{dir}/{NODE_LAUNCHD}.plist");
-    std::fs::write(&plist, launchd_plist(NODE_LAUNCHD, argv))
+    std::fs::write(&plist, launchd_plist(NODE_LAUNCHD, argv, None))
         .with_context(|| format!("write {plist}"))?;
     // If we ran as root, hand both back to the user so they can manage them.
     #[cfg(unix)]

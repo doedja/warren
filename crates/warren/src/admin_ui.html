@@ -4398,6 +4398,12 @@
     $('view-pool').addEventListener('click', (ev) => {
       const gotoBtn = ev.target.closest('[data-goto-access]');
       if (gotoBtn) { setTab('access'); return; }
+      if (ev.target.closest('[data-review-pending]')) {
+        const waiting = STATE.pending || [];
+        if (waiting.length === 1) askToApprove(waiting[0]);
+        else setTab('access');
+        return;
+      }
 
       if (ev.target.closest('#dismiss-inferred-btn')) {
         STATE.dismissedInferredBanner = true;

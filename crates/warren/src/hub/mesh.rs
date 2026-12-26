@@ -10,7 +10,7 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 use anyhow::Result;
-use tokio::io::copy_bidirectional;
+use tokio::io::{copy_bidirectional, AsyncReadExt};
 use tokio::time::{timeout, Duration};
 use warren_proto::{ClientReply, ClientReq, Exit, NodeId, SELF_HOST};
 
@@ -53,6 +53,9 @@ pub(super) async fn serve(
             hub.store.delete_node(&caller.pubkey)?;
             tracing::info!(name = %caller.name, "device left the network");
             reply(&mut stream, ClientReply::Ok).await?;
+            // It hangs up once it has the answer, which cutting the link now
+            // could lose.
+            let _ = timeout(Duration::from_secs(2), stream.read(&mut [0])).await;
             hub.disconnect_node(&caller.pubkey).await;
             return Ok(());
         }

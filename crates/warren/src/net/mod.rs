@@ -113,8 +113,9 @@ async fn usable_address(link: &Link, state: &mut watch::Receiver<LinkState>) -> 
                 return Some(ip);
             }
         }
-        // Not allowed (yet), or an older hub. Someone may change either.
-        sleep(Duration::from_secs(15)).await;
+        // Not allowed (yet), or an older hub: someone may change either. Or the
+        // connection was just ending, and the next one can come any moment.
+        let _ = timeout(Duration::from_secs(15), state.changed()).await;
     }
 }
 
