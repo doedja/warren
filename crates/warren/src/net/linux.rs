@@ -163,6 +163,8 @@ impl System {
     /// again every few seconds to keep it so.
     pub fn direct(&mut self, exit: bool) -> Result<()> {
         if self.exit != Some(exit) {
+            // Until all of it worked, `stop` has to undo whatever part did.
+            self.exit = None;
             if exit {
                 self.start_routing()?;
             } else {
@@ -179,6 +181,7 @@ impl System {
                 run("resolvectl", &["default-route", NAME, default])?;
                 run_cmd_quiet("resolvectl", &["flush-caches"]);
             }
+            super::check_ipv6(exit)?;
             self.exit = Some(exit);
         }
         if self.resolver == Resolver::File {
@@ -215,35 +218,24 @@ impl System {
             &["route", "add", "default", "dev", NAME, "table", TABLE],
         )?;
         let mark = FWMARK.to_string();
-        for family in ["-4", "-6"] {
-            if family == "-6" {
-                // Exits carry IPv4. Refused at once, programs switch to it;
-                // let through, they would go around the exit.
-                let route = [
-                    "-6",
-                    "route",
-                    "add",
-                    "unreachable",
-                    "default",
-                    "table",
-                    TABLE,
-                ];
-                if !run_cmd_quiet("ip", &route) {
-                    // This system has no IPv6 to turn away.
-                    continue;
-                }
+        // Exits carry IPv4. IPv6 refused at once, programs switch to it; let
+        // through, they would go around the exit.
+        let ways = [("-4", &["table", TABLE][..]), ("-6", &["unreachable"])];
+        for (family, way) in ways {
+            if family == "-6" && !Path::new("/proc/net/if_inet6").exists() {
+                continue;
             }
             let rule = [family, "rule", "add", "pref"];
             let local = [PREF_LOCAL, "table", "main", "suppress_prefixlength", "0"];
             run("ip", &[&rule[..], &local].concat())?;
-            let exit = [PREF_EXIT, "not", "fwmark", &mark, "table", TABLE];
-            run("ip", &[&rule[..], &exit].concat())?;
+            let exit = [PREF_EXIT, "not", "fwmark", &mark];
+            run("ip", &[&rule[..], &exit, way].concat())?;
         }
         Ok(())
     }
 
     fn end_routing(&mut self) {
-        if self.exit == Some(true) {
+        if self.exit != Some(false) {
             stop_routing();
         }
         if let Some(value) = self.rp_filter.take() {

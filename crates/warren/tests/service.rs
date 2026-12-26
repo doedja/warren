@@ -225,6 +225,66 @@ async fn a_taken_name_is_reported() {
     std::fs::remove_dir_all(service.stop().await).unwrap();
 }
 
+#[cfg(target_os = "linux")]
+const ROUTES: &str = "ip -6 rule; ip -6 route; ip -6 addr";
+#[cfg(target_os = "macos")]
+const ROUTES: &str = "netstat -rnf inet6; ifconfig; route -n get -inet6 2606:4700:4700::1111";
+#[cfg(windows)]
+const ROUTES: &str = "netsh interface ipv6 show route; netsh interface ipv6 show address";
+
+/// Run a few commands and return what they said.
+fn shell(commands: &str) -> String {
+    let (shell, flag) = if cfg!(windows) {
+        ("powershell", "-Command")
+    } else {
+        ("sh", "-c")
+    };
+    let done = std::process::Command::new(shell)
+        .args([flag, commands])
+        .output()
+        .unwrap();
+    String::from_utf8_lossy(&[done.stdout, done.stderr].concat()).into_owned()
+}
+
+/// Add an IPv6 address and default route to this computer, or remove them. Is there
+/// a way out for IPv6 now?
+async fn ipv6(on: bool) -> bool {
+    let (add, remove) = if cfg!(target_os = "linux") {
+        (
+            "ip link add dummy6 type dummy && ip link set dummy6 up && \
+             ip addr add 2001:db8:77::2/64 dev dummy6 nodad && \
+             ip route add default via 2001:db8:77::1 dev dummy6",
+            "ip link del dummy6",
+        )
+    } else if cfg!(target_os = "macos") {
+        (
+            "ifconfig en0 inet6 2001:db8:77::2 prefixlen 64 alias && \
+             route -n add -inet6 default 2001:db8:77::1",
+            "route -n delete -inet6 default 2001:db8:77::1; \
+             ifconfig en0 inet6 2001:db8:77::2 -alias",
+        )
+    } else {
+        (
+            "$i = (Get-NetRoute 0.0.0.0/0 | Select-Object -First 1).ifIndex; \
+             New-NetIPAddress -InterfaceIndex $i -IPAddress 2001:db8:77::2 -PrefixLength 64 \
+             -DefaultGateway 2001:db8:77::1 -PolicyStore ActiveStore",
+            "Remove-NetRoute -DestinationPrefix ::/0 -NextHop 2001:db8:77::1 -Confirm:$false; \
+             Remove-NetIPAddress -IPAddress 2001:db8:77::2 -Confirm:$false",
+        )
+    };
+    let said = shell(if on { add } else { remove });
+    for _ in 0..50 {
+        // The address takes a moment to be ready.
+        if warren::net::ipv6_gets_out() == on {
+            return on;
+        }
+        sleep(Duration::from_millis(100)).await;
+    }
+    // Some machines can't have any. Ours for testing all can.
+    assert!(!on || std::env::var_os("CI").is_none(), "no IPv6: {said}");
+    !on
+}
+
 /// Changes this computer's network settings for a few seconds, so only on
 /// request: as root, `cargo test --test service -- --ignored`. Needs internet.
 #[tokio::test(flavor = "multi_thread")]
@@ -268,6 +328,9 @@ async fn the_interface_carries_every_program() {
     let direct = connect(OUTSIDE.into(), 80).await.unwrap();
     assert_ne!(direct.local_addr().unwrap().ip(), own);
 
+    // Give this computer IPv6 (that leads nowhere), so that it has to be stopped.
+    let has_ipv6 = ipv6(true).await;
+
     let home_exit = Request::Use(Some("home".into()));
     service.call(home_exit).await.unwrap();
     sleep(Duration::from_secs(4)).await;
@@ -280,31 +343,14 @@ async fn the_interface_carries_every_program() {
     assert_eq!(&answer, b"HTTP/");
     // Exits carry IPv4, so IPv6 must not go around them. (Windows can only lose
     // it, not refuse it; it isn't offered any IPv6 addresses either.)
+    assert!(!warren::net::ipv6_gets_out(), "{}", shell(ROUTES));
     let v6 = connect("2606:4700:4700::1111".into(), 443).await;
     let v6 = v6.unwrap_err().kind();
-    assert!(cfg!(windows) || v6 != std::io::ErrorKind::TimedOut);
-    #[cfg(target_os = "macos")]
-    {
-        let run = |command: &str| {
-            let done = std::process::Command::new("sh")
-                .args(["-c", command])
-                .output();
-            String::from_utf8_lossy(&done.unwrap().stdout).into_owned()
-        };
-        // Destination, gateway, flags (R: refuse), interface.
-        let routes = run("netstat -rnf inet6");
-        let refused = routes.lines().any(|line| {
-            let line: Vec<&str> = line.split_whitespace().collect();
-            line[..].starts_with(&["2000::/3"]) && line.len() > 3 && line[2].contains('R')
-        });
-        assert!(
-            refused,
-            "{routes}\n{}",
-            run("ifconfig; name=$(ifconfig | grep -B9 198.19.0 | grep -o '^utun[0-9]*' | tail -1); \
-                 route -n get -inet6 2606:4700:4700::1111 2>&1; \
-                 route -n add -inet6 -net 2000::/3 -interface $name -reject 2>&1; echo $?")
-        );
-    }
+    assert!(
+        cfg!(windows) || v6 != std::io::ErrorKind::TimedOut,
+        "{}",
+        shell(ROUTES)
+    );
 
     // After a restart that can't reach the hub, traffic waits for the exit too.
     let dir = service.stop().await;
@@ -322,6 +368,8 @@ async fn the_interface_carries_every_program() {
 
     service.call(Request::Use(None)).await.unwrap();
     sleep(Duration::from_secs(4)).await;
+    assert_eq!(warren::net::ipv6_gets_out(), has_ipv6, "{}", shell(ROUTES));
+    ipv6(false).await;
     let direct = connect(OUTSIDE.into(), 80).await.unwrap();
     assert_ne!(direct.local_addr().unwrap().ip(), own);
 
