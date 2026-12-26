@@ -69,7 +69,8 @@ laptop (198.19.0.2) is connected to hub.example.com.
   Proxy: http://localhost:1080
 ```
 
-warren then runs in the background and comes back after a restart.
+warren then runs in the background and comes back after a restart. On a desktop,
+it also puts [its menu](#the-menu) on the screen.
 
 ## Using the network
 
@@ -81,9 +82,30 @@ warren then runs in the background and comes back after a restart.
 | `warren use off` | back to this computer's own connection |
 | `warren ssh me@home-pc` | ssh by name, also where there is no network interface |
 | `warren down`, `warren up` | disconnect, and come back |
+| `warren tray` | show the menu; `warren tray --off` removes it |
 | `warren leave` | take this device off the network for good |
 | `warren update` | get the latest release |
 | `sudo warren uninstall` | remove warren from this device |
+
+### The menu
+
+On Linux, macOS and Windows desktops, a rabbit in the menu bar or system tray
+does the everyday things without a terminal: connect and disconnect, choose an
+exit, copy a device's address, decide what this computer offers, open the
+dashboard. It is filled while connected, has a dot while an exit is in use, and is
+only an outline while disconnected.
+
+It is part of the same program and starts at login. `warren up HUB` turns it on
+where there is a desktop, except over ssh or with `--no-tray`; run `warren tray` to
+show it later. Quitting it, or removing it with `warren tray --off`, leaves the
+device connected. On Linux and macOS it works for one user of the computer, the one
+who last ran `warren up`.
+
+GNOME shows such icons only with an extension, which Ubuntu includes:
+[AppIndicator](https://extensions.gnome.org/extension/615/appindicator-support/).
+To copy an address, Linux needs `wl-clipboard`, `xclip` or `xsel`.
+
+### Names, exits and the proxy
 
 **Names.** Every device is `NAME.warren` and has a fixed address in
 198.19.0.0/16. Both work in every program: ssh, browsers, databases, file shares.
@@ -276,6 +298,7 @@ until changed.
 | `--shields-up`, `--no-shields-up` | refuse, or accept (default), connections to it and its local network |
 | `--auto-update`, `--no-auto-update` | update by itself when the hub does; off by default, since it lets a release onto every device unseen |
 | `--no-tls` | the hub runs with `--no-tls` |
+| `--no-tray` | don't show [the menu](#the-menu) when joining |
 | `--foreground` | run here until stopped instead of as a service |
 
 `warren status --json` is for scripts. `warren nc HOST PORT` connects stdin and

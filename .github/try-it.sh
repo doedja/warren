@@ -50,6 +50,8 @@ trouble() {
   say "it failed; what the hub, the device and the system say"
   cat hub.log up.log /var/log/warren.log || true
   "$warren" status || true
+  ps -ef | grep -i "[w]arren" || true
+  if [ "${RUNNER_OS:-}" = Windows ]; then tasklist | grep -iE "warren|explorer" || true; fi
   if command -v journalctl >/dev/null; then sudo journalctl -u warren --no-pager | tail -50; fi
 }
 trap trouble ERR
@@ -83,6 +85,9 @@ began=$SECONDS
 until_true interface_is_on
 [ $((SECONDS - began)) -lt 8 ]
 
+say "the menu"
+.github/try-menu.sh "$warren"
+
 say "a new version"
 installer $upgrade
 until_true connected
@@ -93,12 +98,19 @@ say "and away"
 installer $uninstall
 for left in "$warren" /etc/systemd/system/warren.service \
   /Library/LaunchDaemons/com.warren.device.plist /Library/PrivilegedHelperTools/warren \
-  "${LOCALAPPDATA:-}/warren/warren.exe"; do
+  "${LOCALAPPDATA:-}/warren/warren.exe" "$HOME/.warren" \
+  "$HOME/Applications/warren.app" "$HOME/Library/LaunchAgents/com.warren.menu.plist" \
+  "${APPDATA:-}/Microsoft/Windows/Start Menu/Programs/warren.lnk" \
+  "${APPDATA:-}/Microsoft/Windows/Start Menu/Programs/Startup/warren.lnk"; do
   if [ -e "$left" ]; then
     echo "$left is still there"
     exit 1
   fi
 done
+if .github/click-menu.sh; then
+  echo "the menu is still there"
+  exit 1
+fi
 if $hub status; then
   echo "the service is still there"
   exit 1

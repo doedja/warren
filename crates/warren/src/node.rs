@@ -35,6 +35,7 @@ use crate::egress::{self, Policy};
 use crate::identity::Identity;
 use crate::link::{Link, LinkState};
 use crate::mux;
+use crate::peers::dashboard;
 #[cfg(windows)]
 use crate::service::ps_single_quote;
 use crate::tls;
@@ -853,13 +854,8 @@ impl Agent {
             HelloReply::PendingAt { url, port } => {
                 let code =
                     crate::identity::approve_code(&self.identity.pubkey(), fingerprint.as_deref());
-                let base = url.or_else(|| {
-                    // The dashboard is on the hub itself, at the address that
-                    // just worked from here.
-                    let host = config.hub.rsplit_once(':')?.0;
-                    port.map(|port| format!("http://{host}:{port}"))
-                });
-                let url = base.map(|base| format!("{base}/#approve={code}"));
+                let url = dashboard(&config.hub, url, port)
+                    .map(|dashboard| format!("{dashboard}/#approve={code}"));
                 self.link.set_state(LinkState::Waiting { code, url });
                 Greeted::End(LinkEnd::Waiting)
             }

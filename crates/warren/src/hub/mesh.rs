@@ -212,8 +212,11 @@ pub(super) async fn find_device(hub: &Hub, device: &DeviceRef) -> Result<ExitSna
 async fn network(hub: &Hub, caller: &Caller) -> Result<Network> {
     let known = hub.store.list_nodes()?;
     let me = known.iter().find(|n| n.pubkey == caller.pubkey);
+    let (dashboard_url, dashboard_port) = hub.dashboard.clone();
     let mut network = Network {
         hub_version: env!("CARGO_PKG_VERSION").to_string(),
+        dashboard_url,
+        dashboard_port,
         me: Me {
             name: caller.name.clone(),
             ip: me.and_then(|n| n.addr).map(addr_ip),

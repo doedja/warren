@@ -23,6 +23,9 @@ use crate::settings::{Change, Paths};
 #[serde(rename_all = "snake_case")]
 pub enum Request {
     Status,
+    /// A `Status` now and after every change, for as long as the connection is
+    /// open. Any byte sent on it asks for one more.
+    Watch,
     Up(Change),
     Down,
     /// Send this computer's traffic through an exit; None stops that.
@@ -43,7 +46,7 @@ pub enum Response {
 }
 
 /// Everything `warren status` shows.
-#[derive(Serialize, Deserialize, Debug, Clone)]
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 pub struct Status {
     pub version: String,
     pub hub: Option<String>,
@@ -57,6 +60,9 @@ pub struct Status {
     /// The local proxy's address.
     pub proxy: Option<String>,
     pub interface: Interface,
+    /// The hub's dashboard, if it is open to other computers.
+    #[serde(default)]
+    pub dashboard: Option<String>,
 }
 
 /// The network interface that lets every program use the network.
@@ -156,6 +162,36 @@ impl Client {
         match self.call(Request::Status).await? {
             (Response::Status(status), _) => Ok(*status),
             _ => anyhow::bail!("unexpected answer from warren"),
+        }
+    }
+
+    /// Hand every new status to `news` until the service goes away. Each time
+    /// `ask` is notified, it is asked for one.
+    pub async fn watch(
+        mut self,
+        mut news: impl FnMut(Status),
+        ask: &tokio::sync::Notify,
+    ) -> Result<()> {
+        write_line(&mut self.stream, &Request::Watch).await?;
+        let (mut from, mut to) = tokio::io::split(self.stream);
+        let listen = async {
+            loop {
+                match read_line(&mut from).await? {
+                    Response::Status(status) => news(*status),
+                    _ => anyhow::bail!("unexpected answer from warren"),
+                }
+            }
+        };
+        let ask = async {
+            loop {
+                ask.notified().await;
+                to.write_u8(b'\n').await?;
+                to.flush().await?;
+            }
+        };
+        tokio::select! {
+            result = listen => result,
+            result = ask => result,
         }
     }
 }

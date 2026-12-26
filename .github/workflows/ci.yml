@@ -1,8 +1,16 @@
 name: CI
 
+# Not for every push to a branch that is still being worked on, nor for tags,
+# whose commit has been through here already: each failure is an email.
 on:
   push:
+    branches: [main]
   pull_request:
+
+# A newer push to a pull request makes the run for the one before it pointless.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 # Nothing in CI writes to the repo; don't hand the jobs a write-capable token.
 permissions:
@@ -83,6 +91,13 @@ jobs:
         timeout-minutes: 3
         shell: bash
         run: .github/try-it.sh
+      - name: Keep the picture of the menu
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: menu-${{ matrix.os }}
+          path: menu.png
+          if-no-files-found: ignore
 
   # Enforce the declared MSRV (rust-version in Cargo.toml). A build with the
   # exact pinned toolchain fails the job if a dependency or new syntax pushes the
