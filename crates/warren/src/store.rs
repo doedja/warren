@@ -1,3 +1,4 @@
+use crate::peers;
 use crate::upstream::UpstreamSpec;
 use anyhow::Result;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior};
@@ -137,6 +138,25 @@ fn name_taken(
         rusqlite::params![name, except_upstream, except_node],
         |row| row.get(0),
     )?)
+}
+
+/// Is `name` in use for this device, or too close to another device's to tell
+/// apart as `NAME.warren`? A device may keep a name it already has: before 0.6,
+/// `home_pc` and `home-pc` could both join.
+fn device_name_taken(conn: &Connection, name: &str, pubkey: &str) -> Result<bool> {
+    if name_taken(conn, name, None, Some(pubkey))? {
+        return Ok(true);
+    }
+    let label = peers::label(name);
+    let mut stmt = conn.prepare("SELECT pubkey, name FROM node_keys")?;
+    let devices = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+    let devices: Vec<(String, String)> = devices.collect::<rusqlite::Result<_>>()?;
+    let its_own = devices.iter().any(|(pk, n)| pk == pubkey && n == name);
+    Ok(!its_own
+        && !label.is_empty()
+        && devices
+            .iter()
+            .any(|(pk, n)| pk != pubkey && peers::label(n) == label))
 }
 
 fn validate_upstream_name(name: &str) -> Result<()> {
@@ -312,10 +332,14 @@ impl Store {
 
     /// Change what the NEXT devices joining with this token may do. Devices that
     /// already joined keep their own setting. Returns false if no such token.
+    /// (2 stands for "yes, but not from the start"; see
+    /// [`Self::grant_access_if_undecided`].)
     pub fn set_token_access(&self, token: &str, access: bool) -> Result<bool> {
         let conn = self.conn.lock().unwrap();
         let updated = conn.execute(
-            "UPDATE enroll_tokens SET access = ?2 WHERE token = ?1",
+            "UPDATE enroll_tokens SET access = CASE
+                 WHEN NOT ?2 THEN 0 WHEN access = 1 THEN 1 ELSE 2 END
+             WHERE token = ?1",
             rusqlite::params![token, access],
         )?;
         Ok(updated > 0)
@@ -767,7 +791,7 @@ impl Store {
     ) -> Result<bool> {
         let mut conn = self.conn.lock().unwrap();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        if name_taken(&tx, name, None, Some(pubkey))? {
+        if device_name_taken(&tx, name, pubkey)? {
             return Ok(false);
         }
         tx.execute(
@@ -801,7 +825,7 @@ impl Store {
     /// The check also covers offline nodes, whose pins must remain unambiguous.
     pub fn node_name_taken_by_other(&self, name: &str, pubkey: &str) -> Result<bool> {
         let conn = self.conn.lock().unwrap();
-        name_taken(&conn, name, None, Some(pubkey))
+        device_name_taken(&conn, name, pubkey)
     }
 
     pub fn list_nodes(&self) -> Result<Vec<StoredNode>> {
@@ -868,13 +892,16 @@ impl Store {
             .optional()?)
     }
 
-    /// Let a device from before 0.6 use the network, unless an admin has already
-    /// said yes or no.
-    pub fn grant_access_if_undecided(&self, pubkey: &str) -> Result<bool> {
+    /// Let a device from before 0.6 use the network because it joined again with a
+    /// new code, unless an admin has already said yes or no. A token that got the
+    /// permission later doesn't count: it may be the one the device always had,
+    /// and sends whenever it connects.
+    pub fn grant_access_if_undecided(&self, pubkey: &str, token: &str) -> Result<bool> {
         let conn = self.conn.lock().unwrap();
         let updated = conn.execute(
-            "UPDATE node_keys SET access = 1 WHERE pubkey = ?1 AND access IS NULL",
-            rusqlite::params![pubkey],
+            "UPDATE node_keys SET access = 1 WHERE pubkey = ?1 AND access IS NULL
+             AND EXISTS (SELECT 1 FROM enroll_tokens WHERE token = ?2 AND access = 1)",
+            rusqlite::params![pubkey, token],
         )?;
         Ok(updated > 0)
     }
@@ -884,7 +911,7 @@ impl Store {
     pub fn rename_node(&self, pubkey: &str, name: &str) -> Result<bool> {
         let mut conn = self.conn.lock().unwrap();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        if name_taken(&tx, name, None, Some(pubkey))? {
+        if device_name_taken(&tx, name, pubkey)? {
             return Ok(false);
         }
         tx.execute(
@@ -895,9 +922,11 @@ impl Store {
         Ok(true)
     }
 
-    /// The host part of an approved device's address, assigning the lowest free
-    /// one the first time. It stays with the key until the device is removed.
-    /// None if the key is not approved or every address is taken.
+    /// The host part of an approved device's address, assigning the next free one
+    /// the first time. It stays with the key until the device is removed, and even
+    /// then others get theirs from further on, so an address someone wrote down
+    /// doesn't lead to another device soon. None if the key is not approved or
+    /// every address is taken.
     pub fn node_addr(&self, pubkey: &str) -> Result<Option<u16>> {
         let mut conn = self.conn.lock().unwrap();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -918,9 +947,25 @@ impl Store {
             let rows = stmt.query_map([], |row| row.get(0))?;
             rows.collect::<rusqlite::Result<_>>()?
         };
-        let Some(addr) = (FIRST_NODE_ADDR..=LAST_NODE_ADDR).find(|a| !taken.contains(a)) else {
+        let last: u16 = tx
+            .query_row(
+                "SELECT value FROM settings WHERE key = 'last_addr'",
+                [],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(0);
+        let mut onwards =
+            (last.saturating_add(1)..=LAST_NODE_ADDR).chain(FIRST_NODE_ADDR..=LAST_NODE_ADDR);
+        let Some(addr) = onwards.find(|a| *a >= FIRST_NODE_ADDR && !taken.contains(a)) else {
             return Ok(None);
         };
+        tx.execute(
+            "INSERT INTO settings (key, value) VALUES ('last_addr', ?1)
+             ON CONFLICT (key) DO UPDATE SET value = ?1",
+            rusqlite::params![addr.to_string()],
+        )?;
         tx.execute(
             "UPDATE node_keys SET addr = ?2 WHERE pubkey = ?1",
             rusqlite::params![pubkey, addr],
@@ -1190,19 +1235,59 @@ mod tests {
         assert!(!store.token_access("old")?);
         store.add_token("new", "new")?;
         assert!(store.token_access("new")?);
+        // Switching the old token on is for devices that join from now on, not
+        // for those that have always had it.
+        assert!(store.set_token_access("old", true)?);
+        assert!(store.token_access("old")?);
+        store.grant_access_if_undecided("pk", "old")?;
+        assert!(!store.node_access("pk")?);
         // A decision, once made, is not overruled by a token.
         assert!(store.set_node_access("pk", false)?);
-        store.grant_access_if_undecided("pk")?;
+        store.grant_access_if_undecided("pk", "new")?;
         assert!(!store.node_access("pk")?);
         assert!(store.set_node_access("pk", true)?);
         assert!(store.node_access("pk")?);
         // Addresses are stable and distinct.
         store.approve_node("pk2", "laptop", true)?;
         let (one, two) = (store.node_addr("pk")?, store.node_addr("pk2")?);
-        assert_ne!(one, two);
+        assert_eq!((one, two), (Some(2), Some(3)));
         assert_eq!(one, store.node_addr("pk")?);
+        // A removed device's address isn't the next one's.
+        store.delete_node("pk2")?;
+        store.approve_node("pk3", "tablet", true)?;
+        assert_eq!(store.node_addr("pk3")?, Some(4));
+        store.set_setting("last_addr", &LAST_NODE_ADDR.to_string())?;
+        store.approve_node("pk4", "tv", true)?;
+        assert_eq!(store.node_addr("pk4")?, Some(3));
         drop(store);
         let _ = std::fs::remove_file(path);
+        Ok(())
+    }
+
+    #[test]
+    fn two_devices_never_answer_to_one_name() -> Result<()> {
+        let store = Store::open(":memory:")?;
+        assert!(store.approve_node_if_name_free("a", "home-pc", true)?);
+        for close in ["home_pc", "HOME.PC", "home-pc.local", "home-pc"] {
+            assert!(
+                !store.approve_node_if_name_free("b", close, true)?,
+                "{close}"
+            );
+            assert!(store.node_name_taken_by_other(close, "b")?, "{close}");
+        }
+        assert!(store.approve_node_if_name_free("b", "nas", true)?);
+        assert!(!store.rename_node("b", "home_pc")?);
+        assert!(store.rename_node("a", "Home PC")?);
+        // Two that joined before this was checked can both stay.
+        store.conn.lock().unwrap().execute(
+            "INSERT INTO node_keys (pubkey, name, approved_at) VALUES ('c', 'home_pc', 1)",
+            [],
+        )?;
+        assert!(!store.node_name_taken_by_other("home_pc", "c")?);
+        assert!(store.rename_node("a", "Home PC")?);
+        // Names without a usable letter have no NAME.warren to share.
+        assert!(store.approve_node_if_name_free("d", "电视", true)?);
+        assert!(store.approve_node_if_name_free("e", "手机", true)?);
         Ok(())
     }
 

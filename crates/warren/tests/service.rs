@@ -278,19 +278,31 @@ async fn the_interface_carries_every_program() {
     let mut answer = [0; 5];
     stream.read_exact(&mut answer).await.unwrap();
     assert_eq!(&answer, b"HTTP/");
-    // Exits carry IPv4, so IPv6 must not go around them.
+    // Exits carry IPv4, so IPv6 must not go around them. (Windows can only lose
+    // it, not refuse it; it isn't offered any IPv6 addresses either.)
     let v6 = connect("2606:4700:4700::1111".into(), 443).await;
-    assert_ne!(v6.unwrap_err().kind(), std::io::ErrorKind::TimedOut);
+    let v6 = v6.unwrap_err().kind();
+    assert!(cfg!(windows) || v6 != std::io::ErrorKind::TimedOut);
     #[cfg(target_os = "macos")]
     {
-        let route = std::process::Command::new("route")
-            .args(["-n", "get", "-inet6", "2606:4700:4700::1111"])
-            .output()
-            .unwrap();
-        let route = String::from_utf8_lossy(&route.stdout);
+        let run = |command: &str| {
+            let done = std::process::Command::new("sh")
+                .args(["-c", command])
+                .output();
+            String::from_utf8_lossy(&done.unwrap().stdout).into_owned()
+        };
+        // Destination, gateway, flags (R: refuse), interface.
+        let routes = run("netstat -rnf inet6");
+        let refused = routes.lines().any(|line| {
+            let line: Vec<&str> = line.split_whitespace().collect();
+            line[..].starts_with(&["2000::/3"]) && line.len() > 3 && line[2].contains('R')
+        });
         assert!(
-            route.contains("REJECT") && route.contains("utun"),
-            "{route}"
+            refused,
+            "{routes}\n{}",
+            run("ifconfig; name=$(ifconfig | grep -B9 198.19.0 | grep -o '^utun[0-9]*' | tail -1); \
+                 route -n get -inet6 2606:4700:4700::1111 2>&1; \
+                 route -n add -inet6 -net 2000::/3 -interface $name -reject 2>&1; echo $?")
         );
     }
 

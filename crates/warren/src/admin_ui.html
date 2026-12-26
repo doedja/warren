@@ -3300,12 +3300,14 @@
   const plainCode = (code) => String(code || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
 
   /** An approval link (#approve=CODE) opens the question right away, or as soon
-      as the hub has heard from the device. */
+      as the hub has heard from the device. The password in a #key= link has done
+      its work by now, so it goes too. */
   function takeApprovalLink() {
-    const match = /^#approve=([\w-]+)/.exec(location.hash);
-    if (!match) return;
+    const hash = new URLSearchParams(location.hash.slice(1));
+    const code = plainCode(hash.get('approve'));
+    if (!code && !hash.has('key')) return;
     history.replaceState(null, '', location.pathname + location.search);
-    STATE.approveCode = plainCode(match[1]);
+    STATE.approveCode = code;
     STATE.approveCodeSince = Date.now();
   }
   function checkApprovalLink() {
@@ -3316,7 +3318,9 @@
       askToApprove(device);
     } else if (Date.now() - STATE.approveCodeSince > 12000) {
       STATE.approveCode = '';
-      toast('No device with that code is waiting. It may already be approved.', 'warn');
+      toast(STATE.pending.length
+        ? 'No device waits with that code. Don\'t approve one that shows another: it may not have reached this hub, but someone in between.'
+        : 'No device with that code is waiting. It may already be approved.', 'warn');
     }
   }
   function askToApprove(device) {
@@ -4735,8 +4739,7 @@
         if (box.dataset.accessKind === 'device') {
           await api('PATCH', '/api/node-keys/' + encodeURIComponent(id), { access });
         } else {
-          const tok = STATE.tokens.find((t) => t.token === id);
-          await api('PATCH', '/api/tokens/' + encodeURIComponent(id), { name: tok.name, access });
+          await api('PATCH', '/api/tokens/' + encodeURIComponent(id), { access });
         }
         await pollAll(true);
       } catch (err) {

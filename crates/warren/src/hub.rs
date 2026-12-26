@@ -13,7 +13,7 @@
 mod mesh;
 mod session;
 
-use std::collections::HashMap;
+use std::collections::{hash_map::Entry, HashMap};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
@@ -21,6 +21,7 @@ use std::time::Instant;
 use std::{future::Future, pin::Pin};
 
 use anyhow::{Context, Result};
+use axum::body::Bytes;
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::middleware::{self, Next};
@@ -75,8 +76,12 @@ fn effective_fails(raw: u32, last_fail: i64, now: i64) -> u32 {
     }
 }
 
-/// Per-node cap on concurrent in-flight dials.
-const MAX_INFLIGHT_PER_NODE: u32 = 64;
+/// Connections one exit carries for proxy clients.
+const MAX_FOR_CLIENTS: u32 = 64;
+/// Connections one exit carries for devices that picked it: whole computers, so
+/// more. Below what its link can carry, 2048 streams, or 512 before 0.6.
+const MAX_FOR_DEVICES: u32 = 1500;
+const MAX_FOR_DEVICES_OLD: u32 = 400;
 
 /// Cap on distinct hosts tracked per node before low-count entries are dropped.
 const HOST_FAIL_CAP: usize = 256;
@@ -205,8 +210,7 @@ struct NodeEntry {
     /// still "fresh" on a given host (transport-level reachability). App-level
     /// blocks like 429/403 are inside the TLS tunnel and not observable here.
     host_fails: Arc<StdMutex<HashMap<String, u32>>>,
-    /// Number of in-flight dials currently being handled by this node.
-    in_flight: Arc<AtomicU32>,
+    load: Load,
     /// The node's reported protocol version. Routing gates version-specific
     /// features (e.g. UDP relay needs >= 5) so older nodes still serve TCP.
     protocol_version: u16,
@@ -416,7 +420,7 @@ struct Hub {
     /// authenticates the data connection: only the node we sent the Dial to
     /// knows it, so a guessed conn_id alone cannot hijack the splice. The waker
     /// resolves to the stream, or the node's DialFailed reason.
-    pending: Mutex<HashMap<u64, (u64, oneshot::Sender<DialOutcome>)>>,
+    pending: Mutex<HashMap<u64, Ask>>,
     rr: AtomicUsize,
     conn_seq: AtomicU64,
     /// Sticky sessions: session key -> (node name, last use). A `user-session-K`
@@ -447,6 +451,16 @@ type NodeStats = HashMap<String, (u32, u32, Option<String>)>;
 /// of a generic "dial timed out").
 type DialOutcome = Result<MuxStream, String>;
 
+/// Where to send messages for one connected device.
+type DeviceTx = mpsc::UnboundedSender<HubToNode>;
+
+/// A device was asked for a data stream and hasn't answered yet.
+struct Ask {
+    nonce: u64,
+    device: DeviceTx,
+    answer: oneshot::Sender<DialOutcome>,
+}
+
 /// Exit metadata returned by a successful health probe.
 #[derive(Clone, Debug, Default)]
 pub struct ProbeOk {
@@ -473,7 +487,7 @@ struct UpstreamRuntime {
     fails: Arc<AtomicU32>,
     last_fail: Arc<AtomicI64>,
     host_fails: Arc<StdMutex<HashMap<String, u32>>>,
-    in_flight: Arc<AtomicU32>,
+    load: Load,
     dial_ok: AtomicU64,
     dial_total: AtomicU64,
     bytes: AtomicU64,
@@ -500,7 +514,7 @@ impl UpstreamRuntime {
             fails: Arc::new(AtomicU32::new(0)),
             last_fail: Arc::new(AtomicI64::new(0)),
             host_fails: Arc::new(StdMutex::new(HashMap::new())),
-            in_flight: Arc::new(AtomicU32::new(0)),
+            load: Load::default(),
             dial_ok: AtomicU64::new(0),
             dial_total: AtomicU64::new(0),
             bytes: AtomicU64::new(0),
@@ -536,7 +550,45 @@ struct ExitSnap {
     fails: Arc<AtomicU32>,
     last_fail: Arc<AtomicI64>,
     host_fails: Arc<StdMutex<HashMap<String, u32>>>,
-    in_flight: Arc<AtomicU32>,
+    load: Load,
+}
+
+/// How many connections an exit carries. Counted apart, so that a computer that
+/// sends everything through one doesn't take the places of proxy clients.
+#[derive(Clone, Default)]
+struct Load {
+    clients: Arc<AtomicU32>,
+    devices: Arc<AtomicU32>,
+}
+
+/// On whose behalf a connection is made.
+#[derive(Clone, Copy)]
+enum For {
+    Client,
+    Device,
+}
+
+impl Load {
+    fn total(&self) -> u32 {
+        self.clients.load(Ordering::Relaxed) + self.devices.load(Ordering::Relaxed)
+    }
+}
+
+impl ExitSnap {
+    /// Reserve a place for one more connection. None if the exit is busy.
+    fn slot(&self, whom: For) -> Option<mux::InFlightGuard> {
+        let (count, limit) = match (whom, &self.dialer) {
+            (For::Client, _) => (&self.load.clients, MAX_FOR_CLIENTS),
+            (
+                For::Device,
+                ExitDialer::Node {
+                    protocol_version, ..
+                },
+            ) if *protocol_version >= CLIENT_MIN_VERSION => (&self.load.devices, MAX_FOR_DEVICES),
+            (For::Device, _) => (&self.load.devices, MAX_FOR_DEVICES_OLD),
+        };
+        mux::InFlightGuard::try_new(count.clone(), limit)
+    }
 }
 
 trait ExitIo: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send {}
@@ -578,7 +630,7 @@ fn upstream_snap(
         fails: runtime.fails.clone(),
         last_fail: runtime.last_fail.clone(),
         host_fails: runtime.host_fails.clone(),
-        in_flight: runtime.in_flight.clone(),
+        load: runtime.load.clone(),
     }
 }
 
@@ -1114,7 +1166,7 @@ impl Hub {
                     now,
                 ),
                 host_fail_count(&exit.host_fails, host),
-                exit.in_flight.load(Ordering::Relaxed),
+                exit.load.total(),
             )
         });
     }
@@ -1158,7 +1210,12 @@ impl Hub {
         let conn_id = self.next_conn_id();
         let nonce = rand::random::<u64>();
         let (otx, orx) = oneshot::channel::<DialOutcome>();
-        self.insert_pending(conn_id, nonce, otx).await;
+        let ask = Ask {
+            nonce,
+            device: tx.clone(),
+            answer: otx,
+        };
+        self.pending.lock().await.insert(conn_id, ask);
         let sent = tx.send(request(conn_id, nonce));
         let outcome = tokio::select! {
             // An answer that made it before the link ended still counts.
@@ -1173,19 +1230,19 @@ impl Hub {
                 Err(_) => "dial send failed",
             },
         };
-        self.take_pending(conn_id).await;
+        self.pending.lock().await.remove(&conn_id);
         Err(outcome.to_string())
     }
 
     /// Dial `host:port` through the best of `exits`, failing over to the next
-    /// until one connects or the budget runs out. `cap` bounds how many
-    /// connections one exit carries at once. The error is the last exit's reason.
+    /// until one connects or the budget runs out. The error is the last exit's
+    /// reason.
     async fn connect_via(
         &self,
         mut exits: Vec<ExitSnap>,
         host: &str,
         port: u16,
-        cap: u32,
+        whom: For,
     ) -> Result<Connected, String> {
         self.rank_exits(&mut exits, host);
         let deadline = tokio::time::Instant::now() + ROUTE_DIAL_BUDGET;
@@ -1195,7 +1252,7 @@ impl Hub {
             if remaining.is_zero() {
                 break;
             }
-            let Some(slot) = mux::InFlightGuard::try_new(exit.in_flight.clone(), cap) else {
+            let Some(slot) = exit.slot(whom) else {
                 continue;
             };
             match self
@@ -1234,12 +1291,16 @@ impl Hub {
 
     /// Open a UDP relay stream on the best of `exits` that can carry UDP. UDP has
     /// no per-datagram failover; one device carries the whole association.
-    async fn open_udp(&self, exits: &[ExitSnap], cap: u32) -> Result<Connected<MuxStream>, String> {
+    async fn open_udp(
+        &self,
+        exits: &[ExitSnap],
+        whom: For,
+    ) -> Result<Connected<MuxStream>, String> {
         let udp: Vec<&ExitSnap> = exits.iter().filter(|e| mesh::carries_udp(e)).collect();
         // Match TCP health semantics: failures older than the health window stop
         // counting (effective_fails), so a recovered node is not wrongly excluded.
         let now = unix_now();
-        let load = |e: &&&ExitSnap| e.in_flight.load(Ordering::Relaxed);
+        let load = |e: &&&ExitSnap| e.load.total();
         let healthy = |e: &&&ExitSnap| {
             effective_fails(
                 e.fails.load(Ordering::Relaxed),
@@ -1257,7 +1318,8 @@ impl Hub {
         let ExitDialer::Node { tx, .. } = &exit.dialer else {
             return Err("this exit cannot carry UDP".into());
         };
-        let slot = mux::InFlightGuard::try_new(exit.in_flight.clone(), cap)
+        let slot = exit
+            .slot(whom)
             .ok_or_else(|| format!("{} is busy", exit.name))?;
         let open = |conn_id, nonce| HubToNode::UdpOpen { conn_id, nonce };
         let stream = self.ask_device(tx, open, Duration::from_secs(15)).await?;
@@ -1345,11 +1407,18 @@ impl Hub {
             self.node_stats.lock().await.remove(&id.0);
         }
     }
-    async fn insert_pending(&self, id: u64, nonce: u64, tx: oneshot::Sender<DialOutcome>) {
-        self.pending.lock().await.insert(id, (nonce, tx));
-    }
-    async fn take_pending(&self, id: u64) -> Option<(u64, oneshot::Sender<DialOutcome>)> {
-        self.pending.lock().await.remove(&id)
+    /// A device says it could not connect. Counts only from the device that was
+    /// asked: the numbers are easy to guess.
+    async fn dial_failed(&self, from: &DeviceTx, conn_id: u64, reason: String) {
+        let mut pending = self.pending.lock().await;
+        if pending
+            .get(&conn_id)
+            .is_some_and(|ask| ask.device.same_channel(from))
+        {
+            if let Some(ask) = pending.remove(&conn_id) {
+                let _ = ask.answer.send(Err(reason));
+            }
+        }
     }
     async fn list_node_info(&self) -> Vec<NodeInfo> {
         let bytes = self.node_bytes.lock().await.clone();
@@ -2293,7 +2362,8 @@ async fn handle_node_conn(stream: TcpStream, peer_ip: IpAddr, hub: Arc<Hub>) -> 
         tracing::warn!(%error, "could not assign a device address");
         None
     });
-    let share = Arc::new(AtomicBool::new(true));
+    // Newer devices say so themselves in a moment (`Prefs`).
+    let share = Arc::new(AtomicBool::new(hello.protocol_version < CLIENT_MIN_VERSION));
     let caller = Arc::new(mesh::Caller {
         pubkey: pubkey.clone(),
         id: node_id.clone(),
@@ -2310,7 +2380,7 @@ async fn handle_node_conn(stream: TcpStream, peer_ip: IpAddr, hub: Arc<Hub>) -> 
         fails: Arc::new(AtomicU32::new(0)),
         last_fail: Arc::new(AtomicI64::new(0)),
         host_fails: Arc::new(StdMutex::new(HashMap::new())),
-        in_flight: Arc::new(AtomicU32::new(0)),
+        load: Load::default(),
         protocol_version: hello.protocol_version,
         agent_version: hello.agent_version.clone(),
         info: info.clone(),
@@ -2370,6 +2440,7 @@ async fn handle_node_conn(stream: TcpStream, peer_ip: IpAddr, hub: Arc<Hub>) -> 
     // (no traffic for NODE_READ_TIMEOUT, ~3 missed pings) ends it and tears down.
     let ctrl_info = info.clone();
     let ctrl_hub = hub.clone();
+    let ctrl_tx = tx.clone();
     // Returns WHY it ended so the disconnect can be logged with a reason: a
     // dead-peer timeout (no NodeToHub traffic for LINK_READ_TIMEOUT, ~3 missed
     // pings) or a control read/decode error.
@@ -2380,9 +2451,7 @@ async fn handle_node_conn(stream: TcpStream, peer_ip: IpAddr, hub: Arc<Hub>) -> 
                     NodeToHub::Pong { .. } => {}
                     NodeToHub::DialFailed { conn_id, reason } => {
                         tracing::debug!(conn_id, %reason, "node reported dial failed");
-                        if let Some((_, tx)) = ctrl_hub.take_pending(conn_id).await {
-                            let _ = tx.send(Err(reason));
-                        }
+                        ctrl_hub.dial_failed(&ctrl_tx, conn_id, reason).await;
                     }
                     NodeToHub::Info { .. } => {
                         // Ignored: ip/country/city are hub-authoritative. The hub
@@ -2540,6 +2609,18 @@ async fn enroll_node(
         return Ok(None);
     }
 
+    // Names end up in logs and in the terminal of whoever approves the device.
+    if hello.node_name.chars().any(char::is_control) {
+        let _ = write_msg(
+            conn,
+            &HelloReply::Reject {
+                reason: "this device's name has characters in it that can't be shown".into(),
+            },
+        )
+        .await;
+        return Ok(None);
+    }
+
     // 1b. Names disambiguate routing (`user+name`), so a device may not claim a
     //     name already approved for a DIFFERENT key (its own key is excluded, so
     //     reconnects are fine). A store error rejects (fail closed) rather than
@@ -2573,10 +2654,8 @@ async fn enroll_node(
         // The name was free a moment ago (1b), so a refusal is a lost race; the
         // stale name only matters until the next reconnect.
         let _ = hub.store.rename_node(&pk_hex, &hello.node_name);
-        // Joining again with a code that grants access settles it for a device
-        // from before 0.6. A device an admin switched off stays off.
-        if token.is_some_and(|t| hub.store.token_access(t).unwrap_or(false)) {
-            let _ = hub.store.grant_access_if_undecided(&pk_hex);
+        if let Some(token) = token {
+            let _ = hub.store.grant_access_if_undecided(&pk_hex, token);
         }
     } else {
         if let Some(token) = token {
@@ -2639,17 +2718,17 @@ async fn enroll_node(
 }
 
 async fn handle_data(dh: DataHello, conn: MuxStream, hub: Arc<Hub>) -> Result<()> {
-    match hub.take_pending(dh.conn_id).await {
-        Some((nonce, tx)) if nonce == dh.nonce => {
-            let _ = tx.send(Ok(conn));
+    let mut pending = hub.pending.lock().await;
+    match pending.entry(dh.conn_id) {
+        Entry::Occupied(ask) if ask.get().nonce == dh.nonce => {
+            let _ = ask.remove().answer.send(Ok(conn));
         }
-        Some((nonce, tx)) => {
-            // Right conn_id, wrong nonce: not the node we dialed. Drop it and
-            // put the waker back so the real node's data stream can still arrive.
+        // Right conn_id, wrong nonce: not the node we dialed, whose data stream
+        // can still arrive.
+        Entry::Occupied(_) => {
             tracing::warn!(conn_id = dh.conn_id, "data stream nonce mismatch; dropped");
-            hub.pending.lock().await.insert(dh.conn_id, (nonce, tx));
         }
-        None => tracing::debug!(conn_id = dh.conn_id, "data conn with no pending dial"),
+        Entry::Vacant(_) => tracing::debug!(conn_id = dh.conn_id, "data conn with no pending dial"),
     }
     Ok(())
 }
@@ -2855,10 +2934,7 @@ async fn handle_client(mut client: TcpStream, hub: Arc<Hub>) -> Result<()> {
             (exits, key, host)
         }
     };
-    let Ok(mut connected) = hub
-        .connect_via(exits, &host, port, MAX_INFLIGHT_PER_NODE)
-        .await
-    else {
+    let Ok(mut connected) = hub.connect_via(exits, &host, port, For::Client).await else {
         reject(&mut client, &mode).await?;
         return Ok(());
     };
@@ -2963,7 +3039,7 @@ async fn handle_udp_associate(
         .into_iter()
         .filter(|exit| matches!(exit.id, ExitId::Node(_)))
         .collect();
-    let opened = match hub.open_udp(&exits, MAX_INFLIGHT_PER_NODE).await {
+    let opened = match hub.open_udp(&exits, For::Client).await {
         Ok(opened) => opened,
         Err(reason) => {
             tracing::debug!(%reason, "udp associate failed");
@@ -3357,7 +3433,14 @@ struct TokenInfo {
 #[derive(Deserialize)]
 struct NameReq {
     name: String,
-    /// Tokens only. Left out: new tokens grant access, existing ones keep theirs.
+    /// Tokens only. New ones grant access unless told not to.
+    access: Option<bool>,
+}
+
+/// A change to a token. What is left out stays as it is.
+#[derive(Deserialize)]
+struct TokenChange {
+    name: Option<String>,
     access: Option<bool>,
 }
 
@@ -3522,7 +3605,7 @@ fn admin_router(ctx: AdminCtx) -> Router {
         .route("/api/tokens", get(api_list_tokens).post(api_create_token))
         .route(
             "/api/tokens/:token",
-            delete(api_delete_token).patch(api_rename_token),
+            delete(api_delete_token).patch(api_change_token),
         )
         .route("/api/users", get(api_list_users).post(api_create_user))
         .route(
@@ -3612,7 +3695,7 @@ fn upstream_info(
         latency_ms: exit.latency_ms,
         last_checked: (last_checked > 0).then_some(last_checked),
         last_error: runtime.last_error.lock().unwrap().clone(),
-        active: runtime.in_flight.load(Ordering::Relaxed),
+        active: runtime.load.total(),
         dials: total,
         success_rate: success_pct(ok, total),
         bytes: runtime.bytes.load(Ordering::Relaxed),
@@ -4047,7 +4130,7 @@ async fn api_pool(
             ),
             last_error: error,
             bytes: bytes.get(&node.id.0).copied().unwrap_or(0),
-            active: node.in_flight.load(Ordering::Relaxed),
+            active: node.load.total(),
             since: Some(node.since),
             last_checked: None,
             version: Some(node.agent_version.clone()),
@@ -4112,7 +4195,7 @@ async fn api_pool(
                 ),
                 last_error: runtime.last_error.lock().unwrap().clone(),
                 bytes: runtime.bytes.load(Ordering::Relaxed),
-                active: runtime.in_flight.load(Ordering::Relaxed),
+                active: runtime.load.total(),
                 since: None,
                 last_checked: {
                     let ts = runtime.last_checked.load(Ordering::Relaxed);
@@ -4179,9 +4262,7 @@ async fn api_test_route(
         if remaining.is_zero() {
             break;
         }
-        let Some(_active) =
-            mux::InFlightGuard::try_new(exit.in_flight.clone(), MAX_INFLIGHT_PER_NODE)
-        else {
+        let Some(_active) = exit.slot(For::Client) else {
             continue;
         };
         let started = Instant::now();
@@ -4517,27 +4598,28 @@ async fn api_delete_token(
     Ok(StatusCode::NO_CONTENT)
 }
 
-/// Rename a token, which relabels its group. The label is re-read from the token
-/// name only when a node (re)connects, so already-connected nodes keep the old
-/// group label until they reconnect; new joins and reconnects get the new one.
-async fn api_rename_token(
+/// Rename a token, which relabels its group, or change what devices joining with
+/// it may do. The label is re-read from the token name only when a node
+/// (re)connects, so already-connected nodes keep the old group label until then.
+async fn api_change_token(
     State(ctx): State<AdminCtx>,
     headers: HeaderMap,
     Path(token): Path<String>,
-    Json(req): Json<NameReq>,
+    Json(req): Json<TokenChange>,
 ) -> Result<StatusCode, ApiError> {
     admin_mutate_ok(&headers, &ctx.token)?;
-    if let Err(error) = Store::validate_token_name(&req.name) {
-        return Err(ApiError::new(StatusCode::BAD_REQUEST, error.to_string()));
+    let store = &ctx.hub.store;
+    let mut found = false;
+    if let Some(name) = &req.name {
+        if let Err(error) = Store::validate_token_name(name) {
+            return Err(ApiError::new(StatusCode::BAD_REQUEST, error.to_string()));
+        }
+        found |= store.rename_token(&token, name).map_err(ise)?;
     }
-    let renamed = ctx.hub.store.rename_token(&token, &req.name).map_err(ise)?;
     if let Some(access) = req.access {
-        ctx.hub
-            .store
-            .set_token_access(&token, access)
-            .map_err(ise)?;
+        found |= store.set_token_access(&token, access).map_err(ise)?;
     }
-    if renamed {
+    if found {
         Ok(StatusCode::NO_CONTENT)
     } else {
         Err(ApiError::new(
@@ -4702,15 +4784,19 @@ pub(crate) fn approve_code_for(pubkey: &str, fingerprint: Option<&str>) -> Strin
     identity::approve_code(&hex::decode(pubkey).unwrap_or_default(), fingerprint)
 }
 
-/// Approve a waiting device. Without a body it may use the network too.
+/// Approve a waiting device. Without a body it only shares its connection, as
+/// before 0.6.
 async fn api_approve_pending(
     State(ctx): State<AdminCtx>,
     headers: HeaderMap,
     Path(pubkey): Path<String>,
-    body: Option<Json<AccessReq>>,
+    body: Bytes,
 ) -> Result<StatusCode, ApiError> {
     admin_mutate_ok(&headers, &ctx.token)?;
-    let access = body.is_none_or(|Json(req)| req.access);
+    let access = !body.is_empty()
+        && serde_json::from_slice::<AccessReq>(&body)
+            .map_err(|error| ApiError::new(StatusCode::BAD_REQUEST, error.to_string()))?
+            .access;
     let Some((_, name, ..)) = ctx
         .hub
         .store
@@ -4830,8 +4916,9 @@ fn remove_conn(nodes: &mut Vec<NodeEntry>, id: &NodeId, conn_seq: u64) -> bool {
 mod tests {
     use super::{
         admin_mutate_ok, admin_router, ct_eq, displace_and_push, effective_fails, parse_route,
-        proxy_pin_url, remove_conn, route_rank, success_pct, unix_now, AdminCtx, Hub, NodeEntry,
-        NodeId, NodeReport, ProbeFn, ProbeOk, ProbeTarget, Route, HEALTH_WINDOW_SECS, UNHEALTHY_AT,
+        proxy_pin_url, remove_conn, route_rank, success_pct, unix_now, AdminCtx, Hub, Load,
+        NodeEntry, NodeId, NodeReport, ProbeFn, ProbeOk, ProbeTarget, Route, HEALTH_WINDOW_SECS,
+        UNHEALTHY_AT,
     };
     use axum::http::{HeaderMap, HeaderValue, StatusCode};
     use base64::Engine as _;
@@ -6554,6 +6641,78 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn approving_gives_no_more_than_it_says() {
+        let store = Arc::new(crate::store::Store::open(":memory:").unwrap());
+        let hub = test_hub(
+            store.clone(),
+            Arc::new(|_| Box::pin(async { Err("unused".into()) })),
+        );
+        let address = start_admin(hub).await;
+        for (key, body, status, access) in [
+            ("aa", r#"{"access":true}"#, 204, true),
+            ("ab", r#"{"access":false}"#, 204, false),
+            ("ac", "", 204, false),
+            ("ad", r#"{"acces":false}"#, 400, false),
+            ("ae", "yes", 400, false),
+        ] {
+            store.add_pending(key, key, "CODE").unwrap();
+            let path = format!("/api/pending/{key}/approve");
+            let answer = admin_request(address, "POST", &path, body, true, true).await;
+            assert_eq!(answer.0, status, "{body}");
+            assert_eq!(store.is_node_approved(key).unwrap(), status == 204);
+            assert_eq!(store.node_access(key).unwrap(), access, "{body}");
+        }
+
+        // A token's permission can change without repeating its name.
+        store.add_token("tok", "phones").unwrap();
+        let change = r#"{"access":false}"#;
+        let answer = admin_request(address, "PATCH", "/api/tokens/tok", change, true, true).await;
+        assert_eq!(answer.0, 204);
+        assert!(!store.token_access("tok").unwrap());
+        assert_eq!(store.list_tokens().unwrap()[0].1, "phones");
+        let answer = admin_request(address, "PATCH", "/api/tokens/no", change, true, true).await;
+        assert_eq!(answer.0, 404);
+    }
+
+    #[tokio::test]
+    async fn only_the_device_that_was_asked_can_say_no() {
+        let store = Arc::new(crate::store::Store::open(":memory:").unwrap());
+        let hub = test_hub(
+            store,
+            Arc::new(|_| Box::pin(async { Err("unused".into()) })),
+        );
+        let (asked, mut requests) = mpsc::unbounded_channel();
+        let (other, _requests) = mpsc::unbounded_channel();
+        let asking = {
+            let (hub, asked) = (hub.clone(), asked.clone());
+            tokio::spawn(async move {
+                let dial = |conn_id, nonce| warren_proto::HubToNode::UdpOpen { conn_id, nonce };
+                hub.ask_device(&asked, dial, std::time::Duration::from_secs(5))
+                    .await
+                    .err()
+            })
+        };
+        let Some(warren_proto::HubToNode::UdpOpen { conn_id, .. }) = requests.recv().await else {
+            panic!("not asked");
+        };
+        hub.dial_failed(&other, conn_id, "meddling".into()).await;
+        hub.dial_failed(&asked, conn_id, "no route".into()).await;
+        assert_eq!(asking.await.unwrap().as_deref(), Some("no route"));
+    }
+
+    #[test]
+    fn a_computer_does_not_take_the_places_of_proxy_clients() {
+        let exit = entry("home", 1).snap();
+        let laptop: Vec<_> = std::iter::from_fn(|| exit.slot(super::For::Device)).collect();
+        assert_eq!(laptop.len(), super::MAX_FOR_DEVICES_OLD as usize);
+        let clients: Vec<_> = std::iter::from_fn(|| exit.slot(super::For::Client)).collect();
+        assert_eq!(clients.len(), super::MAX_FOR_CLIENTS as usize);
+        assert_eq!(exit.load.total() as usize, laptop.len() + clients.len());
+        drop(laptop);
+        assert_eq!(exit.load.total(), super::MAX_FOR_CLIENTS);
+    }
+
+    #[tokio::test]
     async fn admin_api_errors_return_json_error_bodies() {
         let store = Arc::new(crate::store::Store::open(":memory:").unwrap());
         let hub = test_hub(
@@ -6866,7 +7025,7 @@ mod tests {
             fails: Arc::new(AtomicU32::new(0)),
             last_fail: Arc::new(AtomicI64::new(0)),
             host_fails: Arc::new(Mutex::new(HashMap::new())),
-            in_flight: Arc::new(AtomicU32::new(0)),
+            load: Load::default(),
             protocol_version: 6,
             agent_version: "0.4.6".into(),
             info: Arc::new(Mutex::new(NodeReport::default())),

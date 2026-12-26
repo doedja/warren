@@ -143,7 +143,14 @@ impl Daemon {
         }
     }
 
+    /// Act on a change of the settings. The old connection counts for nothing
+    /// from here on, so whoever asks next hears so.
     fn restart_link(&self) {
+        let up = self.settings.borrow().link().is_some();
+        self.link.set_state(match up {
+            true => LinkState::Connecting,
+            false => LinkState::Off,
+        });
         self.restart.send_modify(|n| *n = n.wrapping_add(1));
     }
 
@@ -175,7 +182,6 @@ impl Daemon {
             let end = tokio::select! {
                 end = agent.connect(&config, self, drain) => end,
                 _ = restart.changed() => {
-                    self.link.set_state(LinkState::Off);
                     backoff = Backoff::default();
                     continue;
                 }
