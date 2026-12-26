@@ -1,11 +1,11 @@
-on run labels
-	set picture to ""
-	if (count of labels) > 1 and item 1 of labels is "--picture" then
-		set picture to item 2 of labels
-		if (count of labels) > 2 then
-			set labels to items 3 thru -1 of labels
+on run wantedLabels
+	set pictureFile to ""
+	if (count of wantedLabels) > 1 and item 1 of wantedLabels is "--picture" then
+		set pictureFile to item 2 of wantedLabels
+		if (count of wantedLabels) > 2 then
+			set wantedLabels to items 3 thru -1 of wantedLabels
 		else
-			set labels to {}
+			set wantedLabels to {}
 		end if
 	end if
 	tell application "System Events"
@@ -17,10 +17,10 @@ on run labels
 			end ignoring
 			delay 1
 			set theMenu to menu 1 of theIcon
-			set total to count of labels
-			repeat with n from 1 to total
-				set theItem to menu item (item n of labels) of theMenu
-				if n < total or picture is not "" then
+			set labelCount to count of wantedLabels
+			repeat with n from 1 to labelCount
+				set theItem to menu item (item n of wantedLabels) of theMenu
+				if n < labelCount or pictureFile is not "" then
 					click theItem
 					delay 1
 					set theMenu to menu 1 of theItem
@@ -29,8 +29,8 @@ on run labels
 				end if
 			end repeat
 		end tell
-		if picture is not "" then
-			do shell script "screencapture -x " & quoted form of picture
+		if pictureFile is not "" then
+			do shell script "screencapture -x " & quoted form of pictureFile
 			key code 53
 			key code 53
 		end if

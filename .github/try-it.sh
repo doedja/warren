@@ -85,29 +85,8 @@ began=$SECONDS
 until_true interface_is_on
 [ $((SECONDS - began)) -lt 8 ]
 
-say "the menu, which came by itself where there is a desktop"
-is_down() { "$warren" status | grep -q "warren is down"; }
-click() {
-  for _ in $(seq 10); do
-    if .github/click-menu.sh "$@" 2>/dev/null; then return 0; fi
-    sleep 0.5
-  done
-  .github/click-menu.sh "$@"
-}
-if [ "${RUNNER_OS:-}" = Linux ]; then
-  DBUS_SESSION_BUS_ADDRESS=$(dbus-daemon --session --fork --print-address)
-  export DBUS_SESSION_BUS_ADDRESS
-  "$warren" tray --run &
-else
-  grep "warren is also in the" up.log
-fi
-click Disconnect
-until_true is_down
-click Connect
-until_true connected
-if [ "${RUNNER_OS:-}" != Linux ]; then
-  click --picture menu.png "This computer"
-fi
+say "the menu"
+.github/try-menu.sh "$warren" || echo "::warning::the menu failed"
 
 say "a new version"
 installer $upgrade

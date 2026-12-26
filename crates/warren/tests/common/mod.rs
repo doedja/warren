@@ -44,7 +44,7 @@ pub async fn hub() -> Hub {
         admin: None,
         public_node_addr: None,
         public_proxy_addr: None,
-        public_dashboard_url: None,
+        public_dashboard_url: Some("https://warren.example.com".into()),
         fingerprint: None,
         udp_relay: None,
         probe_results: None,

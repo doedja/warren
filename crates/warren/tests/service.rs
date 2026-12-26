@@ -214,6 +214,49 @@ async fn an_exit_that_goes_away_is_not_replaced_by_the_own_connection() {
     std::fs::remove_dir_all(service.stop().await).unwrap();
 }
 
+/// What the menu lives on.
+#[tokio::test]
+async fn watching_shows_changes_as_they_happen() {
+    let hub = hub().await;
+    let service = Service::start("watch", false);
+    let (seen, mut sees) = tokio::sync::mpsc::unbounded_channel();
+    let ask = std::sync::Arc::new(tokio::sync::Notify::new());
+    let watching = {
+        let (client, ask) = (service.client().await, ask.clone());
+        tokio::spawn(async move { client.watch(|s| drop(seen.send(s)), &ask).await })
+    };
+    // Well before the regular look at who else is there.
+    let mut until = async |what: &str, looks: fn(&Status) -> bool| {
+        let next = async {
+            loop {
+                let status = sees.recv().await.expect("still watching");
+                if looks(&status) {
+                    return status;
+                }
+            }
+        };
+        let seen = timeout(Duration::from_secs(10), next).await;
+        seen.unwrap_or_else(|_| panic!("never saw: {what}"))
+    };
+    until("how it is now", |s| s.link == LinkState::Off).await;
+
+    service.up(&hub, Some("secret")).await;
+    let status = until("online", |s| s.link == LinkState::Online).await;
+    let dashboard = status.dashboard.as_deref();
+    assert_eq!(dashboard, Some("https://warren.example.com"));
+    let exit = Request::Use(Some("any".into()));
+    service.call(exit).await.unwrap();
+    until("the exit", |s| s.exit.is_some()).await;
+    service.call(Request::Down).await.unwrap();
+    until("down", |s| s.link == LinkState::Off).await;
+    // Nothing changed, but someone wants to know.
+    ask.notify_one();
+    until("an answer", |s| s.link == LinkState::Off).await;
+
+    watching.abort();
+    std::fs::remove_dir_all(service.stop().await).unwrap();
+}
+
 #[tokio::test]
 async fn a_taken_name_is_reported() {
     let hub = hub().await;
