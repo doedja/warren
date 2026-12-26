@@ -47,10 +47,10 @@ pub enum Stop {
 
 /// Run the service until `shutdown` flips.
 pub async fn run(paths: Paths, mut shutdown: watch::Receiver<bool>, stop: Stop) -> Result<()> {
-    paths.create()?;
     if paths.system {
         service::protect(&paths.dir)?;
     }
+    paths.create()?;
     let listener = Listener::bind(&paths)
         .await
         .context("open the control socket")?;

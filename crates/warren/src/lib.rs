@@ -5,6 +5,8 @@
 
 pub mod admin_ui;
 pub mod cli;
+#[cfg(windows)]
+mod closed_dir;
 pub mod conn;
 pub mod daemon;
 pub mod dns;
