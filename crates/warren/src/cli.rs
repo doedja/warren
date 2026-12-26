@@ -106,8 +106,21 @@ pub async fn up(args: UpArgs) -> Result<()> {
             service_ready().await?
         }
     };
+    let client = with_this_version(client).await?;
     client.call(Request::Up(change)).await?;
     follow().await
+}
+
+/// After installing a newer warren, the service still runs the old one. Set it up
+/// again if so.
+async fn with_this_version(client: Client) -> Result<Client> {
+    let ours = env!("CARGO_PKG_VERSION");
+    let theirs = client.status().await.map(|status| status.version);
+    let older = theirs.is_ok_and(|theirs| node::version_gt(ours, &theirs));
+    if older && Client::at(&Paths::system()).await.is_ok() {
+        install_service()?;
+    }
+    service_ready().await
 }
 
 /// Run the service in this process.
@@ -390,11 +403,9 @@ pub fn update() -> Result<()> {
             .args(["-NoProfile", "-Command", &script])
             .status()
     } else {
-        let fetch = format!(
-            "{{ command -v curl >/dev/null && curl -fsSL {0} || wget -qO- {0}; }} | sh -s -- --upgrade",
-            hub::INSTALL_SH
-        );
-        Command::new("sh").args(["-c", &fetch]).status()
+        Command::new("sh")
+            .args(["-c", &node::installer("--upgrade")])
+            .status()
     };
     if !status.context("run the installer")?.success() {
         anyhow::bail!("the update didn't finish");

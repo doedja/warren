@@ -91,7 +91,8 @@ Whatever listens on the device is reachable, on every port, and so are services
 that listen only on its own `localhost`.
 
 **Exits.** While you use an exit, all TCP, UDP and DNS leaves through it. If it
-goes offline, traffic stops instead of falling back to your own connection.
+goes offline, or the hub does, traffic stops instead of falling back to your own
+connection, also after a restart of the computer.
 Exits carry IPv4; IPv6 is refused meanwhile, so programs switch to IPv4 at once.
 Addresses on the network you are on, such as your printer, stay direct.
 
@@ -361,6 +362,11 @@ the dashboard.
   UDP; one association per client IP.
 - **On a Mac using an exit**, connections that come in from the internet to that
   Mac may not get their replies. Ones from its own network are fine.
+- **While a computer starts**, programs that run before warren does still use its
+  own connection, exit or not.
+- **Use one at a time:** an exit, or another VPN that takes all traffic.
+- **Containers** on Linux without systemd-resolved keep the resolver they started
+  with. If names stop working in one after `warren up` or `warren down`, restart it.
 
 ### Prometheus metrics
 

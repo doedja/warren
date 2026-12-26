@@ -10,7 +10,8 @@ hub=$work/hub
 db=$work/hub.db
 
 if [ "${RUNNER_OS:-}" = Windows ]; then
-  warren=$LOCALAPPDATA/warren/warren.exe
+  # Where the service's copy is. The installer's own is gone by the end of `up`.
+  warren=$PROGRAMFILES/warren/warren.exe
   installer() { powershell -NoProfile -ExecutionPolicy Bypass -File .github/install-here.ps1 "$@"; }
   up=-Up name=-Name upgrade=-Upgrade uninstall=-Uninstall
 else
@@ -84,7 +85,7 @@ say "and away"
 "$warren" leave
 installer $uninstall
 for left in "$warren" /etc/systemd/system/warren.service \
-  /Library/LaunchDaemons/com.warren.device.plist "${PROGRAMFILES:-}/warren/warren.exe"; do
+  /Library/LaunchDaemons/com.warren.device.plist "${LOCALAPPDATA:-}/warren/warren.exe"; do
   if [ -e "$left" ]; then
     echo "$left is still there"
     exit 1

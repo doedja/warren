@@ -64,7 +64,7 @@ pub fn install_device(operator: Option<String>) -> Result<()> {
     // Before it starts: it wouldn't take orders from a user it doesn't know.
     let paths = Paths::system();
     paths.create()?;
-    protect(&paths.dir);
+    protect(&paths.dir)?;
     let mut settings = Settings::load(&paths.settings())?;
     if operator.is_some() {
         settings.operator = operator;
@@ -113,14 +113,29 @@ pub fn install_node(argv: &[String]) -> Result<()> {
     Ok(())
 }
 
-/// The binary the device service runs.
+/// The binary the device service runs. (install.sh and install.ps1 know these
+/// places too.)
 fn service_binary() -> PathBuf {
     if cfg!(windows) {
         let programs = std::env::var("ProgramFiles").unwrap_or_else(|_| r"C:\Program Files".into());
         PathBuf::from(programs).join("warren").join("warren.exe")
+    } else if cfg!(target_os = "macos") && !only_root_writes(Path::new("/usr/local/bin")) {
+        // Homebrew gives /usr/local/bin to the user on Intel Macs.
+        "/Library/PrivilegedHelperTools/warren".into()
     } else {
         "/usr/local/bin/warren".into()
     }
+}
+
+/// Would a directory be root's alone to change? One that doesn't exist yet will be.
+fn only_root_writes(dir: &Path) -> bool {
+    #[cfg(unix)]
+    if let Ok(dir) = std::fs::metadata(dir) {
+        use std::os::unix::fs::MetadataExt;
+        return dir.uid() == 0 && dir.mode() & 0o022 == 0;
+    }
+    let _ = dir;
+    true
 }
 
 /// A service run by root must not run a file someone else can replace, so put
@@ -158,14 +173,71 @@ fn settle_binary() -> Result<PathBuf> {
 
 /// Close a directory to everyone but administrators. On Unix its mode already
 /// does that.
-pub fn protect(dir: &Path) {
-    if cfg!(windows) {
-        let dir = dir.to_string_lossy();
-        // By id, since the names are translated: SYSTEM and Administrators.
-        let (system, admins) = ("*S-1-5-18:(OI)(CI)F", "*S-1-5-32-544:(OI)(CI)F");
-        let grant = ["/inheritance:r", "/grant:r", system, "/grant:r", admins];
-        run_cmd_quiet("icacls", &[&[&*dir][..], &grant].concat());
+#[cfg(unix)]
+pub fn protect(_: &Path) -> Result<()> {
+    Ok(())
+}
+
+/// Close a directory to everyone but administrators. Anyone may create one in
+/// C:\ProgramData, and would keep a say in it and what is inside, so one that
+/// isn't an administrator's is replaced.
+#[cfg(not(unix))]
+pub fn protect(dir: &Path) -> Result<()> {
+    if !owned_by_admins(dir).with_context(|| format!("see who owns {}", dir.display()))? {
+        tracing::warn!(dir = %dir.display(), "someone else made this directory; starting afresh");
+        std::fs::remove_dir_all(dir).with_context(|| format!("replace {}", dir.display()))?;
+        std::fs::create_dir_all(dir)?;
+        let path = dir.to_string_lossy();
+        run_cmd_quiet("icacls", &[&*path, "/setowner", "*S-1-5-32-544"]);
     }
+    let dir = dir.to_string_lossy();
+    // By id, since the names are translated: SYSTEM and Administrators.
+    let (system, admins) = ("*S-1-5-18:(OI)(CI)F", "*S-1-5-32-544:(OI)(CI)F");
+    let grant = ["/inheritance:r", "/grant:r", system, "/grant:r", admins];
+    if !run_cmd_quiet("icacls", &[&[&*dir][..], &grant].concat()) {
+        anyhow::bail!("could not close {dir} to other users");
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn owned_by_admins(path: &Path) -> std::io::Result<bool> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Foundation::LocalFree;
+    use windows_sys::Win32::Security::Authorization::{GetNamedSecurityInfoW, SE_FILE_OBJECT};
+    use windows_sys::Win32::Security::{
+        IsWellKnownSid, WinBuiltinAdministratorsSid, WinLocalSystemSid, OWNER_SECURITY_INFORMATION,
+    };
+    let path: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+    let mut owner = std::ptr::null_mut();
+    let mut descriptor = std::ptr::null_mut();
+    // SAFETY: a terminated wide string and two places to write pointers to. The
+    // owner points into the descriptor, which is freed after its last use.
+    unsafe {
+        let error = GetNamedSecurityInfoW(
+            path.as_ptr(),
+            SE_FILE_OBJECT,
+            OWNER_SECURITY_INFORMATION,
+            &mut owner,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &mut descriptor,
+        );
+        if error != 0 {
+            return Err(std::io::Error::from_raw_os_error(error as i32));
+        }
+        let ours = [WinBuiltinAdministratorsSid, WinLocalSystemSid]
+            .iter()
+            .any(|kind| IsWellKnownSid(owner, *kind) != 0);
+        LocalFree(descriptor);
+        Ok(ours)
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
+fn owned_by_admins(_: &Path) -> std::io::Result<bool> {
+    Ok(true)
 }
 
 /// Let one more user read a file in a protected directory (Windows).
@@ -233,6 +305,8 @@ pub fn uninstall() -> Result<()> {
         binaries.push(service_binary());
     }
     remove_node_service();
+    // If it had to be stopped the hard way, it didn't do this itself.
+    crate::net::clean_up();
     for paths in [Paths::system(), Paths::user()] {
         remove_state(&paths);
     }
@@ -478,8 +552,12 @@ fn xml_escape(s: &str) -> String {
 }
 
 fn launchd_plist(label: &str, argv: &[String], log: Option<&str>) -> String {
-    let log = log.map_or(String::new(), |log| {
-        format!("<key>StandardOutPath</key><string>{log}</string>\n")
+    // By default it gets 20 seconds to stop, as long as connections get to finish.
+    let device = log.map_or(String::new(), |log| {
+        format!(
+            "<key>StandardOutPath</key><string>{log}</string>\n\
+             <key>ExitTimeOut</key><integer>30</integer>\n"
+        )
     });
     let args_xml: String = argv
         .iter()
@@ -493,7 +571,7 @@ fn launchd_plist(label: &str, argv: &[String], log: Option<&str>) -> String {
          <key>ProgramArguments</key><array>\n{args_xml}</array>\n\
          <key>RunAtLoad</key><true/>\n\
          <key>KeepAlive</key><true/>\n\
-         {log}\
+         {device}\
          </dict></plist>\n"
     )
 }

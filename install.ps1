@@ -46,6 +46,18 @@ function Stop-Warren {
   Start-Sleep -Milliseconds 500
 }
 
+# Make `warren` work in every new terminal, and in this one, from one place.
+function Set-Home($new) {
+  $before = [Environment]::GetEnvironmentVariable('Path', 'User')
+  $paths = @($before -split ';' | Where-Object { $_ -and $_ -notin $dir, $serviceDir })
+  if ($new) {
+    $paths += $new
+    if (($env:Path -split ';') -notcontains $new) { $env:Path += ";$new" }
+  }
+  $after = $paths -join ';'
+  if ($after -ne $before) { [Environment]::SetEnvironmentVariable('Path', $after, 'User') }
+}
+
 if (($Uninstall -or $Upgrade) -and -not $isAdmin -and (Test-Path $serviceDir)) {
   Write-Error 'warren: this needs an elevated PowerShell (Run as Administrator), since warren runs as a service here.'
   return
@@ -58,6 +70,7 @@ if ($Uninstall) {
   }
   Stop-Warren
   Remove-Item -Recurse -Force $dir, $serviceDir -ErrorAction SilentlyContinue
+  Set-Home $null
   Write-Host 'warren: uninstalled.'
   return
 }
@@ -74,12 +87,15 @@ if (-not $tag) { Write-Error 'warren: could not resolve the latest release tag.'
 $url = "https://github.com/$repo/releases/download/$tag/warren-$tag-windows-x86_64.zip"
 # Checksum asset is named after the archive WITHOUT its extension (.sha256, not .zip.sha256).
 $sumUrl = "https://github.com/$repo/releases/download/$tag/warren-$tag-windows-x86_64.sha256"
-New-Item -ItemType Directory -Force -Path $dir | Out-Null
 
-# Unpack next to the installed copy, and swap once it is verified: a running
-# warren.exe can't be overwritten.
-$unpacked = Join-Path $env:TEMP 'warren-unpacked'
-$zip = Join-Path $env:TEMP 'warren.zip'
+# Everything goes to a new directory first. As an administrator that is one only
+# administrators can write to: what is in it will run with their rights.
+$work = if ($isAdmin) { $env:ProgramFiles } else { $env:TEMP }
+$work = Join-Path $work "warren-setup-$([guid]::NewGuid())"
+New-Item -ItemType Directory -Path $work | Out-Null
+try {
+$unpacked = Join-Path $work 'new'
+$zip = Join-Path $work 'warren.zip'
 Write-Host "warren: downloading $url"
 Invoke-WebRequest -Uri $url -OutFile $zip -UseBasicParsing
 # Verify against the sha256 published next to the asset before extracting or
@@ -88,26 +104,21 @@ if ($env:WARREN_SKIP_VERIFY -ne '1') {
   # Download to a file and read as text. Invoke-WebRequest's .Content is a byte
   # array for octet-stream responses (GitHub serves the asset that way), which
   # would stringify the bytes instead of giving us the hash line.
-  $sumfile = Join-Path $env:TEMP 'warren.sha256'
+  $sumfile = Join-Path $work 'warren.sha256'
   try {
     Invoke-WebRequest -Uri $sumUrl -OutFile $sumfile -UseBasicParsing
   } catch {
-    Remove-Item $zip -ErrorAction SilentlyContinue
     Write-Error 'warren: could not fetch checksum. Set $env:WARREN_SKIP_VERIFY=1 to bypass (not recommended).'; return
   }
   $sumline = Get-Content $sumfile -Raw
-  Remove-Item $sumfile -ErrorAction SilentlyContinue
   $expected = (($sumline -split '\s+')[0]).Trim().ToLower()
   $actual = (Get-FileHash -Algorithm SHA256 -Path $zip).Hash.ToLower()
   if ($expected -ne $actual) {
-    Remove-Item $zip -ErrorAction SilentlyContinue
     Write-Error "warren: checksum mismatch (expected $expected, got $actual). Aborting."; return
   }
   Write-Host 'warren: checksum verified (sha256).'
 }
-Remove-Item -Recurse -Force $unpacked -ErrorAction SilentlyContinue
-Expand-Archive -Path $zip -DestinationPath $unpacked -Force
-Remove-Item $zip -ErrorAction SilentlyContinue
+Expand-Archive -Path $zip -DestinationPath $unpacked
 $found = Get-ChildItem -Path $unpacked -Recurse -Filter warren.exe | Select-Object -First 1
 if (-not $found) { Write-Error 'warren: warren.exe not found in archive.'; return }
 
@@ -115,26 +126,27 @@ if (-not $found) { Write-Error 'warren: warren.exe not found in archive.'; retur
 $running = @($tasks | Where-Object { Test-Task $_ })
 if ($Upgrade -or $Join -or $Hub) { Stop-Warren }
 $targets = @($dir)
-if ($Upgrade -and (Test-Path $serviceDir)) { $targets += $serviceDir }
+if ($Upgrade) {
+  $targets = @($dir, $serviceDir | Where-Object { Test-Path (Join-Path $_ 'warren.exe') })
+  if (-not $targets) { Write-Error "warren: nothing to upgrade; warren isn't installed here."; return }
+}
 foreach ($d in $targets) {
   New-Item -ItemType Directory -Force -Path $d | Out-Null
   # wintun.dll, the driver for the network interface, comes along.
   Copy-Item (Join-Path $found.DirectoryName '*') $d -Recurse -Force
 }
-Remove-Item -Recurse -Force $unpacked -ErrorAction SilentlyContinue
-Write-Host "warren: installed at $exe"
-
-# So `warren` works in every new terminal, and in this one.
-$path = [Environment]::GetEnvironmentVariable('Path', 'User')
-if (($path -split ';') -notcontains $dir) {
-  [Environment]::SetEnvironmentVariable('Path', "$path;$dir".TrimStart(';'), 'User')
+} finally {
+  Remove-Item -Recurse -Force $work -ErrorAction SilentlyContinue
 }
-if (($env:Path -split ';') -notcontains $dir) { $env:Path += ";$dir" }
 
 if ($Upgrade) {
+  Write-Host "warren: updated to $tag"
   foreach ($t in $running) { schtasks /Run /TN $t | Out-Null; Write-Host "warren: restarted $t" }
   return
 }
+Write-Host "warren: installed at $exe"
+
+Set-Home $dir
 
 if ($Up) {
   # Asks for administrator rights itself, once, to set up the service.
@@ -143,6 +155,11 @@ if ($Up) {
   if ($NoTls) { $a += '--no-tls' }
   if ($AutoUpdate) { $a += '--auto-update' }
   & $exe @a
+  # The service has its own copy, which updates itself. Use that one from here on.
+  if (Test-Path (Join-Path $serviceDir 'warren.exe')) {
+    Set-Home $serviceDir
+    Remove-Item -Recurse -Force $dir -ErrorAction SilentlyContinue
+  }
   return
 }
 

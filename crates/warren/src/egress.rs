@@ -86,7 +86,7 @@ impl Policy {
     pub fn check(&self, ip: IpAddr) -> Result<(), &'static str> {
         let ip = ip.to_canonical();
         let own = ip.is_loopback() || ip.is_unspecified();
-        if self.shields_up && (own || is_local(ip)) {
+        if self.shields_up && (own || is_local(ip) || is_mine(ip)) {
             return Err("this device doesn't accept connections (shields up)");
         }
         // Devices are reached through the hub. An exit that dialed one here would
@@ -98,6 +98,41 @@ impl Policy {
             return Err("this device doesn't share its internet connection");
         }
         Ok(())
+    }
+}
+
+/// Is this one of this computer's own addresses? Then that is also the address
+/// it would talk to it from.
+fn is_mine(ip: IpAddr) -> bool {
+    let any: IpAddr = if ip.is_ipv6() {
+        Ipv6Addr::UNSPECIFIED.into()
+    } else {
+        Ipv4Addr::UNSPECIFIED.into()
+    };
+    // Connecting a UDP socket sends nothing.
+    let from = std::net::UdpSocket::bind((any, 0)).and_then(|socket| {
+        socket.connect((ip, 9))?;
+        socket.local_addr()
+    });
+    from.is_ok_and(|from| from.ip() == ip)
+}
+
+/// Wait until the connection from `local` to `remote` is dead because this
+/// computer moved to another network: its address is gone, and there is a way to
+/// `remote` from another. The connection itself would take minutes to notice.
+pub async fn moved(local: SocketAddr, remote: SocketAddr) {
+    loop {
+        tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+        let mut own = local;
+        own.set_port(0);
+        if std::net::UdpSocket::bind(own).is_ok() {
+            continue;
+        }
+        if let Ok(socket) = udp(remote.ip()).await {
+            if socket.connect(remote).await.is_ok() {
+                return;
+            }
+        }
     }
 }
 

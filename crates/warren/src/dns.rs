@@ -70,9 +70,11 @@ pub fn question(msg: &[u8]) -> Option<Question> {
         return None;
     }
     let (name, at) = read_name(msg, HEADER)?;
+    let qtype = u16_at(msg, at)?;
+    let _class = u16_at(msg, at + 2)?;
     Some(Question {
         name,
-        qtype: u16_at(msg, at)?,
+        qtype,
         end: at + 4,
     })
 }
@@ -199,6 +201,14 @@ mod tests {
         assert_eq!(addresses(&none, 7), Some(vec![]));
         // A response is not a question.
         assert_eq!(question(&answer), None);
+    }
+
+    #[test]
+    fn half_a_query_is_no_question() {
+        let msg = query(7, "home-pc.warren").unwrap();
+        for length in 0..msg.len() {
+            assert_eq!(question(&msg[..length]), None, "{length}");
+        }
     }
 
     #[test]

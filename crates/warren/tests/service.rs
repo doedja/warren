@@ -306,6 +306,20 @@ async fn the_interface_carries_every_program() {
         );
     }
 
+    // After a restart that can't reach the hub, traffic waits for the exit too.
+    let dir = service.stop().await;
+    let settings = dir.join("device.json");
+    let saved = std::fs::read_to_string(&settings).unwrap();
+    let gone = saved.replace(&hub.node_addr.to_string(), "127.0.0.1:1");
+    assert_ne!(saved, gone);
+    std::fs::write(&settings, gone).unwrap();
+    let service = Service::run(dir, true);
+    let on = |s: &Status| matches!(s.interface, Interface::On { .. });
+    service.until("the interface without a hub", on).await;
+    for host in [OUTSIDE, "1.1.1.1"] {
+        connect(host.into(), 80).await.expect_err("it went around");
+    }
+
     service.call(Request::Use(None)).await.unwrap();
     sleep(Duration::from_secs(4)).await;
     let direct = connect(OUTSIDE.into(), 80).await.unwrap();
@@ -315,4 +329,33 @@ async fn the_interface_carries_every_program() {
     let after = connect(OUTSIDE.into(), 80).await.unwrap();
     assert_ne!(after.local_addr().unwrap().ip(), own);
     connect("home.warren".into(), port).await.unwrap_err();
+}
+
+/// Anyone may create a directory where the service keeps its files on Windows.
+#[cfg(windows)]
+#[test]
+#[ignore = "needs an administrator"]
+fn a_directory_someone_else_made_is_not_trusted() {
+    let dir = std::env::temp_dir().join(format!("warren-planted-{}", std::process::id()));
+    let icacls = |args: &[&str]| {
+        let mut icacls = std::process::Command::new("icacls");
+        let done = icacls.arg(&dir).args(args).output().unwrap();
+        String::from_utf8_lossy(&done.stdout).into_owned()
+    };
+    std::fs::create_dir_all(&dir).unwrap();
+    let planted = dir.join("device.json");
+    std::fs::write(&planted, "{}").unwrap();
+    icacls(&["/grant", "*S-1-1-0:(OI)(CI)F"]);
+    icacls(&["/setowner", "*S-1-5-32-545"]);
+    warren::service::protect(&dir).unwrap();
+    assert!(!planted.exists());
+    let rights = icacls(&[]);
+    assert!(!rights.contains("Everyone"), "{rights}");
+    assert_eq!(rights.matches("(F)").count(), 2, "{rights}");
+
+    // Ours by now, so it stays.
+    std::fs::write(&planted, "{}").unwrap();
+    warren::service::protect(&dir).unwrap();
+    assert!(planted.exists());
+    std::fs::remove_dir_all(&dir).unwrap();
 }

@@ -265,13 +265,15 @@ fn stop_routing() {
 
 /// Answer connections that came in from outside the way they came. Otherwise
 /// using an exit would cut off the ssh session it was typed in, and every
-/// server on this computer.
+/// server on this computer. (Answers of containers and virtual machines arrive
+/// here from their own interface.)
 fn keep_inbound() {
     let rules = format!(
         "table inet warren {{
             chain arriving {{
                 type filter hook prerouting priority mangle;
                 iifname != {{ \"{NAME}\", \"lo\" }} ct direction original ct mark set {FWMARK}
+                ct direction reply ct mark {FWMARK} meta mark set {FWMARK}
             }}
             chain leaving {{
                 type route hook output priority mangle;

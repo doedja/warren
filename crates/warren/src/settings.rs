@@ -1,6 +1,7 @@
 //! What `warren up` remembers on this device, and where it keeps it.
 
 use std::io;
+use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
@@ -33,6 +34,8 @@ pub struct Settings {
     pub auto_update: bool,
     /// Send this computer's traffic through another device or proxy.
     pub exit: Option<Exit>,
+    /// This device's address on the network, once it had one.
+    pub address: Option<Ipv4Addr>,
     /// The user who may control warren without being root.
     pub operator: Option<String>,
 }
@@ -51,6 +54,7 @@ impl Default for Settings {
             shields_up: false,
             auto_update: false,
             exit: None,
+            address: None,
             operator: None,
         }
     }
@@ -76,12 +80,18 @@ impl Settings {
         })
     }
 
+    /// This device's address, if all its traffic is to go through an exit now.
+    pub fn exit_address(&self) -> Option<Ipv4Addr> {
+        self.address.filter(|_| self.up && self.exit.is_some())
+    }
+
     pub fn apply(&mut self, change: Change) {
         if let Some(join) = change.join {
             if self.hub.as_deref() != Some(&join.hub) {
                 // A different network: nothing learned about the last one holds.
                 self.fingerprint = None;
                 self.exit = None;
+                self.address = None;
             }
             self.hub = Some(join.hub);
             self.tls = join.tls;
