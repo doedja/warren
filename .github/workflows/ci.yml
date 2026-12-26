@@ -36,12 +36,13 @@ jobs:
         run: .github/try-it.sh
 
   # macOS and Windows have their own code for services, the network interface and
-  # the control socket, so check those on the real thing.
+  # the control socket, so check those on the real thing. On Intel Macs Homebrew
+  # owns /usr/local/bin, so the service keeps its binary elsewhere.
   other-systems:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-latest, windows-latest]
+        os: [macos-latest, macos-15-intel, windows-latest]
     runs-on: ${{ matrix.os }}
     steps:
       - name: Checkout
