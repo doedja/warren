@@ -4,7 +4,7 @@
 
 // Without a menu for this system, most of this has nobody to use it.
 #![cfg_attr(
-    not(any(target_os = "linux", target_os = "macos")),
+    not(any(target_os = "linux", target_os = "macos", windows)),
     allow(dead_code, unused_imports)
 )]
 
@@ -13,7 +13,11 @@ mod icon;
 mod menu;
 #[cfg_attr(target_os = "linux", path = "linux.rs")]
 #[cfg_attr(target_os = "macos", path = "macos.rs")]
-#[cfg_attr(not(any(target_os = "linux", target_os = "macos")), path = "other.rs")]
+#[cfg_attr(windows, path = "windows.rs")]
+#[cfg_attr(
+    not(any(target_os = "linux", target_os = "macos", windows)),
+    path = "other.rs"
+)]
 mod system;
 #[cfg(any(windows, test))]
 mod windowless;

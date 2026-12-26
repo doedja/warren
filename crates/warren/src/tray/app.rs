@@ -201,9 +201,8 @@ impl App {
 
     /// Stop the one that runs, and wait until it has.
     pub fn stop(&self) {
-        if cfg!(windows) {
-            crate::service::run_cmd_quiet("taskkill", &["/F", "/IM", "warren-tray.exe"]);
-        }
+        #[cfg(windows)]
+        super::system::close();
         #[cfg(unix)]
         if self.running() {
             let pid = fs::read_to_string(self.lock()).ok();
@@ -215,6 +214,9 @@ impl App {
         let deadline = Instant::now() + Duration::from_secs(3);
         while self.running() && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(50));
+        }
+        if cfg!(windows) && self.running() {
+            crate::service::run_cmd_quiet("taskkill", &["/F", "/IM", "warren-tray.exe"]);
         }
     }
 }
@@ -385,6 +387,9 @@ fn login_plist(launcher: &Path) -> String {
 
 /// Windows has no plain way to write a shortcut, but its scripting host does.
 fn write_shortcut(at: &Path, program: &Path, icon: &Path) -> Result<()> {
+    if let Some(dir) = at.parent() {
+        fs::create_dir_all(dir).with_context(|| format!("make {}", dir.display()))?;
+    }
     let quote = |path: &Path| crate::service::ps_single_quote(&path.to_string_lossy());
     let script = format!(
         "$ErrorActionPreference='Stop'; \
