@@ -21,8 +21,31 @@ const DNS_KEY: &str = "State:/Network/Service/warren/DNS";
 
 /// Together all of IPv4, and each more specific than the default route, which
 /// can then stay as it is. Likewise for IPv6.
-const HALVES: [&str; 2] = ["0.0.0.0/1", "128.0.0.0/1"];
-const HALVES_V6: [&str; 2] = ["::/1", "8000::/1"];
+///
+/// Not from 0.0.0.0 and ::, though. For a socket bound to a network interface,
+/// the system finds the default route by looking up just that address, and has to
+/// find the real one: our own connections depend on it.
+const ALL: [&str; 8] = [
+    "1.0.0.0/8",
+    "2.0.0.0/7",
+    "4.0.0.0/6",
+    "8.0.0.0/5",
+    "16.0.0.0/4",
+    "32.0.0.0/3",
+    "64.0.0.0/2",
+    "128.0.0.0/1",
+];
+const ALL_V6: [&str; 9] = [
+    "64:ff9b::/96", // IPv4 addresses, on networks that translate
+    "100::/8",
+    "200::/7",
+    "400::/6",
+    "800::/5",
+    "1000::/4",
+    "2000::/3",
+    "4000::/2",
+    "8000::/1",
+];
 
 /// Every packet is preceded by its address family, in network byte order.
 const HEADER: usize = 4;
@@ -148,9 +171,8 @@ pub fn check() -> Result<(), String> {
 }
 
 /// Undo what a run that ended badly left behind. Routes went away with the
-/// interface, except the ones that turn IPv6 away.
+/// interface.
 pub fn clean_up() {
-    allow_ipv6();
     let _ = scutil(&format!("remove {DNS_KEY}\n"));
 }
 
@@ -188,23 +210,27 @@ impl System {
         if self.exit == Some(exit) {
             return Ok(());
         }
-        for half in HALVES {
+        let interface = ["-interface", &self.name];
+        for network in ALL {
             if exit {
-                add_route(half, &self.name)?;
+                add_route(network, &self.name)?;
             } else {
-                let route = ["-q", "-n", "delete", "-inet", "-net", half];
-                run_cmd_quiet("route", &[&route[..], &["-interface", &self.name]].concat());
+                let route = ["-q", "-n", "delete", "-inet", "-net", network];
+                run_cmd_quiet("route", &[&route[..], &interface].concat());
             }
         }
-        if exit {
-            // Exits carry IPv4. Refused at once, programs switch to it; let
-            // through, they would go around the exit.
-            for half in HALVES_V6 {
-                let route = ["-q", "-n", "add", "-inet6", "-net", half, "::1", "-reject"];
-                run_cmd_quiet("route", &route);
+        // Exits carry IPv4. Refused at once, programs switch to it; let through,
+        // they would go around the exit. The routes are on our interface since
+        // ones on loopback would also stop sockets bound to the real one.
+        for network in ALL_V6 {
+            if exit {
+                let route = ["-q", "-n", "add", "-inet6", "-net", network];
+                let args = [&route[..], &interface, &["-reject"]].concat();
+                run("route", &args)?;
+            } else {
+                let route = ["-q", "-n", "delete", "-inet6", "-net", network];
+                run_cmd_quiet("route", &[&route[..], &interface].concat());
             }
-        } else {
-            allow_ipv6();
         }
         // An empty match means every name. The search domain makes a bare
         // `ssh home-pc` work.
@@ -232,15 +258,6 @@ impl System {
 fn add_route(network: &str, interface: &str) -> Result<()> {
     let route = ["-q", "-n", "add", "-inet", "-net", network];
     run("route", &[&route[..], &["-interface", interface]].concat())
-}
-
-fn allow_ipv6() {
-    for half in HALVES_V6 {
-        run_cmd_quiet(
-            "route",
-            &["-q", "-n", "delete", "-inet6", "-net", half, "::1"],
-        );
-    }
 }
 
 /// Run a command that has to work, with what it said if it doesn't.

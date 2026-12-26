@@ -278,6 +278,21 @@ async fn the_interface_carries_every_program() {
     let mut answer = [0; 5];
     stream.read_exact(&mut answer).await.unwrap();
     assert_eq!(&answer, b"HTTP/");
+    // Exits carry IPv4, so IPv6 must not go around them.
+    let v6 = connect("2606:4700:4700::1111".into(), 443).await;
+    assert_ne!(v6.unwrap_err().kind(), std::io::ErrorKind::TimedOut);
+    #[cfg(target_os = "macos")]
+    {
+        let route = std::process::Command::new("route")
+            .args(["-n", "get", "-inet6", "2606:4700:4700::1111"])
+            .output()
+            .unwrap();
+        let route = String::from_utf8_lossy(&route.stdout);
+        assert!(
+            route.contains("REJECT") && route.contains("utun"),
+            "{route}"
+        );
+    }
 
     service.call(Request::Use(None)).await.unwrap();
     sleep(Duration::from_secs(4)).await;

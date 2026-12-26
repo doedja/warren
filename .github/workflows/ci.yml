@@ -65,7 +65,7 @@ jobs:
         timeout-minutes: 5
         run: |
           $built = cargo test --test service --no-run --message-format=json | ConvertFrom-Json
-          $test = ($built | Where-Object executable | Select-Object -Last 1).executable
+          $test = ($built | Where-Object { $_.executable -and $_.target.name -eq 'service' }).executable
           .github/get-wintun.ps1 (Split-Path $test)
           & $test --ignored
       - name: Build
