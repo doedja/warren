@@ -1,3 +1,4 @@
+use crate::peers;
 use crate::upstream::UpstreamSpec;
 use anyhow::Result;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior};
@@ -32,6 +33,40 @@ impl fmt::Debug for StoredUpstream {
             .field("created", &self.created)
             .finish()
     }
+}
+
+/// An approved device.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StoredNode {
+    pub pubkey: String,
+    pub name: String,
+    pub approved_at: i64,
+    /// May this device use the network (reach other devices, pick an exit), or
+    /// does it only share its own connection? Always false for devices approved
+    /// before 0.6, which joined when sharing was all a device could do.
+    pub access: bool,
+    /// Host part of the device's address on the network, once it has one.
+    pub addr: Option<u16>,
+}
+
+/// First device address handed out. Lower ones are reserved: 0 is the network,
+/// 1 is the resolver every device runs for itself.
+const FIRST_NODE_ADDR: u16 = 2;
+/// Last usable device address (65535 is the broadcast address).
+const LAST_NODE_ADDR: u16 = u16::MAX - 1;
+
+/// Add a column to a table created by an older version. SQLite has no
+/// `ADD COLUMN IF NOT EXISTS`.
+fn add_column(conn: &Connection, table: &str, column: &str, decl: &str) -> Result<()> {
+    let exists: bool = conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM pragma_table_info(?1) WHERE name = ?2)",
+        rusqlite::params![table, column],
+        |row| row.get(0),
+    )?;
+    if !exists {
+        conn.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {column} {decl}"))?;
+    }
+    Ok(())
 }
 
 /// Error returned when importing external proxies while no proxy users exist.
@@ -105,6 +140,25 @@ fn name_taken(
     )?)
 }
 
+/// Is `name` in use for this device, or too close to another device's to tell
+/// apart as `NAME.warren`? A device may keep a name it already has: before 0.6,
+/// `home_pc` and `home-pc` could both join.
+fn device_name_taken(conn: &Connection, name: &str, pubkey: &str) -> Result<bool> {
+    if name_taken(conn, name, None, Some(pubkey))? {
+        return Ok(true);
+    }
+    let label = peers::label(name);
+    let mut stmt = conn.prepare("SELECT pubkey, name FROM node_keys")?;
+    let devices = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+    let devices: Vec<(String, String)> = devices.collect::<rusqlite::Result<_>>()?;
+    let its_own = devices.iter().any(|(pk, n)| pk == pubkey && n == name);
+    Ok(!its_own
+        && !label.is_empty()
+        && devices
+            .iter()
+            .any(|(pk, n)| pk != pubkey && peers::label(n) == label))
+}
+
 fn validate_upstream_name(name: &str) -> Result<()> {
     if name.is_empty()
         || name.len() > 63
@@ -160,6 +214,20 @@ impl Store {
                 created INTEGER NOT NULL
             );
             CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);",
+        )?;
+        // 0.6: devices can use the network, not just share. Default 0 so that
+        // upgrading never lets an already-enrolled device (or a join code already
+        // handed out) reach the others; new rows say what was decided.
+        // (On devices, NULL means nobody has decided yet.)
+        add_column(&conn, "node_keys", "access", "INTEGER")?;
+        add_column(&conn, "node_keys", "addr", "INTEGER")?;
+        // The token a device joined with; its name is the device's group.
+        add_column(&conn, "node_keys", "token", "TEXT")?;
+        add_column(
+            &conn,
+            "enroll_tokens",
+            "access",
+            "INTEGER NOT NULL DEFAULT 0",
         )?;
         // Older hubs stored a blank `WARREN_ENROLL_TOKEN` (Compose's default) as a
         // real token, which auto-approved any node that sent an empty one. Drop
@@ -239,10 +307,42 @@ impl Store {
             .map(|d| d.as_secs() as i64)
             .unwrap_or(0);
         conn.execute(
-            "INSERT OR REPLACE INTO enroll_tokens (token, name, created) VALUES (?1, ?2, ?3)",
+            // An existing token keeps its access setting: hubs configured with a
+            // fixed token re-add it on every start.
+            "INSERT INTO enroll_tokens (token, name, created, access) VALUES (?1, ?2, ?3, 1)
+             ON CONFLICT (token) DO UPDATE SET name = ?2, created = ?3",
             rusqlite::params![token, name, created],
         )?;
         Ok(())
+    }
+
+    /// Whether devices that join with this token may use the network. False for
+    /// an unknown token.
+    pub fn token_access(&self, token: &str) -> Result<bool> {
+        let conn = self.conn.lock().unwrap();
+        Ok(conn
+            .query_row(
+                "SELECT access FROM enroll_tokens WHERE token = ?1",
+                rusqlite::params![token],
+                |row| row.get(0),
+            )
+            .optional()?
+            .unwrap_or(false))
+    }
+
+    /// Change what the NEXT devices joining with this token may do. Devices that
+    /// already joined keep their own setting. Returns false if no such token.
+    /// (2 stands for "yes, but not from the start"; see
+    /// [`Self::grant_access_if_undecided`].)
+    pub fn set_token_access(&self, token: &str, access: bool) -> Result<bool> {
+        let conn = self.conn.lock().unwrap();
+        let updated = conn.execute(
+            "UPDATE enroll_tokens SET access = CASE
+                 WHEN NOT ?2 THEN 0 WHEN access = 1 THEN 1 ELSE 2 END
+             WHERE token = ?1",
+            rusqlite::params![token, access],
+        )?;
+        Ok(updated > 0)
     }
 
     pub fn list_tokens(&self) -> Result<Vec<(String, String, i64)>> {
@@ -280,24 +380,6 @@ impl Store {
             rusqlite::params![token],
         )?;
         Ok(removed > 0)
-    }
-
-    /// The group label for a token: its name, if the token exists and the name is
-    /// non-empty. A node that enrolled with this token belongs to that group, so a
-    /// client can route to the whole group with `user-group-NAME`. Returns None
-    /// for an unknown token or a token with an empty name (ungrouped).
-    pub fn token_name(&self, token: &str) -> Result<Option<String>> {
-        let conn = self.conn.lock().unwrap();
-        match conn.query_row(
-            "SELECT name FROM enroll_tokens WHERE token = ?1",
-            rusqlite::params![token],
-            |r| r.get::<_, String>(0),
-        ) {
-            Ok(name) if !name.is_empty() => Ok(Some(name)),
-            Ok(_) => Ok(None),
-            Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
-            Err(e) => Err(e.into()),
-        }
     }
 
     pub fn token_valid(&self, token: &str) -> Result<bool> {
@@ -691,8 +773,8 @@ impl Store {
 
     /// Approve a node pubkey (and drop any matching pending entry), respecting
     /// the shared exit-name namespace just like automatic enrollment.
-    pub fn approve_node(&self, pubkey: &str, name: &str) -> Result<()> {
-        if !self.approve_node_if_name_free(pubkey, name)? {
+    pub fn approve_node(&self, pubkey: &str, name: &str, access: bool) -> Result<()> {
+        if !self.approve_node_if_name_free(pubkey, name, access)? {
             anyhow::bail!("exit name is already in use");
         }
         Ok(())
@@ -701,15 +783,22 @@ impl Store {
     /// Check and approve in one transaction so simultaneous imports and node
     /// enrollments cannot claim the same selector. The node's own key is excluded
     /// so reconnecting with its existing name remains valid.
-    pub fn approve_node_if_name_free(&self, pubkey: &str, name: &str) -> Result<bool> {
+    pub fn approve_node_if_name_free(
+        &self,
+        pubkey: &str,
+        name: &str,
+        access: bool,
+    ) -> Result<bool> {
         let mut conn = self.conn.lock().unwrap();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        if name_taken(&tx, name, None, Some(pubkey))? {
+        if device_name_taken(&tx, name, pubkey)? {
             return Ok(false);
         }
         tx.execute(
-            "INSERT OR REPLACE INTO node_keys (pubkey, name, approved_at) VALUES (?1, ?2, ?3)",
-            rusqlite::params![pubkey, name, Self::now()],
+            // Keep the address of a device that is approved again.
+            "INSERT INTO node_keys (pubkey, name, approved_at, access) VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT (pubkey) DO UPDATE SET name = ?2, approved_at = ?3, access = ?4",
+            rusqlite::params![pubkey, name, Self::now(), access],
         )?;
         tx.execute(
             "DELETE FROM pending_nodes WHERE pubkey = ?1",
@@ -736,24 +825,153 @@ impl Store {
     /// The check also covers offline nodes, whose pins must remain unambiguous.
     pub fn node_name_taken_by_other(&self, name: &str, pubkey: &str) -> Result<bool> {
         let conn = self.conn.lock().unwrap();
-        name_taken(&conn, name, None, Some(pubkey))
+        device_name_taken(&conn, name, pubkey)
     }
 
-    pub fn list_nodes(&self) -> Result<Vec<(String, String, i64)>> {
+    pub fn list_nodes(&self) -> Result<Vec<StoredNode>> {
         let conn = self.conn.lock().unwrap();
-        let mut stmt = conn.prepare("SELECT pubkey, name, approved_at FROM node_keys")?;
+        let mut stmt = conn.prepare(
+            "SELECT pubkey, name, approved_at, COALESCE(access, 0), addr FROM node_keys",
+        )?;
         let rows = stmt.query_map([], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, i64>(2)?,
-            ))
+            Ok(StoredNode {
+                pubkey: row.get(0)?,
+                name: row.get(1)?,
+                approved_at: row.get(2)?,
+                access: row.get(3)?,
+                addr: row.get(4)?,
+            })
         })?;
-        let mut out = Vec::new();
-        for r in rows {
-            out.push(r?);
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// May this device use the network? False for an unknown key.
+    pub fn node_access(&self, pubkey: &str) -> Result<bool> {
+        let conn = self.conn.lock().unwrap();
+        Ok(conn
+            .query_row(
+                "SELECT COALESCE(access, 0) FROM node_keys WHERE pubkey = ?1",
+                rusqlite::params![pubkey],
+                |row| row.get(0),
+            )
+            .optional()?
+            .unwrap_or(false))
+    }
+
+    pub fn set_node_access(&self, pubkey: &str, access: bool) -> Result<bool> {
+        let conn = self.conn.lock().unwrap();
+        let updated = conn.execute(
+            "UPDATE node_keys SET access = ?2 WHERE pubkey = ?1",
+            rusqlite::params![pubkey, access],
+        )?;
+        Ok(updated > 0)
+    }
+
+    /// Remember which token a device joined with, so it stays in that token's
+    /// group without having to present it again.
+    pub fn set_node_token(&self, pubkey: &str, token: &str) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE node_keys SET token = ?2 WHERE pubkey = ?1",
+            rusqlite::params![pubkey, token],
+        )?;
+        Ok(())
+    }
+
+    /// The group a device belongs to: the current name of the token it joined
+    /// with. None if it was approved by hand or the token is gone or unnamed.
+    pub fn node_group(&self, pubkey: &str) -> Result<Option<String>> {
+        let conn = self.conn.lock().unwrap();
+        Ok(conn
+            .query_row(
+                "SELECT t.name FROM node_keys n JOIN enroll_tokens t ON t.token = n.token
+                 WHERE n.pubkey = ?1 AND t.name != ''",
+                rusqlite::params![pubkey],
+                |row| row.get(0),
+            )
+            .optional()?)
+    }
+
+    /// Let a device from before 0.6 use the network because it joined again with a
+    /// new code, unless an admin has already said yes or no. A token that got the
+    /// permission later doesn't count: it may be the one the device always had,
+    /// and sends whenever it connects.
+    pub fn grant_access_if_undecided(&self, pubkey: &str, token: &str) -> Result<bool> {
+        let conn = self.conn.lock().unwrap();
+        let updated = conn.execute(
+            "UPDATE node_keys SET access = 1 WHERE pubkey = ?1 AND access IS NULL
+             AND EXISTS (SELECT 1 FROM enroll_tokens WHERE token = ?2 AND access = 1)",
+            rusqlite::params![pubkey, token],
+        )?;
+        Ok(updated > 0)
+    }
+
+    /// Follow a device that reconnects under a new name, so its old name is free
+    /// again. Returns false (and changes nothing) if another exit has the name.
+    pub fn rename_node(&self, pubkey: &str, name: &str) -> Result<bool> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if device_name_taken(&tx, name, pubkey)? {
+            return Ok(false);
         }
-        Ok(out)
+        tx.execute(
+            "UPDATE node_keys SET name = ?2 WHERE pubkey = ?1 AND name != ?2",
+            rusqlite::params![pubkey, name],
+        )?;
+        tx.commit()?;
+        Ok(true)
+    }
+
+    /// The host part of an approved device's address, assigning the next free one
+    /// the first time. It stays with the key until the device is removed, and even
+    /// then others get theirs from further on, so an address someone wrote down
+    /// doesn't lead to another device soon. None if the key is not approved or
+    /// every address is taken.
+    pub fn node_addr(&self, pubkey: &str) -> Result<Option<u16>> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let current: Option<Option<u16>> = tx
+            .query_row(
+                "SELECT addr FROM node_keys WHERE pubkey = ?1",
+                rusqlite::params![pubkey],
+                |row| row.get(0),
+            )
+            .optional()?;
+        match current {
+            None => return Ok(None),
+            Some(Some(addr)) => return Ok(Some(addr)),
+            Some(None) => {}
+        }
+        let taken: std::collections::HashSet<u16> = {
+            let mut stmt = tx.prepare("SELECT addr FROM node_keys WHERE addr IS NOT NULL")?;
+            let rows = stmt.query_map([], |row| row.get(0))?;
+            rows.collect::<rusqlite::Result<_>>()?
+        };
+        let last: u16 = tx
+            .query_row(
+                "SELECT value FROM settings WHERE key = 'last_addr'",
+                [],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(0);
+        let mut onwards =
+            (last.saturating_add(1)..=LAST_NODE_ADDR).chain(FIRST_NODE_ADDR..=LAST_NODE_ADDR);
+        let Some(addr) = onwards.find(|a| *a >= FIRST_NODE_ADDR && !taken.contains(a)) else {
+            return Ok(None);
+        };
+        tx.execute(
+            "INSERT INTO settings (key, value) VALUES ('last_addr', ?1)
+             ON CONFLICT (key) DO UPDATE SET value = ?1",
+            rusqlite::params![addr.to_string()],
+        )?;
+        tx.execute(
+            "UPDATE node_keys SET addr = ?2 WHERE pubkey = ?1",
+            rusqlite::params![pubkey, addr],
+        )?;
+        tx.commit()?;
+        Ok(Some(addr))
     }
 
     pub fn delete_node(&self, pubkey: &str) -> Result<bool> {
@@ -767,9 +985,10 @@ impl Store {
 
     // --- pending nodes (awaiting approval) ------------------------------------
 
-    /// Record a pubkey awaiting admin approval (no-op if already pending). Capped
-    /// so an attacker flooding unsigned/invalid Hellos cannot grow the table
-    /// without bound; once full, only already-pending keys are refreshed.
+    /// Record a pubkey awaiting admin approval, or follow its new name if it is
+    /// already waiting. Capped so an attacker flooding unsigned/invalid Hellos
+    /// cannot grow the table without bound; once full, only already-pending keys
+    /// are refreshed.
     pub fn add_pending(&self, pubkey: &str, name: &str, code: &str) -> Result<()> {
         const MAX_PENDING: i64 = 256;
         let conn = self.conn.lock().unwrap();
@@ -788,7 +1007,8 @@ impl Store {
             }
         }
         conn.execute(
-            "INSERT OR IGNORE INTO pending_nodes (pubkey, name, code, first_seen) VALUES (?1, ?2, ?3, ?4)",
+            "INSERT INTO pending_nodes (pubkey, name, code, first_seen) VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT (pubkey) DO UPDATE SET name = ?2",
             rusqlite::params![pubkey, name, code, Self::now()],
         )?;
         Ok(())
@@ -880,8 +1100,8 @@ mod tests {
         let spec = parse_line("proxy.example:80", Scheme::Http).unwrap();
         store.add_upstream("shared", &spec, None)?;
         assert!(store.node_name_taken_by_other("SHARED", "node-key")?);
-        assert!(!store.approve_node_if_name_free("node-key", "Shared")?);
-        assert!(store.approve_node_if_name_free("node-key", "device")?);
+        assert!(!store.approve_node_if_name_free("node-key", "Shared", true)?);
+        assert!(store.approve_node_if_name_free("node-key", "device", true)?);
         assert!(store.name_taken("DEVICE")?);
         assert!(store
             .add_upstream(
@@ -980,15 +1200,94 @@ mod tests {
         store.add_token("t", "n")?;
         assert!(store.token_valid("t")?);
         assert!(!store.token_valid("z")?);
-        // token_name is the group label; unknown -> None.
-        assert_eq!(store.token_name("t")?, Some("n".to_string()));
-        assert_eq!(store.token_name("z")?, None);
-        // rename relabels the group; unknown token -> false.
+        // A device's group is the current name of the token it joined with.
+        store.approve_node("pk", "phone", true)?;
+        assert_eq!(store.node_group("pk")?, None);
+        store.set_node_token("pk", "t")?;
+        assert_eq!(store.node_group("pk")?, Some("n".to_string()));
         assert!(store.rename_token("t", "residential")?);
-        assert_eq!(store.token_name("t")?, Some("residential".to_string()));
+        assert_eq!(store.node_group("pk")?, Some("residential".to_string()));
         assert!(!store.rename_token("z", "x")?);
         assert!(store.delete_token("t")?);
         assert!(!store.token_valid("t")?);
+        assert_eq!(store.node_group("pk")?, None);
+        Ok(())
+    }
+
+    /// Upgrading must not hand existing devices or tokens a permission nobody
+    /// gave them: before 0.6 a node could only share.
+    #[test]
+    fn devices_and_tokens_from_before_access_stay_without_it() -> Result<()> {
+        let path = std::env::temp_dir().join(format!("warren-access-{}.db", std::process::id()));
+        let path = path.to_str().unwrap();
+        let _ = std::fs::remove_file(path);
+        rusqlite::Connection::open(path)?.execute_batch(
+            "CREATE TABLE enroll_tokens (token TEXT PRIMARY KEY, name TEXT NOT NULL, created INTEGER NOT NULL);
+             CREATE TABLE node_keys (pubkey TEXT PRIMARY KEY, name TEXT NOT NULL, approved_at INTEGER NOT NULL);
+             INSERT INTO enroll_tokens VALUES ('old', 'old', 1);
+             INSERT INTO node_keys VALUES ('pk', 'phone', 1);",
+        )?;
+        let store = Store::open(path)?;
+        assert!(!store.node_access("pk")?);
+        assert!(!store.token_access("old")?);
+        // The hub re-adds its own token on every start; that is not consent.
+        store.add_token("old", "old")?;
+        assert!(!store.token_access("old")?);
+        store.add_token("new", "new")?;
+        assert!(store.token_access("new")?);
+        // Switching the old token on is for devices that join from now on, not
+        // for those that have always had it.
+        assert!(store.set_token_access("old", true)?);
+        assert!(store.token_access("old")?);
+        store.grant_access_if_undecided("pk", "old")?;
+        assert!(!store.node_access("pk")?);
+        // A decision, once made, is not overruled by a token.
+        assert!(store.set_node_access("pk", false)?);
+        store.grant_access_if_undecided("pk", "new")?;
+        assert!(!store.node_access("pk")?);
+        assert!(store.set_node_access("pk", true)?);
+        assert!(store.node_access("pk")?);
+        // Addresses are stable and distinct.
+        store.approve_node("pk2", "laptop", true)?;
+        let (one, two) = (store.node_addr("pk")?, store.node_addr("pk2")?);
+        assert_eq!((one, two), (Some(2), Some(3)));
+        assert_eq!(one, store.node_addr("pk")?);
+        // A removed device's address isn't the next one's.
+        store.delete_node("pk2")?;
+        store.approve_node("pk3", "tablet", true)?;
+        assert_eq!(store.node_addr("pk3")?, Some(4));
+        store.set_setting("last_addr", &LAST_NODE_ADDR.to_string())?;
+        store.approve_node("pk4", "tv", true)?;
+        assert_eq!(store.node_addr("pk4")?, Some(3));
+        drop(store);
+        let _ = std::fs::remove_file(path);
+        Ok(())
+    }
+
+    #[test]
+    fn two_devices_never_answer_to_one_name() -> Result<()> {
+        let store = Store::open(":memory:")?;
+        assert!(store.approve_node_if_name_free("a", "home-pc", true)?);
+        for close in ["home_pc", "HOME.PC", "home-pc.local", "home-pc"] {
+            assert!(
+                !store.approve_node_if_name_free("b", close, true)?,
+                "{close}"
+            );
+            assert!(store.node_name_taken_by_other(close, "b")?, "{close}");
+        }
+        assert!(store.approve_node_if_name_free("b", "nas", true)?);
+        assert!(!store.rename_node("b", "home_pc")?);
+        assert!(store.rename_node("a", "Home PC")?);
+        // Two that joined before this was checked can both stay.
+        store.conn.lock().unwrap().execute(
+            "INSERT INTO node_keys (pubkey, name, approved_at) VALUES ('c', 'home_pc', 1)",
+            [],
+        )?;
+        assert!(!store.node_name_taken_by_other("home_pc", "c")?);
+        assert!(store.rename_node("a", "Home PC")?);
+        // Names without a usable letter have no NAME.warren to share.
+        assert!(store.approve_node_if_name_free("d", "电视", true)?);
+        assert!(store.approve_node_if_name_free("e", "手机", true)?);
         Ok(())
     }
 
@@ -1082,7 +1381,7 @@ mod tests {
     #[test]
     fn node_name_uniqueness() {
         let store = Store::open(":memory:").unwrap();
-        store.approve_node("pk-a", "phone").unwrap();
+        store.approve_node("pk-a", "phone", true).unwrap();
         // Same name, different key -> taken. Case-insensitive.
         assert!(store.node_name_taken_by_other("phone", "pk-b").unwrap());
         assert!(store.node_name_taken_by_other("PHONE", "pk-b").unwrap());
@@ -1095,14 +1394,22 @@ mod tests {
     #[test]
     fn atomic_approve_respects_name_ownership() {
         let store = Store::open(":memory:").unwrap();
-        assert!(store.approve_node_if_name_free("pk-a", "phone").unwrap());
+        assert!(store
+            .approve_node_if_name_free("pk-a", "phone", true)
+            .unwrap());
         // Different key, same name (any case): refused, nothing inserted.
-        assert!(!store.approve_node_if_name_free("pk-b", "PHONE").unwrap());
+        assert!(!store
+            .approve_node_if_name_free("pk-b", "PHONE", true)
+            .unwrap());
         assert!(!store.is_node_approved("pk-b").unwrap());
         // Same key re-approving its own name: fine (reconnect path).
-        assert!(store.approve_node_if_name_free("pk-a", "phone").unwrap());
+        assert!(store
+            .approve_node_if_name_free("pk-a", "phone", true)
+            .unwrap());
         // Free name: fine.
-        assert!(store.approve_node_if_name_free("pk-b", "laptop").unwrap());
+        assert!(store
+            .approve_node_if_name_free("pk-b", "laptop", true)
+            .unwrap());
     }
 
     #[test]

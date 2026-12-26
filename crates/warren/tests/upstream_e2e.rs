@@ -396,6 +396,7 @@ async fn start_hub_with_auth(
                 admin: None,
                 public_node_addr: None,
                 public_proxy_addr: None,
+                public_dashboard_url: None,
                 fingerprint: None,
                 udp_relay: relay,
                 probe_results: Some(probe_rx),

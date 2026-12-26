@@ -3,11 +3,11 @@ resolver = "2"
 members = ["crates/warren-proto", "crates/warren"]
 
 [workspace.package]
-version = "0.5.1"
+version = "0.6.0"
 edition = "2021"
 license = "Apache-2.0"
 repository = "https://github.com/doedja/warren"
-rust-version = "1.89"
+rust-version = "1.91"
 
 [workspace.dependencies]
 # shared across crates; pinned loosely, real versions resolved by Cargo.lock

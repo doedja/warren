@@ -104,37 +104,23 @@ fn printed<'a>(output: &'a str, prefix: &str) -> &'a str {
         .trim()
 }
 
-fn extract_enroll_token(output: &str) -> &str {
-    // "enroll token  TOKEN      fingerprint  FP"
-    output
-        .lines()
-        .find(|line| line.contains("enroll token"))
-        .and_then(|line| {
-            line.split_whitespace().nth(2) // skip "enroll" and "token"
-        })
-        .unwrap()
+/// The code in the "add device" command.
+fn join_code(output: &str) -> warren::joincode::Join {
+    let command = printed(output, "add device ");
+    assert!(command.starts_with("curl "), "{command}");
+    warren::joincode::decode(command.rsplit(' ').next().unwrap()).unwrap()
 }
 
-fn extract_fingerprint(output: &str) -> &str {
-    // "enroll token  TOKEN      fingerprint  FP"
-    output
-        .lines()
-        .find(|line| line.trim_start().starts_with("enroll token"))
-        .and_then(|line| line.split("fingerprint").nth(1).map(|s| s.trim()))
-        .unwrap()
+fn extract_enroll_token(output: &str) -> String {
+    join_code(output).token.unwrap()
 }
 
+/// The dashboard link signs in by itself: http://...:9000/#key=TOKEN
 fn extract_admin_token(output: &str) -> &str {
-    // "dashboard   http://...   (login: any user / TOKEN)"
-    output
-        .lines()
-        .find(|line| line.contains("dashboard"))
-        .and_then(|line| {
-            line.split(" / ")
-                .nth(1)
-                .map(|s| s.trim_end_matches(')').trim())
-        })
+    printed(output, "dashboard ")
+        .split_once("/#key=")
         .unwrap()
+        .1
 }
 
 fn db_path(dir: &TestDir) -> String {
@@ -174,17 +160,19 @@ fn join_command_contains_public_address_token_and_tls_pin() {
     for token in [Some("explicit-secret"), Some("explicit-secret\n"), Some("")] {
         let dir = TestDir::new();
         let output = startup(&dir, token, Some("hub.example.com:7000"));
-        let code = printed(&output, "add device  warren node run --join ");
-        let join = warren::joincode::decode(code).unwrap();
+        let join = join_code(&output);
         assert_eq!(join.hub, "hub.example.com:7000");
         assert!(join.tls);
         assert_eq!(
             join.fingerprint.as_deref(),
-            Some(extract_fingerprint(&output))
+            Some(
+                warren::tls::load_fingerprint_from_dir(dir.0.to_str().unwrap())
+                    .unwrap()
+                    .as_str()
+            )
         );
-        let secret = extract_enroll_token(&output);
+        let secret = join.token.unwrap();
         assert!(!secret.is_empty());
-        assert_eq!(join.token.as_deref(), Some(secret));
         if token != Some("") {
             assert_eq!(secret, "explicit-secret");
         }
@@ -200,7 +188,7 @@ fn unset_and_empty_public_addresses_omit_join_command() {
     for address in [None, Some(""), Some(" ")] {
         let output = startup(&TestDir::new(), None, address);
         // Either auto-detection worked and we got a join code, or we got the hint
-        let has_join_code = output.contains("add device  warren node run --join");
+        let has_join_code = output.contains("| sh -s -- up ");
         let has_hint = output.contains("set --public-node-addr");
         assert!(
             has_join_code || has_hint,
@@ -216,11 +204,6 @@ fn legacy_empty_token_is_removed_and_a_secret_minted() {
     let output = startup(&dir, Some(""), Some("hub.example.com:7000"));
     let secret = extract_enroll_token(&output);
     assert!(!secret.is_empty());
-    let code = printed(&output, "add device  warren node run --join ");
-    assert_eq!(
-        warren::joincode::decode(code).unwrap().token.as_deref(),
-        Some(secret)
-    );
     let store = warren::store::Store::open(&db_path(&dir)).unwrap();
     let tokens = store.list_tokens().unwrap();
     assert_eq!(tokens.len(), 1);
@@ -234,11 +217,6 @@ fn legacy_empty_token_does_not_shadow_an_explicit_one() {
     seed_legacy_empty_token(&dir);
     let output = startup(&dir, Some("explicit-secret"), Some("hub.example.com:7000"));
     assert_eq!(extract_enroll_token(&output), "explicit-secret");
-    let code = printed(&output, "add device  warren node run --join ");
-    assert_eq!(
-        warren::joincode::decode(code).unwrap().token.as_deref(),
-        Some("explicit-secret")
-    );
     let store = warren::store::Store::open(&db_path(&dir)).unwrap();
     assert_eq!(store.list_tokens().unwrap().len(), 1);
     assert!(!store.token_valid("").unwrap());
@@ -292,15 +270,12 @@ fn admin_token_can_be_overridden() {
     let output1 = startup(&dir, None, Some("hub.example.com:7000"));
     let _token1 = extract_admin_token(&output1);
 
-    // Second start with explicit override (must provide both listen and token)
+    // Second start with explicit override
     let output2 = startup_with(
         &dir,
         None,
         Some("hub.example.com:7000"),
-        &[
-            ("WARREN_ADMIN_LISTEN", "127.0.0.1:9000"),
-            ("WARREN_ADMIN_TOKEN", "my-override-token"),
-        ],
+        &[("WARREN_ADMIN_TOKEN", "my-override-token")],
     );
     let token2 = extract_admin_token(&output2);
 
@@ -309,6 +284,8 @@ fn admin_token_can_be_overridden() {
         token2, "my-override-token",
         "admin token should be overridden"
     );
+    let output3 = startup(&dir, None, Some("hub.example.com:7000"));
+    assert_eq!(extract_admin_token(&output3), "my-override-token");
 }
 
 #[test]

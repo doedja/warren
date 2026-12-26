@@ -1059,6 +1059,16 @@
     text-transform: none;
     letter-spacing: 0.01em;
   }
+  .approve-code {
+    font-size: 24px;
+    font-weight: 600;
+    letter-spacing: 0.08em;
+    text-align: center;
+    padding: 14px 0;
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    background: var(--surf-2);
+  }
   .check-row {
     display: inline-flex;
     align-items: center;
@@ -1473,6 +1483,9 @@
         <span class="live-text" id="live-text">Live</span>
       </span>
       <button class="btn btn-ghost btn-icon" id="theme-btn" type="button" aria-label="Toggle color theme" title="Toggle theme"></button>
+      <button class="btn btn-ghost btn-icon" id="sign-out-btn" type="button" aria-label="Sign out" title="Sign out">
+        <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M6.5 2.5h-3a1 1 0 0 0-1 1v9a1 1 0 0 0 1 1h3M10.5 11L13.5 8l-3-3M13.2 8H6.2"/></svg>
+      </button>
       <button class="btn btn-primary" id="open-add-btn" type="button">
         <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><path d="M8 3.2v9.6M3.2 8h9.6"/></svg>
         <span>Add</span>
@@ -1668,10 +1681,43 @@
       <div class="card-head">
         <div>
           <h2 class="card-title">Pending approvals <span class="nav-badge" id="access-pending-count" hidden>0</span></h2>
-          <p class="card-sub">Devices waiting for manual approval. Match the short code shown on the device.</p>
+          <p class="card-sub">Devices waiting to join. Check that the code matches the one shown on the device.</p>
         </div>
       </div>
       <div id="access-pending-body"></div>
+    </div>
+
+    <!-- Devices -->
+    <div class="card">
+      <div class="card-head">
+        <div>
+          <h2 class="card-title">Devices</h2>
+          <p class="card-sub">Everyone on this network. A device that can use the network reaches the others and goes out through them; one that can't only shares its connection.</p>
+        </div>
+      </div>
+      <div id="access-keys-body"></div>
+    </div>
+
+    <!-- Enrollment tokens -->
+    <div class="card">
+      <div class="card-head">
+        <div>
+          <h2 class="card-title">Enrollment tokens &amp; groups</h2>
+          <p class="card-sub">Devices joining with a token need no approval and get its group name.</p>
+        </div>
+        <form class="inline-form" id="add-token-form">
+          <input class="input" id="new-token-name" placeholder="Group name (e.g. home)" autocomplete="off" style="width:190px">
+          <button class="btn btn-primary btn-sm" type="submit">Create token</button>
+        </form>
+      </div>
+      <div style="padding:10px 18px;border-bottom:1px solid var(--border);background:var(--surf-2);display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap">
+        <label class="check-row">
+          <input type="checkbox" id="access-autoupd">
+          <span>Include <code class="mono">--auto-update</code> in copied install commands</span>
+        </label>
+        <span class="muted" id="access-tokens-fallback" style="font-size:12px" hidden></span>
+      </div>
+      <div id="access-tokens-body"></div>
     </div>
 
     <!-- Proxy users -->
@@ -1689,39 +1735,6 @@
         </form>
       </div>
       <div id="access-users-body"></div>
-    </div>
-
-    <!-- Enrollment tokens -->
-    <div class="card">
-      <div class="card-head">
-        <div>
-          <h2 class="card-title">Enrollment tokens &amp; groups</h2>
-          <p class="card-sub">Devices joining with a token enroll automatically and inherit its group name.</p>
-        </div>
-        <form class="inline-form" id="add-token-form">
-          <input class="input" id="new-token-name" placeholder="Group name (e.g. home)" autocomplete="off" style="width:190px">
-          <button class="btn btn-primary btn-sm" type="submit">Create token</button>
-        </form>
-      </div>
-      <div style="padding:10px 18px;border-bottom:1px solid var(--border);background:var(--surf-2);display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap">
-        <label class="check-row">
-          <input type="checkbox" id="access-autoupd">
-          <span>Include <code class="mono">--auto-update</code> in copied install commands</span>
-        </label>
-        <span class="muted" id="access-tokens-fallback" style="font-size:12px" hidden></span>
-      </div>
-      <div id="access-tokens-body"></div>
-    </div>
-
-    <!-- Approved device keys -->
-    <div class="card">
-      <div class="card-head">
-        <div>
-          <h2 class="card-title">Approved device keys</h2>
-          <p class="card-sub">Trusted device identities. Revoking a key disconnects and blocks that device.</p>
-        </div>
-      </div>
-      <div id="access-keys-body"></div>
     </div>
   </section>
 
@@ -1778,47 +1791,49 @@
   <!-- Add Device pane -->
   <div class="dlg-body" id="add-pane-device">
     <div class="field">
-      <label class="label" for="add-dev-token">Enrollment token / group</label>
-      <div class="inline-form">
-        <select class="select" id="add-dev-token" style="flex:1;min-width:160px"></select>
-        <button class="btn btn-sm" id="add-dev-new-toggle" type="button">+ New group</button>
-      </div>
-      <form class="inline-form" id="add-dev-new-form" hidden style="margin-top:6px">
-        <input class="input" id="add-dev-new-name" placeholder="Group name (e.g. office-mac)" style="flex:1">
-        <button class="btn btn-primary btn-sm" type="submit">Create</button>
-        <button class="btn btn-ghost btn-sm" id="add-dev-new-cancel" type="button">Cancel</button>
-      </form>
-    </div>
-
-    <div class="field">
-      <span class="label">Operating system</span>
+      <span class="label">Run this on the device</span>
       <div class="seg" id="add-os-seg" role="group" aria-label="Device operating system">
         <button class="seg-btn" type="button" data-os="unix" aria-pressed="true">Linux / macOS</button>
         <button class="seg-btn" type="button" data-os="win" aria-pressed="false">Windows</button>
         <button class="seg-btn" type="button" data-os="android" aria-pressed="false">Android</button>
-        <button class="seg-btn" type="button" data-os="raw" aria-pressed="false">CLI</button>
+        <button class="seg-btn" type="button" data-os="raw" aria-pressed="false">Already installed</button>
       </div>
     </div>
-
-    <label class="check-row">
-      <input type="checkbox" id="add-dev-autoupd">
-      <span>Enable auto-update on this device</span>
-    </label>
 
     <div id="add-dev-fallback" class="banner banner-warn" style="font-size:12.5px" hidden></div>
 
     <div class="code-box">
       <pre class="code-pre" id="add-dev-cmd"></pre>
       <div class="code-bar">
-        <span class="muted" style="font-size:12px" id="add-dev-hint">Paste into a terminal on the target device.</span>
+        <span class="muted" style="font-size:12px" id="add-dev-hint"></span>
         <button class="btn btn-primary btn-sm" id="add-dev-copy" type="button">Copy command</button>
       </div>
     </div>
 
     <div id="add-dev-live" class="banner banner-info" style="font-size:12.5px">
       <span class="dot dot-online" aria-hidden="true"></span>
-      <span class="banner-text" id="add-dev-live-text">Listening for new devices. Connected devices appear in the pool automatically.</span>
+      <span class="banner-text" id="add-dev-live-text"></span>
     </div>
+
+    <details class="fold">
+      <summary>Options</summary>
+      <div class="field">
+        <label class="label" for="add-dev-token">How it joins</label>
+        <div class="inline-form">
+          <select class="select" id="add-dev-token" style="flex:1;min-width:160px"></select>
+          <button class="btn btn-sm" id="add-dev-new-toggle" type="button">New group</button>
+        </div>
+        <form class="inline-form" id="add-dev-new-form" hidden style="margin-top:6px">
+          <input class="input" id="add-dev-new-name" placeholder="Group name (e.g. office)" style="flex:1">
+          <button class="btn btn-primary btn-sm" type="submit">Create</button>
+          <button class="btn btn-ghost btn-sm" id="add-dev-new-cancel" type="button">Cancel</button>
+        </form>
+      </div>
+      <label class="check-row">
+        <input type="checkbox" id="add-dev-autoupd">
+        <span>Update by itself when the hub does</span>
+      </label>
+    </details>
   </div>
 
   <!-- Import Proxies pane -->
@@ -1868,7 +1883,7 @@
   </div>
 
   <div class="dlg-foot" id="add-foot-device">
-    <span class="muted dlg-foot-note" style="font-size:12px">Devices use TLS fingerprint pinning automatically.</span>
+    <span class="muted dlg-foot-note" style="font-size:12px">The command also checks that it is talking to this hub.</span>
     <div class="dlg-foot-right">
       <button class="btn btn-sm" type="button" data-close-dialog>Done</button>
     </div>
@@ -1898,6 +1913,29 @@
 </dialog>
 
 <!-- CONFIRM MODAL (high-impact actions like deleting last user) -->
+<dialog class="modal modal-sm" id="approve-dialog" tabindex="-1" aria-labelledby="approve-title">
+  <div class="dlg-head">
+    <h2 class="dlg-title" id="approve-title"></h2>
+    <button class="btn btn-ghost btn-icon btn-sm" type="button" data-close-dialog aria-label="Close">
+      <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M4 4l8 8M12 4l-8 8"/></svg>
+    </button>
+  </div>
+  <div class="dlg-body">
+    <p style="margin:0;color:var(--fg-muted);line-height:1.5">Only if the device in front of you shows this code:</p>
+    <div class="approve-code mono" id="approve-code"></div>
+    <label class="check-row">
+      <input type="checkbox" id="approve-access" checked>
+      <span>It can use the network: reach your other devices and go out through them</span>
+    </label>
+  </div>
+  <div class="dlg-foot">
+    <button class="btn btn-danger btn-sm" id="approve-deny-btn" type="button">Deny</button>
+    <div class="dlg-foot-right">
+      <button class="btn btn-primary btn-sm" id="approve-ok-btn" type="button">Approve</button>
+    </div>
+  </div>
+</dialog>
+
 <dialog class="modal modal-sm" id="confirm-dialog" aria-labelledby="confirm-title">
   <div class="dlg-head">
     <h2 class="dlg-title" id="confirm-title">Confirm action</h2>
@@ -1986,8 +2024,11 @@
     logPaused: false,
     // Dialog / Drawer state
     addTab: 'device',
-    addOs: 'unix',
-    addTokenVal: '',
+    addOs: /Windows/.test(navigator.userAgent) ? 'win' : 'unix',
+    addTokenVal: null, // a token, or '' to approve each device by hand
+    approveCode: '', // from an approval link, until its device shows up
+    approveCodeSince: 0,
+    approving: null,
     addDeviceNamesAtOpen: new Set(),
     impPreview: null,
     impPreviewLoading: false,
@@ -2290,7 +2331,7 @@
   async function api(method, path, body) {
     const r = await apiRaw(method, path, body);
     if (r.status === 401) {
-      const err = new Error('Unauthorized (reload to sign in)');
+      const err = new Error('Signed out');
       err.status = 401;
       throw err;
     }
@@ -2414,10 +2455,12 @@
       setLiveBadge('ok', 'Live');
 
       renderAll();
+      checkApprovalLink();
     } catch (err) {
       if (err && err.status === 401) {
-        STATE.loadError = 'Session unauthorized. Reload this page to sign in with your admin token.';
-        setLiveBadge('error', 'Auth');
+        // Signed out, or the password changed. The page itself asks to sign in.
+        location.reload();
+        return;
       } else if (!STATE.loaded) {
         STATE.loadError = 'Unable to reach the hub API (' + (err.message || 'network error') + ').';
         setLiveBadge('error', 'Offline');
@@ -2529,12 +2572,12 @@
     const items = [];
     const pCount = STATE.pending.length;
     if (pCount > 0) {
-      const codes = STATE.pending.slice(0, 2).map((p) => p.code).join(', ');
+      const codes = STATE.pending.slice(0, 2).map((p) => p.approve_code || p.code).join(', ');
       items.push(
         `<div class="banner banner-warn">
           ${ICONS.alert}
           <span class="banner-text"><strong>${pCount} ${pCount === 1 ? 'device' : 'devices'} waiting for approval</strong> <span class="muted mono">(${esc(codes)}${pCount > 2 ? '…' : ''})</span></span>
-          <div class="banner-actions"><button class="btn btn-sm" type="button" data-goto-access="pending">Review</button></div>
+          <div class="banner-actions"><button class="btn btn-sm" type="button" data-review-pending>Review</button></div>
         </div>`
       );
     }
@@ -2602,8 +2645,8 @@
         <div class="choice-card">
           <div class="choice-icon">${ICONS.device}</div>
           <h3>Add your own device</h3>
-          <p>Run a lightweight agent on Linux, macOS, Windows, Raspberry Pi, or Android Termux with a single install command.</p>
-          <button class="btn btn-primary" type="button" data-open-add="device">Get install command</button>
+          <p>One command on Linux, macOS, Windows, a Raspberry Pi or Android. Your devices reach each other by name and share their connections.</p>
+          <button class="btn btn-primary" type="button" data-open-add="device">Get the command</button>
         </div>
         ${hasUp ? `
         <div class="choice-card">
@@ -2797,7 +2840,8 @@
       } else if (e.status === 'degraded') {
         subHtml = `<div class="exit-sub warn">Degraded (${e.fails || 0} ${e.fails === 1 ? 'fail' : 'fails'})</div>`;
       }
-      const grpHtml = e.group ? `<span class="badge-group" title="Group: ${esc(e.group)}">${esc(e.group)}</span>` : '';
+      const grpHtml = (e.group ? `<span class="badge-group" title="Group: ${esc(e.group)}">${esc(e.group)}</span>` : '')
+        + (e.share === false ? '<span class="badge" title="It uses the network but doesn\'t share its connection">not an exit</span>' : '');
       const canTest = (e.kind === 'external' && STATE.features.upstreams) || (e.kind === 'device' && STATE.features.testRoute);
 
       return `<tr class="clickable${e.status === 'disabled' ? ' row-disabled' : ''}" data-exit-id="${esc(e.id)}">
@@ -3222,34 +3266,82 @@
   function installUrl() {
     return (STATE.info && STATE.info.install_url) || 'https://raw.githubusercontent.com/doedja/warren/main/install.sh';
   }
-  function tlsFlags() {
-    return (STATE.info && STATE.info.tls && STATE.info.fingerprint)
-      ? ` --tls --hub-fingerprint ${STATE.info.fingerprint}` : '';
+  /** What a device needs to know to find this hub, and to join without approval
+      when `tok` is given. */
+  function joinCode(tok) {
+    if (tok && tok.join_code) return tok.join_code;
+    if (!tok && STATE.info && STATE.info.join_code) return STATE.info.join_code;
+    // The hub doesn't know its own address, so pack what this page knows.
+    const info = STATE.info || {};
+    const fields = [nodeEndpoint(), info.tls ? '1' : '0', info.fingerprint || '', tok ? tok.token : ''];
+    return 'warren1.' + btoa(fields.join('\n')).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
   }
   function buildInstallCmd(tok, os) {
-    const au = STATE.autoUpdate ? ' --auto-update' : '';
-    const winAu = STATE.autoUpdate ? ' -AutoUpdate' : '';
+    const up = `up ${joinCode(tok)}${STATE.autoUpdate ? ' --auto-update' : ''}`;
     const shUrl = installUrl();
-    const psUrl = shUrl.replace('install.sh', 'install.ps1');
-    const nodeAddr = nodeEndpoint();
-    const useJoinCode = Boolean(tok.join_code && !isNodeAddrFallback());
-
-    if (os === 'raw') {
-      return `warren node run --hub ${nodeAddr} --token ${tok.token}${tlsFlags()}${au}`;
-    }
+    if (os === 'raw') return `warren ${up}`;
     if (os === 'win') {
-      if (useJoinCode) return `& ([scriptblock]::Create((irm ${psUrl}))) -Join ${tok.join_code}${winAu}`;
-      return `& ([scriptblock]::Create((irm ${psUrl}))) -Hub ${nodeAddr} -Token ${tok.token}${winAu}`;
+      const psUrl = shUrl.replace('install.sh', 'install.ps1');
+      return `& ([scriptblock]::Create((irm ${psUrl}))) -Up ${joinCode(tok)}${STATE.autoUpdate ? ' -AutoUpdate' : ''}`;
     }
-    if (os === 'android') {
-      const inner = useJoinCode
-        ? `curl -fsSL ${shUrl} | sh -s -- --join ${tok.join_code}${au}`
-        : `curl -fsSL ${shUrl} | sh -s -- --hub ${nodeAddr} --token ${tok.token}${tlsFlags()}${au}`;
-      return `pkg install -y curl && ${inner}`;
+    const install = `curl -fsSL ${shUrl} | sh -s -- ${up}`;
+    return os === 'android' ? `pkg install -y curl && ${install}` : install;
+  }
+
+  /** The switch for what a device, or every device with a token, may do. */
+  function accessToggle(kind, id, on) {
+    return `<label class="check-row">
+      <input type="checkbox" data-access-kind="${kind}" data-access-id="${esc(id)}"${on ? ' checked' : ''}>
+      <span>can use the network</span>
+    </label>`;
+  }
+
+  /** Codes are compared without case, dashes and spaces, like on the device. */
+  const plainCode = (code) => String(code || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
+
+  /** An approval link (#approve=CODE) opens the question right away, or as soon
+      as the hub has heard from the device. The password in a #key= link has done
+      its work by now, so it goes too. */
+  function takeApprovalLink() {
+    const hash = new URLSearchParams(location.hash.slice(1));
+    const code = plainCode(hash.get('approve'));
+    if (!code && !hash.has('key')) return;
+    history.replaceState(null, '', location.pathname + location.search);
+    STATE.approveCode = code;
+    STATE.approveCodeSince = Date.now();
+  }
+  function checkApprovalLink() {
+    if (!STATE.approveCode) return;
+    const device = STATE.pending.find((p) => plainCode(p.approve_code) === STATE.approveCode);
+    if (device) {
+      STATE.approveCode = '';
+      askToApprove(device);
+    } else if (Date.now() - STATE.approveCodeSince > 12000) {
+      STATE.approveCode = '';
+      toast(STATE.pending.length
+        ? 'No device waits with that code. Don\'t approve one that shows another: it may not have reached this hub, but someone in between.'
+        : 'No device with that code is waiting. It may already be approved.', 'warn');
     }
-    // unix (Linux / macOS)
-    if (useJoinCode) return `curl -fsSL ${shUrl} | sh -s -- --join ${tok.join_code}${au}`;
-    return `curl -fsSL ${shUrl} | sh -s -- --hub ${nodeAddr} --token ${tok.token}${tlsFlags()}${au}`;
+  }
+  function askToApprove(device) {
+    STATE.approving = device;
+    $('approve-title').textContent = `Let ${device.name} join?`;
+    $('approve-code').textContent = device.approve_code || device.code;
+    $('approve-access').checked = true;
+    document.querySelectorAll('dialog[open]').forEach((d) => d.close());
+    $('approve-dialog').showModal();
+    $('approve-ok-btn').focus();
+  }
+  async function approveDevice(pubkey, access) {
+    try {
+      await api('POST', '/api/pending/' + encodeURIComponent(pubkey) + '/approve', { access });
+      toast('Approved. It connects in a moment.', 'ok');
+      await pollAll(true);
+      return true;
+    } catch (err) {
+      toast('Approve failed: ' + err.message, 'bad');
+      return false;
+    }
   }
 
   function renderAccess() {
@@ -3265,6 +3357,7 @@
     // 1. Pending approvals
     const pCard = $('access-pending-card');
     const pBadge = $('access-pending-count');
+    pCard.hidden = STATE.pending.length === 0;
     pCard.classList.toggle('card-pending-alert', STATE.pending.length > 0);
     pBadge.hidden = STATE.pending.length === 0;
     pBadge.textContent = String(STATE.pending.length);
@@ -3277,7 +3370,7 @@
       } else {
         const rows = STATE.pending.map((p) => `
           <tr>
-            <td><span class="mono" style="font-weight:600;color:var(--warn-text)">${esc(p.code)}</span></td>
+            <td><span class="mono" style="font-weight:600;color:var(--warn-text)">${esc(p.approve_code || p.code)}</span></td>
             <td><strong class="cell-name" title="${esc(p.name)}">${esc(p.name)}</strong></td>
             <td class="mono muted">${esc(shortKey(p.pubkey))}</td>
             <td class="muted">${esc(fmtDate(p.first_seen))}</td>
@@ -3292,7 +3385,7 @@
           <div class="access-mcard">
             <div class="access-mcard-top">
               <strong>${esc(p.name)}</strong>
-              <span class="badge badge-warn badge-code">${esc(p.code)}</span>
+              <span class="badge badge-warn badge-code">${esc(p.approve_code || p.code)}</span>
             </div>
             <div class="mono muted" style="font-size:12px">${esc(shortKey(p.pubkey))} · ${esc(fmtAgo(p.first_seen))} ago</div>
             <div class="access-mcard-actions">
@@ -3413,6 +3506,7 @@
                 <button class="btn btn-ghost btn-xs" type="button" data-copy-val="${esc(t.token)}" data-copy-msg="Token copied">Copy</button>
               </div>
             </td>
+            <td>${accessToggle('token', t.token, t.access)}</td>
             <td class="muted">${esc(fmtDate(t.created))}</td>
             <td class="ta-r">
               <div class="row-actions">
@@ -3441,6 +3535,7 @@
               <span class="secret-text${rev ? ' revealed' : ''}">${rev ? esc(t.token) : esc(t.token.slice(0, 6) + '••••••••')}</span>
               <button class="btn btn-ghost btn-xs" type="button" data-reveal-token="${esc(t.token)}">${rev ? 'Hide' : 'Reveal'}</button>
             </div>
+            ${accessToggle('token', t.token, t.access)}
             <div class="access-mcard-actions">
               <button class="btn btn-xs" type="button" data-copy-join="${esc(t.token)}" data-join-os="unix">Linux/mac</button>
               <button class="btn btn-xs" type="button" data-copy-join="${esc(t.token)}" data-join-os="win">Windows</button>
@@ -3452,7 +3547,7 @@
         }).join('');
 
         tokensEl.innerHTML = `
-          <div class="table-wrap access-table-wrap"><table><thead><tr><th>Group</th><th>Token</th><th>Created</th><th class="ta-r">Install &amp; actions</th></tr></thead><tbody>${rows}</tbody></table></div>
+          <div class="table-wrap access-table-wrap"><table><thead><tr><th>Group</th><th>Token</th><th>Its devices</th><th>Created</th><th class="ta-r">Install &amp; actions</th></tr></thead><tbody>${rows}</tbody></table></div>
           <div class="access-cards-mobile">${cards}</div>`;
       }
     }
@@ -3463,19 +3558,20 @@
     if (STATE.hashes.keys !== kHash) {
       STATE.hashes.keys = kHash;
       if (STATE.keys.length === 0) {
-        keysEl.innerHTML = '<div style="padding:14px 18px;font-size:13px" class="faint">No approved device keys yet.</div>';
+        keysEl.innerHTML = '<div style="padding:14px 18px;font-size:13px" class="faint">No devices yet.</div>';
       } else {
         const rows = STATE.keys.map((k) => `
           <tr>
             <td><strong class="cell-name" title="${esc(k.name)}">${esc(k.name)}</strong></td>
-            <td>
+            <td>${k.address ? `
               <div class="secret-cell">
-                <span class="mono muted">${esc(shortKey(k.pubkey))}</span>
-                <button class="btn btn-ghost btn-xs" type="button" data-copy-val="${esc(k.pubkey)}" data-copy-msg="Public key copied">Copy</button>
-              </div>
+                <span class="mono">${esc(k.address)}</span>
+                <button class="btn btn-ghost btn-xs" type="button" data-copy-val="${esc(k.address)}" data-copy-msg="Address copied">Copy</button>
+              </div>` : '<span class="faint">—</span>'}
             </td>
-            <td class="muted">${esc(fmtDate(k.approved_at))}</td>
-            <td class="ta-r"><button class="btn btn-danger btn-xs" type="button" data-revoke-pk="${esc(k.pubkey)}">Revoke</button></td>
+            <td>${accessToggle('device', k.pubkey, k.access)}</td>
+            <td class="muted" title="Key ${esc(k.pubkey)}">${esc(fmtDate(k.approved_at))}</td>
+            <td class="ta-r"><button class="btn btn-danger btn-xs" type="button" data-revoke-pk="${esc(k.pubkey)}">Remove</button></td>
           </tr>`).join('');
         const cards = STATE.keys.map((k) => `
           <div class="access-mcard">
@@ -3483,14 +3579,14 @@
               <strong>${esc(k.name)}</strong>
               <span class="faint" style="font-size:12px">${esc(fmtAgo(k.approved_at))} ago</span>
             </div>
-            <div class="mono muted" style="font-size:12px">${esc(shortKey(k.pubkey))}</div>
+            ${k.address ? `<div class="mono muted" style="font-size:12px">${esc(k.address)}</div>` : ''}
+            ${accessToggle('device', k.pubkey, k.access)}
             <div class="access-mcard-actions">
-              <button class="btn btn-xs" type="button" data-copy-val="${esc(k.pubkey)}" data-copy-msg="Public key copied">Copy key</button>
-              <button class="btn btn-danger btn-xs" type="button" data-revoke-pk="${esc(k.pubkey)}">Revoke</button>
+              <button class="btn btn-danger btn-xs" type="button" data-revoke-pk="${esc(k.pubkey)}">Remove</button>
             </div>
           </div>`).join('');
         keysEl.innerHTML = `
-          <div class="table-wrap access-table-wrap"><table><thead><tr><th>Device</th><th>Public key</th><th>Approved</th><th class="ta-r">Actions</th></tr></thead><tbody>${rows}</tbody></table></div>
+          <div class="table-wrap access-table-wrap"><table><thead><tr><th>Device</th><th>Address</th><th>Permission</th><th>Joined</th><th class="ta-r">Actions</th></tr></thead><tbody>${rows}</tbody></table></div>
           <div class="access-cards-mobile">${cards}</div>`;
       }
     }
@@ -3612,44 +3708,49 @@
 
     const fbEl = $('add-dev-fallback');
     if (isNodeAddrFallback()) {
-      fbEl.innerHTML = `${ICONS.alert}<span class="banner-text">Hub <code class="mono">node_addr</code> is unset — fell back to browser host <code class="mono">${esc(nodeEndpoint())}</code>. Replace it with your hub's reachable address for remote devices.</span>`;
+      fbEl.innerHTML = `${ICONS.alert}<span class="banner-text">This hub doesn't know its own address, so the command uses <code class="mono">${esc(nodeEndpoint())}</code>. If other devices can't reach that, start the hub with <code class="mono">--public-node-addr</code>.</span>`;
       fbEl.hidden = false;
-      $('add-dev-hint').textContent = `Using browser host ${nodeEndpoint()} (hub node_addr unset).`;
     } else {
       fbEl.hidden = true;
-      $('add-dev-hint').textContent = 'Paste into a terminal on the target device.';
     }
+    $('add-os-seg').querySelectorAll('.seg-btn').forEach((b) => b.setAttribute('aria-pressed', b.dataset.os === STATE.addOs ? 'true' : 'false'));
+    $('add-dev-hint').textContent = {
+      unix: 'Paste into a terminal.',
+      win: 'Paste into PowerShell.',
+      android: 'Paste into Termux.',
+      raw: 'If warren is already on the device.'
+    }[STATE.addOs];
 
-    if (STATE.tokens.length === 0) {
-      sel.innerHTML = '<option value="">No tokens yet — create a group first</option>';
-      sel.disabled = true;
-      $('add-dev-new-form').hidden = false;
-      setCodePre($('add-dev-cmd'), '# Create an enrollment token above to generate an install command.');
-      $('add-dev-copy').disabled = true;
-    } else {
-      sel.disabled = false;
-      const cur = STATE.tokens.some((t) => t.token === STATE.addTokenVal) ? STATE.addTokenVal : STATE.tokens[0].token;
-      STATE.addTokenVal = cur;
-      sel.innerHTML = STATE.tokens.map((t) => `<option value="${esc(t.token)}">${esc(t.name)} (${esc(t.token.slice(0, 6))}…)</option>`).join('');
-      sel.value = cur;
-      const tok = STATE.tokens.find((t) => t.token === cur);
-      setCodePre($('add-dev-cmd'), buildInstallCmd(tok, STATE.addOs));
-      $('add-dev-copy').disabled = false;
-    }
+    // The first group unless told otherwise; '' means approving by hand.
+    const known = STATE.addTokenVal === '' || STATE.tokens.some((t) => t.token === STATE.addTokenVal);
+    if (!known) STATE.addTokenVal = STATE.tokens.length ? STATE.tokens[0].token : '';
+    sel.innerHTML = STATE.tokens.map((t) => `<option value="${esc(t.token)}">Right away, in the group ${esc(t.name)}</option>`).join('')
+      + '<option value="">After I approve it here</option>';
+    sel.value = STATE.addTokenVal;
+    const tok = STATE.tokens.find((t) => t.token === STATE.addTokenVal);
+    setCodePre($('add-dev-cmd'), buildInstallCmd(tok, STATE.addOs));
 
     // Check if a new device connected while dialog is open
     const joined = STATE.pool.filter((e) => e.kind === 'device' && !STATE.addDeviceNamesAtOpen.has(e.name));
     const liveBox = $('add-dev-live');
-    if (joined.length > 0) {
+    if (STATE.pending.length > 0) {
+      liveBox.className = 'banner banner-warn';
+      liveBox.style.borderColor = '';
+      liveBox.style.background = '';
+      $('add-dev-live-text').innerHTML = STATE.pending.map((p) => `<div style="display:flex;align-items:center;justify-content:space-between;gap:10px">
+          <span><strong>${esc(p.name)}</strong> wants to join · <span class="mono">${esc(p.approve_code || p.code)}</span></span>
+          <button class="btn btn-primary btn-xs" type="button" data-approve-pk="${esc(p.pubkey)}">Approve</button>
+        </div>`).join('');
+    } else if (joined.length > 0) {
       liveBox.className = 'banner';
       liveBox.style.borderColor = 'var(--ok)';
       liveBox.style.background = 'var(--ok-soft)';
-      $('add-dev-live-text').innerHTML = `<strong>Connected:</strong> ${esc(joined.map((j) => j.name).join(', '))} joined the pool.`;
+      $('add-dev-live-text').innerHTML = `<strong>${esc(joined.map((j) => j.name).join(', '))}</strong> joined. Other devices reach it as <span class="mono">${esc(joined[joined.length - 1].hostname)}</span>.`;
     } else {
       liveBox.className = 'banner banner-info';
       liveBox.style.borderColor = '';
       liveBox.style.background = '';
-      $('add-dev-live-text').textContent = 'Listening for new devices. Connected devices appear in the pool automatically.';
+      $('add-dev-live-text').textContent = 'Waiting for the device. It shows up here when it connects.';
     }
   }
 
@@ -3936,13 +4037,13 @@
         <div class="drawer-sec">
           <h3 class="drawer-sec-title">Device identity</h3>
           <div class="muted" style="font-size:12.5px;line-height:1.5">
-            ${exit.group ? `Enrolled via group <strong style="color:var(--fg)">${esc(exit.group)}</strong>.` : 'No enrollment group assigned.'}
-            Manage enrollment tokens and keys in the Access tab.
+            ${exit.group ? `In the group <strong style="color:var(--fg)">${esc(exit.group)}</strong>.` : ''}
+            What it may do is set in the Access tab.
           </div>
           ${devicePubkey ? `
           <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;padding-top:6px">
             <span class="mono faint" style="font-size:12px" title="${esc(devicePubkey)}">${esc(shortKey(devicePubkey))}</span>
-            <button class="btn btn-danger btn-sm" type="button" id="drawer-revoke-device" data-pk="${esc(devicePubkey)}">Revoke key</button>
+            <button class="btn btn-danger btn-sm" type="button" id="drawer-revoke-device" data-pk="${esc(devicePubkey)}">Remove</button>
           </div>` : ''}
         </div>
       `;
@@ -3953,6 +4054,7 @@
         <span class="badge ${statusBadgeClass(exit.status)}">${esc(exit.status)}</span>
         <span class="${exit.kind === 'device' ? 'badge badge-device' : 'badge'}">${esc(protoLabel)}</span>
         ${exit.group ? `<span class="badge-group">${esc(exit.group)}</span>` : ''}
+        ${exit.share === false ? '<span class="badge" title="Set on the device with warren up --share">not an exit</span>' : ''}
       </div>
 
       ${exit.last_error ? `<div class="banner banner-bad drawer-err-banner"><span class="banner-text mono">${esc(exit.last_error)}</span></div>` : ''}
@@ -3965,6 +4067,9 @@
         <div class="stat-pair"><div class="stat-pair-k">Relayed</div><div class="stat-pair-v num">${esc(fmtBytes(exit.bytes))}</div></div>
         <div class="stat-pair"><div class="stat-pair-k">Active</div><div class="stat-pair-v num">${exit.active || 0}</div></div>
         ${exit.kind === 'device' ? `
+          ${exit.address ? `
+          <div class="stat-pair"><div class="stat-pair-k">Name</div><div class="stat-pair-v mono" title="${esc(exit.hostname)}">${esc(exit.hostname)}</div></div>
+          <div class="stat-pair"><div class="stat-pair-k">Address</div><div class="stat-pair-v mono">${esc(exit.address)}</div></div>` : ''}
           <div class="stat-pair"><div class="stat-pair-k">Connected</div><div class="stat-pair-v" title="${esc(fmtDate(exit.since))}">${exit.since ? esc(fmtAgo(exit.since)) + ' ago' : '—'}</div></div>
           <div class="stat-pair"><div class="stat-pair-k">Agent version</div><div class="stat-pair-v mono">${exit.version ? 'v' + esc(exit.version) : '—'}</div></div>
         ` : `
@@ -4297,6 +4402,12 @@
     $('view-pool').addEventListener('click', (ev) => {
       const gotoBtn = ev.target.closest('[data-goto-access]');
       if (gotoBtn) { setTab('access'); return; }
+      if (ev.target.closest('[data-review-pending]')) {
+        const waiting = STATE.pending || [];
+        if (waiting.length === 1) askToApprove(waiting[0]);
+        else setTab('access');
+        return;
+      }
 
       if (ev.target.closest('#dismiss-inferred-btn')) {
         STATE.dismissedInferredBanner = true;
@@ -4500,11 +4611,7 @@
       }
       const appBtn = ev.target.closest('[data-approve-pk]');
       if (appBtn) {
-        try {
-          await api('POST', '/api/pending/' + encodeURIComponent(appBtn.dataset.approvePk) + '/approve');
-          toast('Device approved', 'ok');
-          await pollAll(true);
-        } catch (err) { toast('Approve failed: ' + err.message, 'bad'); }
+        await approveDevice(appBtn.dataset.approvePk, true);
         return;
       }
       const denyBtn = ev.target.closest('[data-deny-pk]');
@@ -4613,14 +4720,56 @@
       }
       const revokeBtn = ev.target.closest('[data-revoke-pk]');
       if (revokeBtn) {
-        handleInlineConfirm(revokeBtn, 'Confirm revoke?', async () => {
+        handleInlineConfirm(revokeBtn, 'Really remove?', async () => {
           try {
             await api('DELETE', '/api/node-keys/' + encodeURIComponent(revokeBtn.dataset.revokePk));
-            toast('Device key revoked', 'ok');
+            toast('Device removed', 'ok');
             await pollAll(true);
-          } catch (err) { toast('Revoke failed: ' + err.message, 'bad'); }
+          } catch (err) { toast('Remove failed: ' + err.message, 'bad'); }
         });
       }
+    });
+
+    $('view-access').addEventListener('change', async (ev) => {
+      const box = ev.target.closest('[data-access-id]');
+      if (!box) return;
+      const id = box.dataset.accessId;
+      const access = box.checked;
+      try {
+        if (box.dataset.accessKind === 'device') {
+          await api('PATCH', '/api/node-keys/' + encodeURIComponent(id), { access });
+        } else {
+          await api('PATCH', '/api/tokens/' + encodeURIComponent(id), { access });
+        }
+        await pollAll(true);
+      } catch (err) {
+        box.checked = !access;
+        toast('Could not change that: ' + err.message, 'bad');
+      }
+    });
+    $('approve-ok-btn').addEventListener('click', async () => {
+      if (STATE.approving && await approveDevice(STATE.approving.pubkey, $('approve-access').checked)) {
+        $('approve-dialog').close();
+      }
+    });
+    $('approve-deny-btn').addEventListener('click', async () => {
+      $('approve-dialog').close();
+      try {
+        await api('DELETE', '/api/pending/' + encodeURIComponent(STATE.approving.pubkey));
+        await pollAll(true);
+      } catch (err) { toast('Deny failed: ' + err.message, 'bad'); }
+    });
+    $('add-dev-live').addEventListener('click', async (ev) => {
+      const btn = ev.target.closest('[data-approve-pk]');
+      if (btn) await approveDevice(btn.dataset.approvePk, true);
+    });
+    $('sign-out-btn').addEventListener('click', async () => {
+      await apiRaw('DELETE', '/api/session').catch(() => {});
+      location.reload();
+    });
+    window.addEventListener('hashchange', () => {
+      takeApprovalLink();
+      pollAll(true);
     });
 
     $('view-access').addEventListener('submit', async (ev) => {
@@ -4816,14 +4965,14 @@
       const revDev = ev.target.closest('#drawer-revoke-device');
       if (revDev) {
         const pk = revDev.dataset.pk;
-        handleInlineConfirm(revDev, 'Confirm revoke?', async () => {
+        handleInlineConfirm(revDev, 'Really remove?', async () => {
           try {
             await api('DELETE', '/api/node-keys/' + encodeURIComponent(pk));
             $('detail-drawer').close();
             STATE.drawerExitId = null;
-            toast(`Revoked key for ${exit.name}`, 'ok');
+            toast(`Removed ${exit.name}`, 'ok');
             await pollAll(true);
-          } catch (err) { toast('Revoke failed: ' + err.message, 'bad'); }
+          } catch (err) { toast('Remove failed: ' + err.message, 'bad'); }
         });
       }
     });
@@ -4914,6 +5063,7 @@
   renderThemeButton();
   wireCombos();
   wireEvents();
+  takeApprovalLink();
   pollAll(true);
   setInterval(() => pollAll(false), 5000);
 })();

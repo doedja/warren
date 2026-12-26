@@ -10,7 +10,8 @@
 //! `--hub-fingerprint` (or accepted blindly with `--insecure`, dev only).
 
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -18,7 +19,8 @@ use anyhow::{anyhow, Context, Result};
 use clap::{Args, Subcommand};
 use rand::Rng;
 use tokio::io::{copy_bidirectional, split};
-use tokio::net::{TcpStream, UdpSocket};
+use tokio::net::TcpStream;
+use tokio::net::UdpSocket;
 use tokio::sync::{mpsc, watch};
 use tokio_rustls::rustls::pki_types::ServerName;
 use tokio_rustls::TlsConnector;
@@ -29,8 +31,12 @@ use warren_proto::{
 };
 
 use crate::conn::Conn;
+use crate::egress::{self, Policy};
 use crate::identity::Identity;
+use crate::link::{Link, LinkState};
 use crate::mux;
+#[cfg(windows)]
+use crate::service::ps_single_quote;
 use crate::tls;
 use crate::wire::{read_msg, write_msg};
 
@@ -112,63 +118,116 @@ pub async fn run(args: NodeArgs) -> Result<()> {
     match args.action {
         NodeAction::Run(r) => run_agent(r).await,
         NodeAction::Install(r) => install_service(r).await,
-        NodeAction::Uninstall => uninstall_service().await,
+        NodeAction::Uninstall => crate::service::uninstall(),
     }
 }
 
-/// The connection settings after merging --join (if any) with the flags.
-#[derive(Clone)]
-struct Resolved {
-    hub: String,
-    token: Option<String>,
-    tls: bool,
-    fingerprint: Option<String>,
-    insecure: bool,
+/// Everything the link to the hub needs to know.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LinkConfig {
+    /// Hub address, host:port.
+    pub hub: String,
+    pub token: Option<String>,
+    pub tls: bool,
+    /// Pinned hub certificate. With `tls` and neither this nor `insecure`, the
+    /// certificate seen first is accepted and pinned from then on.
+    pub fingerprint: Option<String>,
+    pub insecure: bool,
+    pub name: String,
+    pub policy: Policy,
+    pub auto_update: bool,
+    /// Set up by `warren up`, so an update only needs to swap the binary: the
+    /// settings are in a file rather than in the service's command line.
+    pub managed: bool,
 }
+
+impl LinkConfig {
+    /// Should the first certificate seen be trusted and remembered?
+    fn first_contact(&self) -> bool {
+        self.managed && self.tls && !self.insecure && self.fingerprint.is_none()
+    }
+
+    fn connector(&self) -> Result<Option<TlsConnector>> {
+        if !self.tls {
+            return Ok(None);
+        }
+        if self.first_contact() {
+            return tls::first_contact_connector().map(Some);
+        }
+        tls::client_connector(self.fingerprint.clone(), self.insecure).map(Some)
+    }
+}
+
+/// Why the link ended or never came up.
+#[derive(Debug)]
+pub enum LinkEnd {
+    /// It worked and then closed, or we were asked to stop.
+    Closed,
+    /// The hub is waiting for someone to approve this device.
+    Waiting,
+    /// Another device already uses this name.
+    NameTaken,
+    Failed(anyhow::Error),
+}
+
+/// What the link learned that its owner should remember.
+pub trait LinkEvents: Send + Sync {
+    /// First contact: this is the hub's certificate.
+    fn pinned(&self, _fingerprint: &str) {}
+    /// The hub accepted this device and will know it by its key from now on, so
+    /// the join code has done its work.
+    fn welcomed(&self) {}
+}
+
+/// For `warren node run`, where every setting is on the command line.
+struct NoEvents;
+impl LinkEvents for NoEvents {}
 
 /// A --join code provides hub/token/tls/fingerprint in one string; otherwise
 /// fall back to the individual flags. Either --join or --hub is required.
-fn resolve(args: &RunArgs) -> Result<Resolved> {
-    if let Some(code) = &args.join {
-        let j = crate::joincode::decode(code)?;
-        Ok(Resolved {
-            hub: j.hub,
-            token: j.token.or_else(|| args.token.clone()),
-            tls: j.tls,
-            fingerprint: j.fingerprint.or_else(|| args.hub_fingerprint.clone()),
-            insecure: args.insecure,
-        })
-    } else {
-        let hub = args
-            .hub
-            .clone()
-            .ok_or_else(|| anyhow!("need --join <code> or --hub <host:port>"))?;
-        Ok(Resolved {
-            hub,
-            token: args.token.clone(),
-            tls: args.tls,
-            fingerprint: args.hub_fingerprint.clone(),
-            insecure: args.insecure,
-        })
-    }
-}
-
-pub async fn run_agent(args: RunArgs) -> Result<()> {
-    // On Termux (Android), hold a CPU wake lock so Doze does not suspend the node.
-    // Best-effort and self-contained, so a plain `node run` works even without the
-    // install script. Released on clean exit below.
-    termux_wakelock(true);
-    let r = resolve(&args)?;
+fn resolve(args: &RunArgs) -> Result<LinkConfig> {
     let name = if args.name.is_empty() {
         hostname()
     } else {
         args.name.clone()
     };
-    let connector = if r.tls {
-        Some(tls::client_connector(r.fingerprint.clone(), r.insecure)?)
+    let (hub, token, tls, fingerprint) = if let Some(code) = &args.join {
+        let j = crate::joincode::decode(code)?;
+        (
+            j.hub,
+            j.token.or_else(|| args.token.clone()),
+            j.tls,
+            j.fingerprint.or_else(|| args.hub_fingerprint.clone()),
+        )
     } else {
-        None
+        let hub = args
+            .hub
+            .clone()
+            .ok_or_else(|| anyhow!("need --join <code> or --hub <host:port>"))?;
+        (
+            hub,
+            args.token.clone(),
+            args.tls,
+            args.hub_fingerprint.clone(),
+        )
     };
+    Ok(LinkConfig {
+        hub,
+        token,
+        tls,
+        fingerprint,
+        insecure: args.insecure,
+        name,
+        policy: Policy::default(),
+        auto_update: args.auto_update,
+        managed: false,
+    })
+}
+
+pub async fn run_agent(args: RunArgs) -> Result<()> {
+    let config = resolve(&args)?;
+    // Fail on a bad fingerprint now rather than retrying it forever.
+    config.connector()?;
     let key_path = args.key_file.clone().unwrap_or_else(default_key_file);
     let identity =
         Identity::load_or_create(&key_path).with_context(|| format!("node key {key_path}"))?;
@@ -177,53 +236,64 @@ pub async fn run_agent(args: RunArgs) -> Result<()> {
     // Drain on shutdown: a watch channel flips to true on SIGTERM/SIGINT; the
     // control read loop breaks on it, the reconnect loop exits instead of
     // dialing again, and in-flight splices get DRAIN_BUDGET to finish.
-    let (shutdown_tx, shutdown_rx) = watch::channel(false);
-    let in_flight = Arc::new(AtomicU32::new(0));
-    // On unix the signal task owns the sender. On non-unix there is no SIGTERM,
-    // so keep the sender alive here (dropping it would make rx.changed() error
-    // out immediately and spin the read loop).
-    #[cfg(unix)]
-    spawn_signal_handler(shutdown_tx);
-    #[cfg(not(unix))]
-    let _shutdown_tx_keepalive = shutdown_tx;
-
-    // Debounce slot for auto-update, shared across reconnects so a node that
-    // reconnects mid-stagger does not schedule a second update.
-    let update_pending = Arc::new(AtomicBool::new(false));
-    let mut delay_ms: u64 = 0;
-    loop {
-        let res = connect_once(
-            &r,
-            &name,
-            &connector,
-            &identity,
-            shutdown_rx.clone(),
-            in_flight.clone(),
-            args.auto_update,
-            update_pending.clone(),
-        )
-        .await;
-        if *shutdown_rx.borrow() {
-            break;
-        }
-        match res {
-            Ok(()) => {
-                tracing::warn!("control connection closed; reconnecting immediately");
-                delay_ms = 0;
+    let shutdown = shutdown_signal();
+    // On Termux (Android), hold a CPU wake lock so Doze does not suspend the node.
+    // Best-effort and self-contained, so a plain `node run` works even without the
+    // install script. Released on clean exit below.
+    termux_wakelock(true);
+    let agent = Agent::new(identity, Link::default());
+    let mut backoff = Backoff::default();
+    while !*shutdown.borrow() {
+        match agent.connect(&config, &NoEvents, shutdown.clone()).await {
+            LinkEnd::Closed => {
+                if !*shutdown.borrow() {
+                    tracing::warn!("control connection closed; reconnecting immediately");
+                }
+                backoff = Backoff::default();
             }
-            Err(e) => {
-                let sleep = backoff_sleep(&mut delay_ms);
-                tracing::warn!(error = %e, backoff_ms = sleep.as_millis() as u64, "control connection error; reconnecting");
+            end => {
+                let sleep = backoff.next_delay();
+                let error = match end {
+                    LinkEnd::Failed(error) => format!("{error:#}"),
+                    LinkEnd::NameTaken => format!(
+                        "node name '{}' is already in use by another device; pass a unique --name",
+                        config.name
+                    ),
+                    _ => "pending admin approval; approve it in the hub dashboard".into(),
+                };
+                tracing::warn!(%error, backoff_ms = sleep.as_millis() as u64, "control connection error; reconnecting");
                 tokio::time::sleep(sleep).await;
             }
         }
     }
 
-    // connect_once drains in-flight splices on shutdown (while its yamux driver
-    // is still alive), so by the time we break out there is nothing left to wait
-    // for here.
+    // The connection drained its in-flight splices before returning (while its
+    // yamux driver was still alive), so there is nothing left to wait for here.
     termux_wakelock(false); // release on clean exit so we do not pin the CPU.
     Ok(())
+}
+
+/// Flips to true when the process is asked to stop. On non-unix there is no
+/// SIGTERM, so it only ever stays false there.
+pub fn shutdown_signal() -> watch::Receiver<bool> {
+    let (tx, rx) = watch::channel(false);
+    #[cfg(unix)]
+    spawn_signal_handler(tx);
+    // Dropping the sender would make rx.changed() return at once, over and over.
+    #[cfg(not(unix))]
+    std::mem::forget(tx);
+    rx
+}
+
+/// This device's key and what has to survive a reconnect.
+pub struct Agent {
+    identity: Identity,
+    link: Link,
+    in_flight: Arc<AtomicU32>,
+    /// Shared across reconnects so a node that reconnects during the update
+    /// stagger does not schedule a second one.
+    update_pending: Arc<AtomicBool>,
+    last_sign_in: AtomicU64,
 }
 
 /// Acquire (or release) a Termux CPU wake lock so Android Doze does not suspend
@@ -264,7 +334,7 @@ async fn drain_in_flight(in_flight: &AtomicU32) {
 }
 
 /// True if dotted version `remote` is numerically greater than `local`.
-fn version_gt(remote: &str, local: &str) -> bool {
+pub fn version_gt(remote: &str, local: &str) -> bool {
     let parse = |s: &str| {
         s.split('.')
             .map(|p| p.parse::<u64>().unwrap_or(0))
@@ -294,7 +364,8 @@ fn should_schedule_update(
 /// detached task, so a fleet-wide announce does not restart every node at once and
 /// the read loop keeps answering pings while the timer counts down. `pending`
 /// debounces: at most one update is scheduled per process.
-fn maybe_self_update(remote: &str, auto_update: bool, r: &Resolved, pending: &Arc<AtomicBool>) {
+fn maybe_self_update(remote: &str, r: &LinkConfig, pending: &Arc<AtomicBool>) {
+    let auto_update = r.auto_update;
     let local = env!("CARGO_PKG_VERSION");
     // Log the situation regardless of whether we act, so an operator always sees a
     // newer hub even with auto-update off.
@@ -338,13 +409,10 @@ fn maybe_self_update(remote: &str, auto_update: bool, r: &Resolved, pending: &Ar
     });
 }
 
-/// Windows: the running .exe is locked, so a detached PowerShell helper waits for
-/// THIS process to exit, then re-runs install.ps1 (stops the task, swaps the exe,
-/// reinstalls the service, restarts it). We exit right after spawning so the
-/// binary unlocks. `-AutoUpdate` persists the setting across the swap.
+/// The install.ps1 call that reinstalls a `node install` service with its flags.
+/// `-AutoUpdate` is always appended so the setting survives the reinstall.
 #[cfg(windows)]
-fn self_update_now(r: &Resolved) -> bool {
-    let ps_url = "https://raw.githubusercontent.com/doedja/warren/main/install.ps1";
+fn ps_reinstall(ps_url: &str, r: &LinkConfig) -> String {
     let mut inv = format!(
         "& ([scriptblock]::Create((irm {} -UseBasicParsing))) -Hub {}",
         ps_single_quote(ps_url),
@@ -363,6 +431,24 @@ fn self_update_now(r: &Resolved) -> bool {
         inv.push_str(" -Insecure");
     }
     inv.push_str(" -AutoUpdate");
+    inv
+}
+
+/// Windows: the running .exe is locked, so a detached PowerShell helper waits for
+/// THIS process to exit, then re-runs install.ps1 (stops the task, swaps the exe,
+/// reinstalls the service, restarts it). We exit right after spawning so the
+/// binary unlocks.
+#[cfg(windows)]
+fn self_update_now(r: &LinkConfig) -> bool {
+    let ps_url = crate::hub::INSTALL_PS1;
+    let inv = if r.managed {
+        format!(
+            "& ([scriptblock]::Create((irm {} -UseBasicParsing))) -Upgrade",
+            ps_single_quote(ps_url)
+        )
+    } else {
+        ps_reinstall(ps_url, r)
+    };
     let script = format!(
         "Wait-Process -Id {} -Timeout 300 -ErrorAction SilentlyContinue; {}",
         std::process::id(),
@@ -382,7 +468,9 @@ fn self_update_now(r: &Resolved) -> bool {
         .is_ok()
     {
         // Release the locked exe so the helper can overwrite it. The helper
-        // restarts the service (install.ps1 ends with schtasks /Run).
+        // restarts the service (install.ps1 ends with schtasks /Run). It needs
+        // name lookups that don't go to us.
+        crate::net::clean_up();
         std::process::exit(0);
     }
     tracing::warn!("auto-update: failed to spawn the Windows updater; reinstall manually");
@@ -395,7 +483,7 @@ fn self_update_now(r: &Resolved) -> bool {
 /// and stopping the service kills it before the swap finishes, leaving the node
 /// down (the v0.4.x bug). See `spawn_detached_unix` for how it survives.
 #[cfg(unix)]
-fn self_update_now(r: &Resolved) -> bool {
+fn self_update_now(r: &LinkConfig) -> bool {
     let cmd = unix_update_cmd(r);
     if spawn_detached_unix(&cmd) {
         tracing::warn!("auto-updating: detached installer will swap the binary and restart");
@@ -414,15 +502,22 @@ fn sh_single_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
 }
 
-/// Build the `curl install.sh | sh -s -- ...` command that re-installs this node.
+/// A shell command that runs install.sh with these arguments.
+pub fn installer(args: &str) -> String {
+    let url = crate::hub::INSTALL_SH;
+    format!(
+        "{{ command -v curl >/dev/null && curl -fsSL {url} || wget -qO- {url}; }} | sh -s -- {args}"
+    )
+}
+
+/// Build the command that re-installs this node.
 /// `--auto-update` is always appended so the setting survives the reinstall.
 #[cfg(unix)]
-fn unix_update_cmd(r: &Resolved) -> String {
-    let url = "https://raw.githubusercontent.com/doedja/warren/main/install.sh";
-    let mut cmd = format!(
-        "curl -fsSL {url} | sh -s -- --hub {}",
-        sh_single_quote(&r.hub)
-    );
+fn unix_update_cmd(r: &LinkConfig) -> String {
+    if r.managed {
+        return installer("--upgrade");
+    }
+    let mut cmd = installer(&format!("--hub {}", sh_single_quote(&r.hub)));
     if let Some(t) = &r.token {
         cmd.push_str(&format!(" --token {}", sh_single_quote(t)));
     }
@@ -479,7 +574,7 @@ fn unix_command_exists(name: &str) -> bool {
 }
 
 #[cfg(not(any(unix, windows)))]
-fn self_update_now(_r: &Resolved) -> bool {
+fn self_update_now(_r: &LinkConfig) -> bool {
     tracing::warn!("auto-update unsupported on this platform; reinstall manually");
     false
 }
@@ -507,17 +602,23 @@ fn spawn_signal_handler(tx: watch::Sender<bool>) {
     });
 }
 
-fn backoff_sleep(delay_ms: &mut u64) -> Duration {
-    const BASE: u64 = 1_000;
-    const CAP: u64 = 30_000;
-    if *delay_ms == 0 {
-        *delay_ms = BASE;
-        return Duration::ZERO;
+/// Reconnect delays: none, then 1 s doubling to 30 s, with some jitter.
+#[derive(Default)]
+pub struct Backoff(u64);
+
+impl Backoff {
+    pub fn next_delay(&mut self) -> Duration {
+        const BASE: u64 = 1_000;
+        const CAP: u64 = 30_000;
+        if self.0 == 0 {
+            self.0 = BASE;
+            return Duration::ZERO;
+        }
+        let wait = self.0.min(CAP);
+        let j = rand::thread_rng().gen_range(0..=(wait / 4));
+        self.0 = (self.0 * 2).min(CAP);
+        Duration::from_millis(wait + j)
     }
-    let wait = (*delay_ms).min(CAP);
-    let j = rand::thread_rng().gen_range(0..=(wait / 4));
-    *delay_ms = (*delay_ms * 2).min(CAP);
-    Duration::from_millis(wait + j)
 }
 
 fn default_key_file() -> String {
@@ -527,123 +628,303 @@ fn default_key_file() -> String {
     }
 }
 
-/// TCP-connect to `addr`, wrapping in TLS if a connector is configured.
-async fn dial_conn(addr: &str, connector: &Option<TlsConnector>) -> Result<Conn> {
-    let tcp = TcpStream::connect(addr)
+/// Connect to the hub, wrapping in TLS if a connector is configured. Also
+/// returns the fingerprint of the certificate it showed.
+async fn dial_conn(
+    addr: &str,
+    connector: &Option<TlsConnector>,
+) -> Result<(Conn, Option<String>, Way)> {
+    let (host, port) = split_host_port(addr)?;
+    let tcp = egress::connect(host, port)
         .await
         .with_context(|| format!("connect {addr}"))?;
-    let _ = tcp.set_nodelay(true); // proxied splice: no Nagle stalls
+    notice_silence(&tcp);
+    let way = Way {
+        from: tcp.local_addr()?,
+        to: tcp.peer_addr()?,
+    };
     match connector {
         Some(c) => {
             // "warren" is a 'static str, so this ServerName is 'static. The
             // pinned/insecure verifier ignores the name anyway.
             let domain = ServerName::try_from("warren").map_err(|_| anyhow!("bad servername"))?;
-            Ok(Conn::ClientTls(c.connect(domain, tcp).await?))
+            let tls = c.connect(domain, tcp).await?;
+            let fingerprint = tls::peer_fingerprint(&tls);
+            Ok((Conn::ClientTls(tls), fingerprint, way))
         }
-        None => Ok(Conn::Plain(tcp)),
+        None => Ok((Conn::Plain(tcp), None, way)),
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn connect_once(
-    r: &Resolved,
-    name: &str,
-    connector: &Option<TlsConnector>,
-    identity: &Identity,
-    mut shutdown_rx: watch::Receiver<bool>,
-    in_flight: Arc<AtomicU32>,
-    auto_update: bool,
-    update_pending: Arc<AtomicBool>,
-) -> Result<()> {
-    // Whole handshake is bounded by CONNECT_TIMEOUT so a transport-up but
-    // enroll-stalled hub cannot wedge us forever; a timeout returns Err and the
-    // caller (run_agent) backs off and retries.
-    let conn = tokio::time::timeout(CONNECT_TIMEOUT, dial_conn(&r.hub, connector))
-        .await
-        .map_err(|_| anyhow!("connect to hub timed out"))??;
-    // One yamux connection carries everything. The node opens streams: the
-    // control stream first, then one per Dial. The driver task owns the yamux
-    // Connection and serves these opens; its handle aborts the driver on drop,
-    // so every return path below tears the connection down without a manual call.
-    let (opener, _driver) = mux::client(conn);
+/// The addresses a connection to the hub runs between.
+#[derive(Clone, Copy)]
+struct Way {
+    from: SocketAddr,
+    to: SocketAddr,
+}
 
-    let timestamp = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    let hello = Hello {
-        protocol_version: PROTOCOL_VERSION,
-        pubkey: identity.pubkey(),
-        token: r.token.clone(),
-        timestamp,
-        signature: identity.sign_auth(timestamp),
-        node_name: name.to_string(),
-        platform: current_platform(),
-        agent_version: env!("CARGO_PKG_VERSION").to_string(),
-    };
-    // Open the control stream + exchange Hello/HelloReply under the same bound.
-    // A plaintext node against a TLS hub fails here (garbled handshake), so when
-    // we are not using TLS, add a pointed hint instead of a bare decode/timeout.
-    let tls_hint = "; if the hub uses TLS, re-run with the join code (or --tls)";
-    let (ctrl, reply) = match tokio::time::timeout(CONNECT_TIMEOUT, async {
-        let mut ctrl = mux::open(&opener).await?;
-        write_msg(&mut ctrl, &Greeting::Control(hello)).await?;
-        let reply: HelloReply = read_msg(&mut ctrl).await?;
-        Ok::<_, anyhow::Error>((ctrl, reply))
-    })
-    .await
-    {
-        Ok(Ok(v)) => v,
-        Ok(Err(e)) if connector.is_none() => {
-            return Err(e.context(format!("enrollment handshake failed{tls_hint}")));
-        }
-        Ok(Err(e)) => return Err(e.context("enrollment handshake failed")),
-        Err(_) if connector.is_none() => {
-            anyhow::bail!("hub enrollment handshake timed out{tls_hint}");
-        }
-        Err(_) => anyhow::bail!("hub enrollment handshake timed out"),
-    };
-    match reply {
-        HelloReply::Welcome { node_id } => {
-            tracing::info!(node = %node_id.0, hub = %r.hub, "enrolled")
-        }
-        HelloReply::Pending { code } => {
-            anyhow::bail!("pending admin approval (code {code}); approve it in the hub dashboard")
-        }
-        HelloReply::Reject { reason } => {
-            anyhow::bail!("hub rejected node: {reason}")
+/// Have the system check on a silent connection, and give up on one that doesn't
+/// answer within half a minute.
+fn notice_silence(tcp: &TcpStream) {
+    let socket = socket2::SockRef::from(tcp);
+    let keepalive = socket2::TcpKeepalive::new()
+        .with_time(Duration::from_secs(15))
+        .with_interval(Duration::from_secs(5))
+        .with_retries(3);
+    let _ = socket.set_tcp_keepalive(&keepalive);
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    let _ = socket.set_tcp_user_timeout(Some(Duration::from_secs(30)));
+}
+
+/// Split `host:port`, taking the brackets off an IPv6 host.
+fn split_host_port(addr: &str) -> Result<(&str, u16)> {
+    let (host, port) = addr
+        .rsplit_once(':')
+        .ok_or_else(|| anyhow!("{addr} has no port"))?;
+    let port = port.parse().map_err(|_| anyhow!("{addr} has a bad port"))?;
+    let host = host
+        .strip_prefix('[')
+        .and_then(|h| h.strip_suffix(']'))
+        .unwrap_or(host);
+    Ok((host, port))
+}
+
+/// What the hub said to our Hello.
+enum Greeted {
+    Welcome {
+        opener: mux::Opener,
+        ctrl: mux::MuxStream,
+        driver: mux::DriverHandle,
+        way: Way,
+    },
+    /// The hub only speaks an older protocol.
+    TooNew,
+    End(LinkEnd),
+}
+
+/// Older than this and a hub only takes devices that share, never ones that ask.
+/// Also the version to fall back to when a hub refuses ours.
+const SHARE_ONLY_VERSION: u16 = warren_proto::CLIENT_MIN_VERSION - 1;
+
+impl Agent {
+    pub fn new(identity: Identity, link: Link) -> Self {
+        Agent {
+            identity,
+            link,
+            in_flight: Arc::new(AtomicU32::new(0)),
+            update_pending: Arc::new(AtomicBool::new(false)),
+            last_sign_in: AtomicU64::new(0),
         }
     }
 
-    let (mut rd, mut wr) = split(ctrl);
-    let (ntx, mut nrx) = mpsc::unbounded_channel::<NodeToHub>();
+    /// The time to sign in with, in seconds. The hub takes each only once, so a
+    /// quick reconnect uses the next one instead of waiting for it.
+    fn sign_in_time(&self) -> u64 {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        let last = self.last_sign_in.load(Ordering::Relaxed);
+        // Much later than now only means that the clock was set back.
+        let time = match last >= now && last < now + 30 {
+            true => last + 1,
+            false => now,
+        };
+        self.last_sign_in.store(time, Ordering::Relaxed);
+        time
+    }
 
-    let writer = tokio::spawn(async move {
-        while let Some(msg) = nrx.recv().await {
-            if write_msg(&mut wr, &msg).await.is_err() {
-                break;
-            }
-        }
-    });
-
-    // Self-report public egress IP + geo to the hub, best-effort, on connect and
-    // every 5 minutes. Old hubs ignore an unknown message; this hub shows it.
-    let report_tx = ntx.clone();
-    let reporter = tokio::spawn(async move {
+    /// Connect once and serve until the link ends or `shutdown` flips.
+    pub async fn connect(
+        &self,
+        config: &LinkConfig,
+        events: &dyn LinkEvents,
+        shutdown: watch::Receiver<bool>,
+    ) -> LinkEnd {
+        let mut version = PROTOCOL_VERSION;
+        let mut stop = shutdown.clone();
         loop {
-            if let Some((ip, country, city, ms)) = fetch_public_info().await {
-                let _ = report_tx.send(NodeToHub::Info {
-                    public_ip: Some(ip),
-                    country,
-                    city,
-                });
-                let _ = report_tx.send(NodeToHub::Latency { ms });
+            let greeted = tokio::select! {
+                greeted = self.greet(config, events, version) => greeted,
+                Ok(_) = stop.wait_for(|stop| *stop) => return LinkEnd::Closed,
+            };
+            match greeted {
+                Ok(Greeted::Welcome {
+                    opener,
+                    ctrl,
+                    driver,
+                    way,
+                }) => {
+                    // An older hub reads the device's group off the token every time.
+                    if version > SHARE_ONLY_VERSION {
+                        events.welcomed();
+                    }
+                    return match self
+                        .serve(config, version, (opener, ctrl, driver), way, shutdown)
+                        .await
+                    {
+                        Ok(()) => LinkEnd::Closed,
+                        Err(error) => LinkEnd::Failed(error),
+                    };
+                }
+                Ok(Greeted::TooNew) if version > SHARE_ONLY_VERSION => {
+                    tracing::warn!("the hub is older than this device; sharing only");
+                    version = SHARE_ONLY_VERSION;
+                }
+                Ok(Greeted::TooNew) => {
+                    return LinkEnd::Failed(anyhow!("the hub is too old; update it"))
+                }
+                Ok(Greeted::End(end)) => return end,
+                Err(error) => return LinkEnd::Failed(error),
             }
-            tokio::time::sleep(Duration::from_secs(300)).await;
         }
-    });
+    }
 
-    let res: Result<()> = (async {
+    /// Connect, introduce ourselves, and read the hub's verdict.
+    async fn greet(
+        &self,
+        config: &LinkConfig,
+        events: &dyn LinkEvents,
+        version: u16,
+    ) -> Result<Greeted> {
+        let connector = config.connector()?;
+        // Whole handshake is bounded by CONNECT_TIMEOUT so a transport-up but
+        // enroll-stalled hub cannot wedge us forever; a timeout returns Err and
+        // the caller backs off and retries.
+        let (conn, fingerprint, way) =
+            tokio::time::timeout(CONNECT_TIMEOUT, dial_conn(&config.hub, &connector))
+                .await
+                .map_err(|_| anyhow!("connect to hub timed out"))??;
+        if let Some(seen) = fingerprint.as_deref().filter(|_| config.first_contact()) {
+            events.pinned(seen);
+        }
+        // One yamux connection carries everything. The node opens streams: the
+        // control stream first, then one per Dial. The driver task owns the yamux
+        // Connection and serves these opens; its handle aborts the driver on drop,
+        // so every return path below tears the connection down without a manual call.
+        let (opener, driver) = mux::client(conn);
+
+        let timestamp = self.sign_in_time();
+        let hello = Hello {
+            protocol_version: version,
+            pubkey: self.identity.pubkey(),
+            token: config.token.clone(),
+            timestamp,
+            signature: self.identity.sign_auth(timestamp),
+            node_name: config.name.clone(),
+            platform: current_platform(),
+            agent_version: env!("CARGO_PKG_VERSION").to_string(),
+        };
+        // Open the control stream + exchange Hello/HelloReply under the same bound.
+        // A plaintext node against a TLS hub fails here (garbled handshake), so when
+        // we are not using TLS, add a pointed hint instead of a bare decode/timeout.
+        let tls_hint = "; if the hub uses TLS, re-run with the join code (or --tls)";
+        let (ctrl, reply) = match tokio::time::timeout(CONNECT_TIMEOUT, async {
+            let mut ctrl = mux::open(&opener).await?;
+            write_msg(&mut ctrl, &Greeting::Control(hello)).await?;
+            let reply: HelloReply = read_msg(&mut ctrl).await?;
+            Ok::<_, anyhow::Error>((ctrl, reply))
+        })
+        .await
+        {
+            Ok(Ok(v)) => v,
+            Ok(Err(e)) if connector.is_none() => {
+                return Err(e.context(format!("enrollment handshake failed{tls_hint}")));
+            }
+            Ok(Err(e)) => return Err(e.context("enrollment handshake failed")),
+            Err(_) if connector.is_none() => {
+                anyhow::bail!("hub enrollment handshake timed out{tls_hint}");
+            }
+            Err(_) => anyhow::bail!("hub enrollment handshake timed out"),
+        };
+        Ok(match reply {
+            HelloReply::Welcome { node_id } => {
+                tracing::info!(node = %node_id.0, hub = %config.hub, "enrolled");
+                Greeted::Welcome {
+                    opener,
+                    ctrl,
+                    driver,
+                    way,
+                }
+            }
+            HelloReply::Pending { code } => {
+                self.link.set_state(LinkState::Waiting { code, url: None });
+                Greeted::End(LinkEnd::Waiting)
+            }
+            HelloReply::PendingAt { url, port } => {
+                let code =
+                    crate::identity::approve_code(&self.identity.pubkey(), fingerprint.as_deref());
+                let base = url.or_else(|| {
+                    // The dashboard is on the hub itself, at the address that
+                    // just worked from here.
+                    let host = config.hub.rsplit_once(':')?.0;
+                    port.map(|port| format!("http://{host}:{port}"))
+                });
+                let url = base.map(|base| format!("{base}/#approve={code}"));
+                self.link.set_state(LinkState::Waiting { code, url });
+                Greeted::End(LinkEnd::Waiting)
+            }
+            // The hub's words are all an older one gives us to go by.
+            HelloReply::Reject { reason } if reason.starts_with("protocol version unsupported") => {
+                Greeted::TooNew
+            }
+            HelloReply::Reject { reason }
+                if reason.contains("already in use by another device") =>
+            {
+                Greeted::End(LinkEnd::NameTaken)
+            }
+            HelloReply::Reject { reason } => anyhow::bail!("hub rejected node: {reason}"),
+        })
+    }
+
+    /// Serve an accepted link until it ends.
+    async fn serve(
+        &self,
+        config: &LinkConfig,
+        version: u16,
+        (opener, ctrl, _driver): (mux::Opener, mux::MuxStream, mux::DriverHandle),
+        way: Way,
+        mut shutdown_rx: watch::Receiver<bool>,
+    ) -> Result<()> {
+        let modern = version >= warren_proto::CLIENT_MIN_VERSION;
+        let _published = self.link.publish(modern.then(|| opener.clone()));
+        let in_flight = self.in_flight.clone();
+        let policy = config.policy;
+        let (mut rd, mut wr) = split(ctrl);
+        let (ntx, mut nrx) = mpsc::unbounded_channel::<NodeToHub>();
+
+        if modern {
+            let share = policy.share;
+            let _ = ntx.send(NodeToHub::Prefs { share });
+        }
+
+        let writer = tokio::spawn(async move {
+            while let Some(msg) = nrx.recv().await {
+                if write_msg(&mut wr, &msg).await.is_err() {
+                    break;
+                }
+            }
+        });
+
+        // Self-report public egress IP + geo to the hub, best-effort, on connect and
+        // every 5 minutes. Old hubs ignore an unknown message; this hub shows it.
+        let report_tx = ntx.clone();
+        let reporter = tokio::spawn(async move {
+            loop {
+                if let Some((ip, country, city, ms)) = fetch_public_info().await {
+                    let _ = report_tx.send(NodeToHub::Info {
+                        public_ip: Some(ip),
+                        country,
+                        city,
+                    });
+                    let _ = report_tx.send(NodeToHub::Latency { ms });
+                }
+                tokio::time::sleep(Duration::from_secs(300)).await;
+            }
+        });
+
+        let moved = egress::moved(way.from, way.to);
+        tokio::pin!(moved);
+        let res: Result<()> = (async {
         'read: loop {
             // Already draining: stop taking new dials, let the loop exit cleanly.
             if *shutdown_rx.borrow() {
@@ -651,6 +932,9 @@ async fn connect_once(
             }
             tokio::select! {
                 _ = shutdown_rx.changed() => break 'read Ok(()),
+                () = &mut moved => {
+                    break 'read Err(anyhow!("this computer moved to another network"));
+                }
                 read = tokio::time::timeout(mux::LINK_READ_TIMEOUT, read_msg(&mut rd)) => match read {
                     Ok(Ok(msg)) => match msg {
                         HubToNode::Ping { nonce } => {
@@ -669,7 +953,7 @@ async fn connect_once(
                             let guard = mux::InFlightGuard::new(in_flight.clone());
                             tokio::spawn(async move {
                                 let _g = guard;
-                                handle_dial(opener, conn_id, nonce, host, port, ntx2).await;
+                                handle_dial(opener, conn_id, nonce, host, port, policy, ntx2).await;
                             });
                         }
                         HubToNode::UdpOpen { conn_id, nonce } => {
@@ -678,11 +962,11 @@ async fn connect_once(
                             let guard = mux::InFlightGuard::new(in_flight.clone());
                             tokio::spawn(async move {
                                 let _g = guard;
-                                handle_udp(opener, conn_id, nonce, ntx2).await;
+                                handle_udp(opener, conn_id, nonce, policy, ntx2).await;
                             });
                         }
                         HubToNode::HubVersion { version } => {
-                            maybe_self_update(&version, auto_update, r, &update_pending);
+                            maybe_self_update(&version, config, &self.update_pending);
                         }
                     },
                     Ok(Err(e)) => break 'read Err(e.into()),
@@ -693,18 +977,34 @@ async fn connect_once(
     })
     .await;
 
-    // Graceful drain: if we are shutting down, in-flight splices still ride the
-    // yamux driver, so let them finish (up to the budget) BEFORE aborting it.
-    // The read loop already exited, so no new dials are accepted meanwhile.
-    if *shutdown_rx.borrow() {
-        drain_in_flight(&in_flight).await;
-    }
+        // Graceful drain: if we are shutting down, in-flight splices still ride the
+        // yamux driver, so let them finish (up to the budget) BEFORE aborting it.
+        // New ones are turned down at once, so the hub can try another device.
+        if *shutdown_rx.borrow() {
+            let turn_down = async {
+                while let Ok(msg) = read_msg::<_, HubToNode>(&mut rd).await {
+                    let (HubToNode::Dial { conn_id, .. } | HubToNode::UdpOpen { conn_id, .. }) =
+                        msg
+                    else {
+                        continue;
+                    };
+                    let reason = "the device is shutting down".into();
+                    let _ = ntx.send(NodeToHub::DialFailed { conn_id, reason });
+                }
+                std::future::pending::<()>().await;
+            };
+            tokio::select! {
+                () = drain_in_flight(&in_flight) => {}
+                () = turn_down => {}
+            }
+        }
 
-    writer.abort();
-    reporter.abort();
-    // _driver's DriverHandle aborts the yamux driver when it drops here (after
-    // the drain above, so in-flight splices were not cut short on shutdown).
-    res
+        writer.abort();
+        reporter.abort();
+        // _driver's DriverHandle aborts the yamux driver when it drops here (after
+        // the drain above, so in-flight splices were not cut short on shutdown).
+        res
+    }
 }
 
 /// Best-effort lookup of this node's public egress IP + geo via ip-api.com
@@ -713,7 +1013,7 @@ async fn connect_once(
 async fn fetch_public_info() -> Option<(String, Option<String>, Option<String>, u32)> {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let start = std::time::Instant::now();
-    let connect = TcpStream::connect("ip-api.com:80");
+    let connect = egress::connect("ip-api.com", 80);
     let mut s = tokio::time::timeout(Duration::from_secs(8), connect)
         .await
         .ok()?
@@ -752,6 +1052,7 @@ async fn handle_dial(
     nonce: u64,
     host: String,
     port: u16,
+    policy: Policy,
     ntx: mpsc::UnboundedSender<NodeToHub>,
 ) {
     // Dial the target from this node: this is the residential egress. Bounded:
@@ -760,13 +1061,10 @@ async fn handle_dial(
     // SIGTERM drain burn its whole budget on dials nobody is waiting for.
     let dial = tokio::time::timeout(
         Duration::from_secs(10),
-        TcpStream::connect((host.as_str(), port)),
+        egress::connect_for(&host, port, policy),
     );
     let mut target = match dial.await {
-        Ok(Ok(t)) => {
-            let _ = t.set_nodelay(true); // proxied splice: no Nagle stalls
-            t
-        }
+        Ok(Ok(t)) => t,
         Ok(Err(e)) => {
             let _ = ntx.send(NodeToHub::DialFailed {
                 conn_id,
@@ -816,6 +1114,7 @@ async fn handle_udp(
     opener: mux::Opener,
     conn_id: u64,
     nonce: u64,
+    policy: Policy,
     ntx: mpsc::UnboundedSender<NodeToHub>,
 ) {
     let mut stream = match mux::open(&opener).await {
@@ -837,8 +1136,9 @@ async fn handle_udp(
     }
     // Egress sockets: IPv4 always, IPv6 best-effort. Targets are routed to the
     // socket matching their resolved address family, so v6-only destinations
-    // (QUIC/DNS over IPv6) work too, not just v4.
-    let udp4 = match UdpSocket::bind((std::net::Ipv4Addr::UNSPECIFIED, 0)).await {
+    // (QUIC/DNS over IPv6) work too, not just v4. And one for this device's own
+    // services, which the others may not be able to reach.
+    let udp4 = match egress::udp(Ipv4Addr::UNSPECIFIED.into()).await {
         Ok(u) => Arc::new(u),
         Err(e) => {
             let _ = ntx.send(NodeToHub::DialFailed {
@@ -848,10 +1148,9 @@ async fn handle_udp(
             return;
         }
     };
-    let udp6 = UdpSocket::bind((std::net::Ipv6Addr::UNSPECIFIED, 0))
-        .await
-        .ok()
-        .map(Arc::new);
+    let open = |ip: IpAddr| async move { egress::udp(ip).await.ok().map(Arc::new) };
+    let udp6 = open(Ipv6Addr::UNSPECIFIED.into()).await;
+    let own = open(Ipv4Addr::LOCALHOST.into()).await;
 
     let (mut srd, mut swr) = split(stream);
 
@@ -866,28 +1165,28 @@ async fn handle_udp(
         }
     });
     let r4 = spawn_udp_recv(udp4.clone(), reply_tx.clone());
-    let r6 = udp6.clone().map(|s| spawn_udp_recv(s, reply_tx.clone()));
-    drop(reply_tx); // writer ends once both recv tasks (the only senders) stop.
+    let optional = [udp6.clone(), own.clone()];
+    let others = optional.map(|s| s.map(|s| spawn_udp_recv(s, reply_tx.clone())));
+    drop(reply_tx); // writer ends once the recv tasks (the only senders) stop.
 
     // Client datagrams from the hub -> the target, out the family-matched socket.
     while let Ok(dg) = read_msg::<_, UdpDatagram>(&mut srd).await {
-        if let Ok(mut addrs) = tokio::net::lookup_host((dg.host.as_str(), dg.port)).await {
-            match addrs.next() {
-                Some(a @ SocketAddr::V4(_)) => {
-                    let _ = udp4.send_to(&dg.data, a).await;
-                }
-                Some(a @ SocketAddr::V6(_)) => {
-                    if let Some(s6) = &udp6 {
-                        let _ = s6.send_to(&dg.data, a).await;
-                    }
-                }
-                None => {}
+        if let Ok(addrs) = egress::resolve(&dg.host, dg.port).await {
+            let allowed = addrs.into_iter().find(|a| policy.check(a.ip()).is_ok());
+            let Some(to) = allowed else { continue };
+            let socket = match to.ip() {
+                IpAddr::V4(ip) if ip.is_loopback() => own.as_ref(),
+                IpAddr::V4(_) => Some(&udp4),
+                IpAddr::V6(_) => udp6.as_ref(),
+            };
+            if let Some(socket) = socket {
+                let _ = socket.send_to(&dg.data, to).await;
             }
         }
     }
     r4.abort();
-    if let Some(r6) = r6 {
-        r6.abort();
+    for task in others.into_iter().flatten() {
+        task.abort();
     }
     writer.abort();
 }
@@ -912,9 +1211,6 @@ fn spawn_udp_recv(
         }
     })
 }
-
-const SYSTEMD_UNIT: &str = "/etc/systemd/system/warren-node.service";
-const LAUNCHD_LABEL: &str = "com.warren.node";
 
 /// Build the argv for `warren node run ...` from the install args. A join code
 /// is passed through verbatim (it already encodes hub/token/tls/fingerprint);
@@ -964,391 +1260,9 @@ fn node_run_argv(exe: &str, a: &RunArgs) -> Vec<String> {
     v
 }
 
-fn run_cmd(cmd: &str, args: &[&str]) -> Result<()> {
-    let status = std::process::Command::new(cmd)
-        .args(args)
-        .status()
-        .with_context(|| format!("run {cmd}"))?;
-    if !status.success() {
-        anyhow::bail!("{cmd} {args:?} exited with {status}");
-    }
-    Ok(())
-}
-
 async fn install_service(args: RunArgs) -> Result<()> {
     let exe = std::env::current_exe()?.to_string_lossy().to_string();
-    let argv = node_run_argv(&exe, &args);
-    match current_platform() {
-        Platform::Linux => install_systemd(&argv),
-        Platform::MacOs => install_launchd(&argv),
-        Platform::Windows => install_windows(&argv),
-        _ => {
-            println!(
-                "Automatic install is not supported on this platform. Run manually:\n  {}",
-                argv.join(" ")
-            );
-            Ok(())
-        }
-    }
-}
-
-/// Windows: a Scheduled Task that runs the node at startup as SYSTEM.
-///
-/// Built with PowerShell's ScheduledTask cmdlets, which generate schema-valid
-/// task XML for us. Hand-written XML is too fragile here: the Settings elements
-/// must appear in a fixed order, and the restart Interval has a 1-minute minimum
-/// (PT15S is rejected as "out of range"). The cmdlets give us the parity the
-/// flat `schtasks /TR` form cannot: restart-on-failure (matches systemd
-/// `Restart=always` / launchd `KeepAlive`), no execution time limit (the flat
-/// form inherits the 72h default and would kill a long-running node), and
-/// run-on-batteries. If PowerShell is unavailable or fails, fall back to the
-/// flat form so the node still starts at boot (just without auto-restart).
-fn install_windows(argv: &[String]) -> Result<()> {
-    let exe = ps_single_quote(&argv[0]);
-    let args = ps_single_quote(&argv[1..].join(" "));
-    // RestartInterval is 1 minute (the Task Scheduler minimum); ExecutionTimeLimit
-    // of zero means no limit; SYSTEM + Highest, triggered at boot.
-    let ps = format!(
-        "$ErrorActionPreference='Stop'; \
-         $a=New-ScheduledTaskAction -Execute {exe} -Argument {args}; \
-         $t=New-ScheduledTaskTrigger -AtStartup; \
-         $p=New-ScheduledTaskPrincipal -UserId 'SYSTEM' -LogonType ServiceAccount -RunLevel Highest; \
-         $s=New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable -ExecutionTimeLimit ([TimeSpan]::Zero) -RestartInterval (New-TimeSpan -Minutes 1) -RestartCount 999; \
-         Register-ScheduledTask -TaskName 'warren-node' -Action $a -Trigger $t -Principal $p -Settings $s -Force | Out-Null"
-    );
-    let registered = run_cmd_quiet(
-        "powershell",
-        &["-NoProfile", "-NonInteractive", "-Command", &ps],
-    );
-    if !registered {
-        // Fallback: the basic boot task without restart-on-failure, using the
-        // flat schtasks form that has always worked. Better a node that starts
-        // at boot than no service at all.
-        let tr = format!("\"{}\" {}", argv[0], argv[1..].join(" "));
-        run_cmd(
-            "schtasks",
-            &[
-                "/Create",
-                "/TN",
-                "warren-node",
-                "/TR",
-                tr.as_str(),
-                "/SC",
-                "ONSTART",
-                "/RU",
-                "SYSTEM",
-                "/RL",
-                "HIGHEST",
-                "/F",
-            ],
-        )
-        .context("schtasks /Create failed (run from an elevated/admin shell?)")?;
-    }
-    let _ = run_cmd_quiet("schtasks", &["/Run", "/TN", "warren-node"]);
-    println!(
-        "installed Windows scheduled task 'warren-node' (runs at startup, restarts on failure)"
-    );
-    Ok(())
-}
-
-/// Wrap a value as a PowerShell single-quoted literal (doubling embedded quotes),
-/// so an exe path or argument cannot break out of the -Command string.
-fn ps_single_quote(s: &str) -> String {
-    format!("'{}'", s.replace('\'', "''"))
-}
-
-/// Quote one argv element for a systemd ExecStart= line (double quotes,
-/// backslash escapes), so a name or token containing a space or quote cannot
-/// split into extra arguments or corrupt the unit.
-fn systemd_quote(s: &str) -> String {
-    format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""))
-}
-
-fn install_systemd(argv: &[String]) -> Result<()> {
-    let exec = argv
-        .iter()
-        .map(|a| systemd_quote(a))
-        .collect::<Vec<_>>()
-        .join(" ");
-    let unit = format!(
-        "[Unit]\n\
-         Description=warren proxy node\n\
-         After=network-online.target\n\
-         Wants=network-online.target\n\n\
-         [Service]\n\
-         ExecStart={exec}\n\
-         Restart=always\n\
-         RestartSec=3\n\n\
-         [Install]\n\
-         WantedBy=multi-user.target\n"
-    );
-    std::fs::write(SYSTEMD_UNIT, unit)
-        .with_context(|| format!("write {SYSTEMD_UNIT} (need root? re-run with sudo)"))?;
-    run_cmd("systemctl", &["daemon-reload"])?;
-    run_cmd("systemctl", &["enable", "--now", "warren-node"])?;
-    println!("installed and started systemd service: warren-node");
-    Ok(())
-}
-
-/// Escape XML text so plist string values containing `&`, `<`, `>`, or quotes
-/// (e.g. a binary path or argument) produce a well-formed plist.
-fn xml_escape(s: &str) -> String {
-    s.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
-        .replace('\'', "&apos;")
-}
-
-fn install_launchd(argv: &[String]) -> Result<()> {
-    // A launchd LaunchAgent is per-user. It must be loaded into the target
-    // user's GUI domain (gui/<uid>), not root's. If the installer runs as root
-    // (curl | sudo sh, or `sudo warren node install`), a root `launchctl load`
-    // lands the agent in the wrong domain and it silently never starts. Resolve
-    // the real login user instead, and chown the plist to them so it stays
-    // user-managed (an upgrade/uninstall later runs without sudo).
-    let t = macos_target()?;
-    let plist_path = format!("{}/Library/LaunchAgents/{LAUNCHD_LABEL}.plist", t.home);
-    let args_xml: String = argv
-        .iter()
-        .map(|a| format!("    <string>{}</string>\n", xml_escape(a)))
-        .collect();
-    let plist = format!(
-        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
-         <!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n\
-         <plist version=\"1.0\"><dict>\n\
-         <key>Label</key><string>{LAUNCHD_LABEL}</string>\n\
-         <key>ProgramArguments</key><array>\n{args_xml}</array>\n\
-         <key>RunAtLoad</key><true/>\n\
-         <key>KeepAlive</key><true/>\n\
-         </dict></plist>\n"
-    );
-    if let Some(dir) = std::path::Path::new(&plist_path).parent() {
-        std::fs::create_dir_all(dir).ok();
-        // If we ran as root, the LaunchAgents dir we may have just created is
-        // root-owned; hand it back to the user so they can manage it.
-        if current_euid() == 0 {
-            chown_to(&dir.to_string_lossy(), t.uid, t.gid);
-        }
-    }
-    std::fs::write(&plist_path, plist).with_context(|| format!("write {plist_path}"))?;
-    if current_euid() == 0 {
-        chown_to(&plist_path, t.uid, t.gid);
-    }
-    let domain = format!("gui/{}", t.uid);
-    load_launchd(&domain, &plist_path)?;
-    println!("installed and loaded launchd agent: {plist_path} (domain {domain})");
-    Ok(())
-}
-
-/// (Re)load a LaunchAgent into a GUI domain. bootout + bootstrap is the modern
-/// path; a KeepAlive service torn down by bootout settles asynchronously, so an
-/// immediate bootstrap can fail with EIO (error 5). Retry a few times, then fall
-/// back to the legacy `load -w` for pre-bootstrap macOS.
-fn load_launchd(domain: &str, plist_path: &str) -> Result<()> {
-    let service = format!("{domain}/{LAUNCHD_LABEL}");
-    let _ = run_cmd_quiet("launchctl", &["bootout", &service]);
-    for _ in 0..4 {
-        if run_cmd_quiet("launchctl", &["bootstrap", domain, plist_path]) {
-            return Ok(());
-        }
-        std::thread::sleep(std::time::Duration::from_millis(700));
-        let _ = run_cmd_quiet("launchctl", &["bootout", &service]);
-    }
-    // Loud fallback: surfaces the real launchctl error if this also fails.
-    run_cmd("launchctl", &["load", "-w", plist_path])
-}
-
-/// The user the agent should run as: uid, gid, and home directory.
-struct MacTarget {
-    uid: u32,
-    gid: u32,
-    home: String,
-}
-
-/// Resolve the login user even when the installer runs as root. Priority:
-/// SUDO_USER (sudo), then the console (GUI session) owner (plain root), then the
-/// current user. Loading an agent into root's own domain (gui/0) does not work,
-/// so root installs must target the human user's domain.
-fn macos_target() -> Result<MacTarget> {
-    let user = std::env::var("SUDO_USER")
-        .ok()
-        .filter(|u| !u.trim().is_empty())
-        .map(|u| u.trim().to_string())
-        .or_else(|| {
-            if current_euid() == 0 {
-                console_user()
-            } else {
-                None
-            }
-        });
-    if let Some(user) = user {
-        let uid = id_num("-u", &user).with_context(|| format!("resolve uid for {user}"))?;
-        let gid = id_num("-g", &user).with_context(|| format!("resolve gid for {user}"))?;
-        return Ok(MacTarget {
-            uid,
-            gid,
-            home: home_for_user(&user),
-        });
-    }
-    Ok(MacTarget {
-        uid: current_euid(),
-        gid: current_egid(),
-        home: std::env::var("HOME").context("HOME not set")?,
-    })
-}
-
-/// The GUI/console session owner (`stat -f%Su /dev/console`), or None when it is
-/// root/loginwindow (no human session to target).
-fn console_user() -> Option<String> {
-    let out = std::process::Command::new("stat")
-        .args(["-f", "%Su", "/dev/console"])
-        .output()
-        .ok()?;
-    let user = String::from_utf8(out.stdout).ok()?.trim().to_string();
-    if user.is_empty() || user == "root" || user == "loginwindow" {
-        None
-    } else {
-        Some(user)
-    }
-}
-
-/// `id <flag> <user>` as a number (e.g. `id -u alice`).
-fn id_num(flag: &str, user: &str) -> Result<u32> {
-    let out = std::process::Command::new("id")
-        .args([flag, user])
-        .output()?;
-    String::from_utf8(out.stdout)?
-        .trim()
-        .parse::<u32>()
-        .map_err(Into::into)
-}
-
-fn current_euid() -> u32 {
-    id_self("-u")
-}
-
-fn current_egid() -> u32 {
-    id_self("-g")
-}
-
-fn id_self(flag: &str) -> u32 {
-    std::process::Command::new("id")
-        .arg(flag)
-        .output()
-        .ok()
-        .and_then(|o| String::from_utf8(o.stdout).ok())
-        .and_then(|s| s.trim().parse::<u32>().ok())
-        .unwrap_or(0)
-}
-
-/// Look up a macOS user's home dir (dscl), falling back to the /Users convention.
-fn home_for_user(user: &str) -> String {
-    if let Ok(out) = std::process::Command::new("dscl")
-        .args([".", "-read", &format!("/Users/{user}"), "NFSHomeDirectory"])
-        .output()
-    {
-        if let Ok(s) = String::from_utf8(out.stdout) {
-            if let Some(path) = s.split_whitespace().last() {
-                if path.starts_with('/') {
-                    return path.to_string();
-                }
-            }
-        }
-    }
-    format!("/Users/{user}")
-}
-
-fn run_cmd_quiet(cmd: &str, args: &[&str]) -> bool {
-    std::process::Command::new(cmd)
-        .args(args)
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false)
-}
-
-/// chown a path to (uid, gid). No-op on non-unix (the crate also builds for
-/// Windows, where std::os::unix is absent and this path never runs).
-#[cfg(unix)]
-fn chown_to(path: &str, uid: u32, gid: u32) {
-    let _ = std::os::unix::fs::chown(path, Some(uid), Some(gid));
-}
-#[cfg(not(unix))]
-fn chown_to(_path: &str, _uid: u32, _gid: u32) {}
-
-async fn uninstall_service() -> Result<()> {
-    match current_platform() {
-        Platform::Linux => {
-            let _ = run_cmd("systemctl", &["disable", "--now", "warren-node"]);
-            std::fs::remove_file(SYSTEMD_UNIT).ok();
-            let _ = run_cmd("systemctl", &["daemon-reload"]);
-            println!("removed systemd service: warren-node");
-        }
-        Platform::MacOs => {
-            let t = macos_target()?;
-            let plist_path = format!("{}/Library/LaunchAgents/{LAUNCHD_LABEL}.plist", t.home);
-            let service = format!("gui/{}/{LAUNCHD_LABEL}", t.uid);
-            // bootout the modern way; fall back to legacy unload.
-            if !run_cmd_quiet("launchctl", &["bootout", &service]) {
-                let _ = run_cmd_quiet("launchctl", &["unload", "-w", &plist_path]);
-            }
-            std::fs::remove_file(&plist_path).ok();
-            println!("removed launchd agent: {plist_path}");
-        }
-        Platform::Windows => {
-            let _ = run_cmd("schtasks", &["/End", "/TN", "warren-node"]);
-            run_cmd("schtasks", &["/Delete", "/TN", "warren-node", "/F"])?;
-            println!("removed Windows scheduled task: warren-node");
-        }
-        _ => println!("nothing to uninstall on this platform"),
-    }
-    remove_node_state();
-    Ok(())
-}
-
-/// Leave the device clean after the service is gone: delete the node identity
-/// (and its dir if now empty), and best-effort remove the installed binary.
-fn remove_node_state() {
-    // Keys to clear. On Windows the boot task runs as SYSTEM (see install_windows),
-    // so the identity was created under the SYSTEM profile, not the interactive
-    // user. Uninstall runs as the elevated admin user, so default_key_file() here
-    // resolves to that user's profile, the WRONG path. Add the SYSTEM profile key
-    // explicitly: otherwise the stale key survives uninstall, a reinstall reuses
-    // it, and the hub keeps the node bound to its old approval (forcing you to
-    // revoke the key on the hub before a fresh enroll takes effect).
-    let mut keys = vec![default_key_file()];
-    if cfg!(windows) {
-        if let Ok(root) = std::env::var("SystemRoot").or_else(|_| std::env::var("windir")) {
-            keys.push(format!(
-                "{root}/System32/config/systemprofile/.warren/node.key"
-            ));
-        }
-    }
-    for key in &keys {
-        if std::fs::remove_file(key).is_ok() {
-            println!("removed node key: {key}");
-        }
-        if let Some(dir) = std::path::Path::new(key).parent() {
-            // Only removes the .warren dir when it is empty; harmless otherwise.
-            let _ = std::fs::remove_dir(dir);
-        }
-    }
-    match std::env::current_exe() {
-        // A running .exe cannot delete itself on Windows; the PowerShell
-        // uninstaller removes the install dir, so just point at it here.
-        Ok(exe) if cfg!(windows) => println!("remove the binary to finish: {}", exe.display()),
-        // On Unix, unlinking the running binary is fine (the inode lives until
-        // the process exits). Announce it before the unlink.
-        Ok(exe) => {
-            println!("removing binary: {}", exe.display());
-            if std::fs::remove_file(&exe).is_err() {
-                println!("could not remove {}; delete it to finish", exe.display());
-            }
-        }
-        Err(_) => {}
-    }
+    crate::service::install_node(&node_run_argv(&exe, &args))
 }
 
 fn hostname() -> String {
@@ -1372,11 +1286,11 @@ fn current_platform() -> Platform {
 #[cfg(test)]
 mod tests {
     use super::{
-        backoff_sleep, drain_in_flight, node_run_argv, should_schedule_update, version_gt, RunArgs,
-        DRAIN_BUDGET,
+        drain_in_flight, node_run_argv, should_schedule_update, split_host_port, version_gt,
+        Backoff, RunArgs, DRAIN_BUDGET,
     };
     #[cfg(unix)]
-    use super::{sh_single_quote, unix_update_cmd, Resolved};
+    use super::{sh_single_quote, unix_update_cmd, LinkConfig, Policy};
     use std::sync::atomic::{AtomicU32, Ordering};
     use std::sync::Arc;
     use std::time::Duration;
@@ -1395,13 +1309,17 @@ mod tests {
     }
 
     #[cfg(unix)]
-    fn resolved(tls: bool) -> Resolved {
-        Resolved {
+    fn config(tls: bool) -> LinkConfig {
+        LinkConfig {
             hub: "h:7000".into(),
             token: Some("tok".into()),
             tls,
             fingerprint: tls.then(|| "FP".into()),
             insecure: false,
+            name: "n".into(),
+            policy: Policy::default(),
+            auto_update: true,
+            managed: false,
         }
     }
 
@@ -1411,7 +1329,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn unix_update_cmd_includes_flags_and_auto_update() {
-        let c = unix_update_cmd(&resolved(true));
+        let c = unix_update_cmd(&config(true));
         assert!(c.contains("--hub 'h:7000'"));
         assert!(c.contains("--token 'tok'"));
         assert!(c.contains("--tls --hub-fingerprint 'FP'"));
@@ -1430,10 +1348,22 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn unix_update_cmd_omits_tls_when_off() {
-        let c = unix_update_cmd(&resolved(false));
+        let c = unix_update_cmd(&config(false));
         assert!(!c.contains("--tls"));
         assert!(!c.contains("--hub-fingerprint"));
         assert!(c.contains("--auto-update"));
+    }
+
+    // `warren up` keeps its settings in a file, so nothing secret goes on the
+    // installer's command line.
+    #[cfg(unix)]
+    #[test]
+    fn unix_update_cmd_managed_carries_no_settings() {
+        let mut managed = config(true);
+        managed.managed = true;
+        let c = unix_update_cmd(&managed);
+        assert!(c.ends_with("sh -s -- --upgrade"), "{c}");
+        assert!(!c.contains("tok"));
     }
 
     // Zero in-flight: drain returns at once, no waiting.
@@ -1508,28 +1438,20 @@ mod tests {
     }
 
     #[test]
-    fn backoff_from_zero() {
-        let mut delay_ms = 0;
-        let d = backoff_sleep(&mut delay_ms);
-        assert_eq!(d, Duration::ZERO);
-        assert_eq!(delay_ms, 1000);
+    fn backoff_starts_at_once_then_doubles_to_a_cap() {
+        let mut backoff = Backoff::default();
+        assert_eq!(backoff.next_delay(), Duration::ZERO);
+        for base in [1000, 2000, 4000, 8000, 16000, 30000, 30000] {
+            let ms = backoff.next_delay().as_millis() as u64;
+            assert!((base..=base + base / 4).contains(&ms), "{ms} for {base}");
+        }
     }
 
     #[test]
-    fn backoff_doubles_and_jitters() {
-        let mut delay_ms = 1000;
-        let d = backoff_sleep(&mut delay_ms);
-        let ms = d.as_millis() as u64;
-        assert!((1000..=1250).contains(&ms));
-        assert_eq!(delay_ms, 2000);
-    }
-
-    #[test]
-    fn backoff_caps() {
-        let mut delay_ms = 30000;
-        let d = backoff_sleep(&mut delay_ms);
-        let ms = d.as_millis() as u64;
-        assert!((30000..=37500).contains(&ms));
-        assert_eq!(delay_ms, 30000);
+    fn hub_addresses() {
+        assert_eq!(split_host_port("h:7000").unwrap(), ("h", 7000));
+        assert_eq!(split_host_port("[::1]:7000").unwrap(), ("::1", 7000));
+        assert!(split_host_port("h").is_err());
+        assert!(split_host_port("h:x").is_err());
     }
 }

@@ -39,10 +39,21 @@ const STREAM_CHANNEL_CAP: usize = 32;
 /// long (~3 missed 20s pings) means the peer is gone, tear the link down.
 pub const LINK_READ_TIMEOUT: Duration = Duration::from_secs(75);
 
+/// Streams one link may carry at once. yamux closes the whole connection when
+/// either side goes over its own limit, so both callers that open streams keep
+/// well under it: the hub caps dials per device, and a device caps its own
+/// requests with [`MAX_CLIENT_STREAMS`]. (Before 0.6 this was yamux's 512.)
+const MAX_STREAMS: usize = 2048;
+
+/// Requests of its own a device keeps open on the link at once.
+pub const MAX_CLIENT_STREAMS: usize = 1024;
+
 fn config() -> Config {
-    // Defaults are sized for proxy splices; per-stream flow control is what
-    // keeps one slow target from stalling the others on the shared connection.
-    Config::default()
+    // Otherwise the defaults, sized for proxy splices; per-stream flow control is
+    // what keeps one slow target from stalling the others on the connection.
+    let mut config = Config::default();
+    config.set_max_num_streams(MAX_STREAMS);
+    config
 }
 
 /// RAII guard for an in-flight counter: increments on construction, decrements

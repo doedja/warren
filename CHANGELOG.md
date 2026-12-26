@@ -5,6 +5,84 @@ workflow publishes each version's section here as its GitHub release notes.
 
 [Keep a Changelog]: https://keepachangelog.com/en/1.1.0/
 
+## [0.6.0] - 2026-12-26
+
+warren is now a private network of your devices, and still a proxy pool. Join
+with one command, reach every device by name, and send a whole computer's
+traffic through any of them.
+
+### Added
+
+- **`warren up HUB`** puts a device on the network, with the hub's address or a
+  join code. It sets itself up as a service, so nothing else is needed. Without a
+  join code, the device shows a link; open it and click Approve.
+- **`warren status`**, **`down`**, **`leave`**, **`update`** and **`uninstall`** do
+  what they say.
+- **Names.** Every device is reachable as `NAME.warren`, on every port, from any
+  program: `ssh me@home-pc.warren`. Each also has a fixed address in
+  198.19.0.0/16.
+- **`warren use DEVICE`** sends all of a computer's TCP, UDP and DNS through a
+  device, a country or a group, or through an external proxy (no UDP).
+  `warren use off` stops. If the exit or the hub goes away, traffic stops rather
+  than leaving from your own address, also after a restart.
+- **A proxy on `localhost:1080`** on every device, HTTP and SOCKS5, without a
+  password. A username picks the exit: `http://japan@localhost:1080`.
+- **`warren ssh`** and **`warren nc`** reach devices where there is no network
+  interface, such as on Android.
+- **A network interface** on Linux, macOS and Windows that all of this runs on. No
+  extra software; the Windows archive includes the WireGuard project's
+  `wintun.dll`.
+- **What a device offers** is up to it: `warren up --no-share` keeps its internet
+  connection to itself, `--shields-up` accepts no connections.
+- **What a device may do** is up to you: in the dashboard, let it use the network
+  or only share its connection.
+- **On the hub:** `warren approve`, and `--public-dashboard-url` for approval links
+  when the dashboard is served elsewhere.
+- **Dashboard:** a link that signs you in, a sign-in page and sign-out, approval by
+  link, and one command per system for adding a device.
+- **Installers:** `install.sh up HUB` and `install.ps1 -Up HUB`, and `--upgrade` /
+  `-Upgrade`.
+
+### Changed
+
+- **Devices from before 0.6 keep working** and only share their connection, as
+  before. Run `warren up HUB` on one to move it over; it keeps its name and
+  approval. Then turn on "can use the network" for it in the dashboard.
+- Two devices can't have names that lead to the same `NAME.warren`, such as
+  `home_pc` and `home-pc`. Those that already do can stay.
+- Building from source needs Rust 1.91 (was 1.89).
+- `warren node` still works but is no longer shown in the help.
+
+### Fixed
+
+- A device the hub turns down now learns why. The reason was lost, and the device
+  only said that the handshake failed.
+- When a device goes offline or is shutting down, connections being made through it
+  move on to another at once instead of waiting 15 seconds.
+- A device that reconnected within the same second was turned down once.
+- `--admin-token` without `--admin-listen` turned the dashboard off. Now it only
+  sets the password.
+
+### Security
+
+- `serde_json` 1.0.157 fixes RUSTSEC-2026-0649, RUSTSEC-2026-0650 and
+  RUSTSEC-2026-0659.
+- Joining by address trusts the hub's certificate the first time, as ssh does, and
+  only that one afterwards. A join code carries the fingerprint and trusts nothing
+  else. The code a waiting device shows depends on the certificate it saw, so one
+  that was shown an impostor's can't be approved on the real hub.
+- Only the device that was asked to make a connection can report that it failed;
+  any device could, for any connection.
+
+### Known limits
+
+- Traffic between devices goes through the hub, not directly.
+- Exits carry IPv4. IPv6 is refused while one is in use.
+- On a Mac that uses an exit, connections coming in from the internet may not get
+  their replies. Those from its own network are fine.
+- While a computer starts, programs that run before warren does still use its own
+  connection.
+
 ## [0.5.1] - 2026-12-06
 
 Dependency-only release: clears every `cargo audit` warning in 0.5.0. No
@@ -456,6 +534,7 @@ Security and robustness release from a full-codebase audit. Update nodes
   buttons.
 
 [Unreleased]: https://github.com/doedja/warren/compare/v0.5.1...HEAD
+[0.6.0]: https://github.com/doedja/warren/releases/tag/v0.6.0
 [0.5.1]: https://github.com/doedja/warren/releases/tag/v0.5.1
 [0.5.0]: https://github.com/doedja/warren/releases/tag/v0.5.0
 [0.4.11]: https://github.com/doedja/warren/releases/tag/v0.4.11

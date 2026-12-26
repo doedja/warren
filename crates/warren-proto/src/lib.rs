@@ -10,7 +10,20 @@ use serde::{Deserialize, Serialize};
 /// plus the `UdpDatagram` frame. v6: adds `HubToNode::HubVersion` (self-update);
 /// the hub now accepts a RANGE of node versions and gates newer messages by the
 /// node's reported version, so an additive bump no longer forces a reinstall.
-pub const PROTOCOL_VERSION: u16 = 6;
+/// v7: devices can also USE the network. Adds `Greeting::Client` streams, the
+/// `HelloReply::PendingAt` approval link, and `NodeToHub::Prefs`.
+pub const PROTOCOL_VERSION: u16 = 7;
+
+/// First version whose devices may open [`Greeting::Client`] streams and that
+/// understands [`HelloReply::PendingAt`].
+pub const CLIENT_MIN_VERSION: u16 = 7;
+
+/// Names under this suffix are devices on the network: `home-pc.warren`.
+pub const DEVICE_DOMAIN: &str = "warren";
+
+/// The host a device is asked to dial when someone connects to `NAME.warren`:
+/// itself. Resolved on the device, so services on ::1 and 127.0.0.1 both work.
+pub const SELF_HOST: &str = "localhost";
 
 /// Oldest node protocol the hub still accepts. The yamux transport landed in v4,
 /// so v4+ share wire framing and differ only by additive messages the hub gates
@@ -64,6 +77,16 @@ pub enum HelloReply {
     /// human-friendly identifier (a prefix of the key fingerprint).
     Pending {
         code: String,
+    },
+    /// Like [`HelloReply::Pending`], for v7+ nodes: also says where the
+    /// dashboard is, so the device can print a link that approves it. The node
+    /// computes the approval code itself (see `warren::identity::approve_code`),
+    /// which is why none is sent. Appended last to keep discriminants stable.
+    PendingAt {
+        /// Dashboard base URL when the operator configured one.
+        url: Option<String>,
+        /// Dashboard port on the hub's own address, if it is reachable there.
+        port: Option<u16>,
     },
 }
 
@@ -134,6 +157,59 @@ pub enum NodeToHub {
     Latency {
         ms: u32,
     },
+    /// The device owner's sharing choice, sent once after the handshake by v7+
+    /// nodes. `share: false` keeps the device out of the exit pool; it stays
+    /// reachable by name. The node enforces this itself too.
+    Prefs {
+        share: bool,
+    },
+}
+
+/// Which exit a client stream should leave through.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Exit {
+    /// Any healthy exit, picked per connection.
+    #[default]
+    Any,
+    /// One named device or external proxy.
+    Name(String),
+    /// Any exit in this country.
+    Region(String),
+    /// Any exit in this group.
+    Group(String),
+    /// The named device ITSELF (its localhost), not its internet connection.
+    Device(String),
+}
+
+/// What a device asks for on a [`Greeting::Client`] stream.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum ClientReq {
+    /// Connect to `host:port` through `exit`. After [`ClientReply::Ok`] the
+    /// stream carries raw bytes. A `NAME.warren` host reaches that device and
+    /// ignores `exit`.
+    Tcp { host: String, port: u16, exit: Exit },
+    /// Open a UDP relay. After [`ClientReply::Ok`] the stream carries
+    /// [`UdpDatagram`] frames in both directions.
+    Udp { exit: Exit },
+    /// Ask who is on the network. Answered with [`ClientReply::Peers`].
+    Peers,
+    /// Remove this device from the network (its key is forgotten).
+    Leave,
+}
+
+/// The hub's answer to a [`ClientReq`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum ClientReply {
+    Ok,
+    /// Refused or failed, with a reason meant for a person.
+    Err {
+        reason: String,
+    },
+    /// JSON (see `warren::peers::Network`), so fields can be added without
+    /// another protocol bump.
+    Peers {
+        json: String,
+    },
 }
 
 /// First frame sent by the node on a data connection to identify which
@@ -146,12 +222,14 @@ pub struct DataHello {
 }
 
 /// First framed message on ANY node-to-hub connection. Tells the hub whether
-/// this socket is the control connection or a data connection for a pending
-/// dial.
+/// this socket is the control connection, a data connection for a pending dial,
+/// or a request from the device itself.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum Greeting {
     Control(Hello),
     Data(DataHello),
+    /// The device wants to use the network (v7+).
+    Client(ClientReq),
 }
 
 // ---------------------------------------------------------------------------
@@ -185,8 +263,29 @@ mod tests {
 
     #[test]
     fn test_protocol_version() {
-        assert_eq!(PROTOCOL_VERSION, 6);
+        assert_eq!(PROTOCOL_VERSION, 7);
         assert_eq!(MIN_PROTOCOL_VERSION, 4);
+    }
+
+    /// Older peers decode by discriminant, so new variants must only ever be
+    /// appended. Pin the first byte of the ones already in the field.
+    #[test]
+    fn existing_discriminants_are_stable() {
+        let hello = HelloReply::Pending { code: "x".into() };
+        assert_eq!(encode(&hello)[0], 2);
+        assert_eq!(encode(&NodeToHub::Latency { ms: 1 })[0], 3);
+        assert_eq!(
+            encode(&HubToNode::HubVersion {
+                version: "1".into()
+            })[0],
+            3
+        );
+        let data = Greeting::Data(DataHello {
+            conn_id: 1,
+            nonce: 2,
+        });
+        assert_eq!(encode(&data)[0], 1);
+        assert_eq!(encode(&Greeting::Client(ClientReq::Peers))[0], 2);
     }
 
     #[test]
