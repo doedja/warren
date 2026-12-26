@@ -160,7 +160,7 @@ pub async fn lookup(name: &str, resolvers: &[IpAddr]) -> io::Result<Vec<Ipv4Addr
 
 /// Send one query over the real network and wait for its response.
 pub async fn exchange(query: &[u8], resolver: SocketAddr) -> io::Result<Vec<u8>> {
-    let socket = egress::udp(resolver.is_ipv6()).await?;
+    let socket = egress::udp(resolver.ip()).await?;
     // Connected, so only this resolver can answer.
     socket.connect(resolver).await?;
     socket.send(query).await?;

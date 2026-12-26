@@ -1,0 +1,291 @@
+//! The warren service on a device, driven the way the `warren` command does it.
+
+mod common;
+
+use std::path::PathBuf;
+use std::time::Duration;
+
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
+use tokio::sync::watch;
+use tokio::time::{sleep, timeout};
+
+use common::{echo, hub, round_trip, Hub};
+use warren::daemon::{self, Stop};
+use warren::ipc::{Client, Interface, Request, Status};
+use warren::link::LinkState;
+use warren::settings::{Change, Join, Paths};
+
+/// A running service with its files in a directory of its own.
+struct Service {
+    paths: Paths,
+    stop: watch::Sender<bool>,
+    done: tokio::task::JoinHandle<anyhow::Result<()>>,
+}
+
+impl Service {
+    fn start(name: &str, system: bool) -> Service {
+        let dir = std::env::temp_dir().join(format!("warren-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        Service::run(dir, system)
+    }
+
+    fn run(dir: PathBuf, system: bool) -> Service {
+        let paths = Paths {
+            socket: dir.join("control"),
+            dir,
+            system,
+        };
+        let (stop, stopped) = watch::channel(false);
+        let done = tokio::spawn(daemon::run(paths.clone(), stopped, Stop::AtOnce));
+        Service { paths, stop, done }
+    }
+
+    async fn client(&self) -> Client {
+        for _ in 0..100 {
+            if let Ok(client) = Client::at(&self.paths).await {
+                return client;
+            }
+            sleep(Duration::from_millis(50)).await;
+        }
+        panic!("the service never opened its control socket");
+    }
+
+    async fn call(&self, request: Request) -> anyhow::Result<()> {
+        self.client().await.call(request).await.map(|_| ())
+    }
+
+    async fn up(&self, hub: &Hub, token: Option<&str>) {
+        let join = Join {
+            hub: hub.node_addr.to_string(),
+            token: token.map(Into::into),
+            tls: false,
+            fingerprint: None,
+        };
+        let change = Change {
+            join: Some(join),
+            name: Some("laptop".into()),
+            ..Change::default()
+        };
+        self.call(Request::Up(change)).await.unwrap();
+    }
+
+    /// Wait for the status to look a certain way.
+    async fn until(&self, what: &str, looks: impl Fn(&Status) -> bool) -> Status {
+        let mut last = None;
+        let poll = async {
+            loop {
+                let status = self.client().await.status().await.unwrap();
+                if looks(&status) {
+                    return status;
+                }
+                last = Some(status);
+                sleep(Duration::from_millis(50)).await;
+            }
+        };
+        match timeout(Duration::from_secs(30), poll).await {
+            Ok(status) => status,
+            Err(_) => panic!("never saw: {what}. Last status: {last:?}"),
+        }
+    }
+
+    async fn online(&self) -> Status {
+        self.until("online", |s| s.link == LinkState::Online).await
+    }
+
+    async fn stop(self) -> PathBuf {
+        self.stop.send(true).unwrap();
+        self.done.await.unwrap().unwrap();
+        self.paths.dir
+    }
+}
+
+/// Ask the local proxy for a tunnel. Returns the stream after the response head,
+/// and the head with whatever explanation follows a refusal.
+async fn tunnel(status: &Status, user: &str, host: &str, port: u16) -> (TcpStream, String) {
+    let proxy = status.proxy.as_deref().expect("no local proxy");
+    let address = proxy.strip_prefix("http://").unwrap();
+    let mut stream = TcpStream::connect(address).await.unwrap();
+    let login = {
+        use base64::Engine;
+        base64::engine::general_purpose::STANDARD.encode(format!("{user}:"))
+    };
+    let head = format!(
+        "CONNECT {host}:{port} HTTP/1.1\r\nHost: x\r\nProxy-Authorization: Basic {login}\r\n\r\n"
+    );
+    stream.write_all(head.as_bytes()).await.unwrap();
+    let mut head = Vec::new();
+    while !head.ends_with(b"\r\n\r\n") {
+        head.push(stream.read_u8().await.unwrap());
+    }
+    let mut head = String::from_utf8(head).unwrap();
+    if !head.contains(" 200 ") {
+        stream.read_to_string(&mut head).await.unwrap();
+    }
+    (stream, head)
+}
+
+#[tokio::test]
+async fn joins_with_an_approval_and_comes_back_by_itself() {
+    let hub = hub().await;
+    let service = Service::start("join", false);
+    let reason = service.call(Request::Up(Change::default())).await;
+    assert!(reason.unwrap_err().to_string().contains("which hub?"));
+
+    service.up(&hub, None).await;
+    let waiting = |s: &Status| matches!(s.link, LinkState::Waiting { .. });
+    service.until("waiting for approval", waiting).await;
+    let (key, name, ..) = hub.store.list_pending().unwrap().remove(0);
+    assert_eq!(name, "laptop");
+    hub.store.approve_node(&key, &name, true).unwrap();
+    let status = service.online().await;
+    assert_eq!(status.network.unwrap().me.name, "laptop");
+    assert!(matches!(status.interface, Interface::Unavailable { .. }));
+
+    service.call(Request::Down).await.unwrap();
+    service.until("down", |s| s.link == LinkState::Off).await;
+    service.call(Request::Up(Change::default())).await.unwrap();
+    service.online().await;
+
+    // After a restart it needs no orders.
+    let service = Service::run(service.stop().await, false);
+    service.online().await;
+
+    service.call(Request::Leave).await.unwrap();
+    assert!(hub.store.list_nodes().unwrap().is_empty());
+    let status = service.client().await.status().await.unwrap();
+    assert_eq!((status.hub, status.link), (None, LinkState::Off));
+    std::fs::remove_dir_all(service.stop().await).unwrap();
+}
+
+#[tokio::test]
+async fn the_local_proxy_and_dial_reach_devices() {
+    let (hub, port) = (hub().await, echo().await);
+    let _home = hub.device("home").await;
+    let service = Service::start("proxy", false);
+    service.up(&hub, Some("secret")).await;
+    let status = service.online().await;
+
+    for (user, host) in [("", "home.warren"), ("home", "127.0.0.1")] {
+        let (mut stream, head) = tunnel(&status, user, host, port).await;
+        assert!(head.contains(" 200 "), "{head}");
+        round_trip(&mut stream).await;
+    }
+    let (_, head) = tunnel(&status, "", "nas.warren", port).await;
+    assert!(head.contains("no device called 'nas'"), "{head}");
+    let (_, head) = tunnel(&status, "mars", "example.com", 80).await;
+    assert!(head.contains("'mars'"), "{head}");
+
+    let dial = |host: &str| Request::Dial {
+        host: host.into(),
+        port,
+    };
+    let (_, mut stream) = service.client().await.call(dial("Home")).await.unwrap();
+    round_trip(&mut stream).await;
+    let refused = service.client().await.call(dial("nas")).await;
+    assert_eq!(refused.err().unwrap().to_string(), "no device called 'nas'");
+    std::fs::remove_dir_all(service.stop().await).unwrap();
+}
+
+#[tokio::test]
+async fn an_exit_that_goes_away_is_not_replaced_by_the_own_connection() {
+    let hub = hub().await;
+    let home = hub.device("home").await;
+    let service = Service::start("exit", false);
+    service.up(&hub, Some("secret")).await;
+    service.online().await;
+
+    let unknown = service.call(Request::Use(Some("mars".into()))).await;
+    assert!(unknown.unwrap_err().to_string().contains("'mars'"));
+    let home_exit = Request::Use(Some("home".into()));
+    service.call(home_exit).await.unwrap();
+    home.stop.send(true).unwrap();
+    let status = service
+        .until("home offline", |s| {
+            let network = s.network.as_ref();
+            network.is_some_and(|n| n.peers.iter().any(|p| p.name == "home" && !p.online))
+        })
+        .await;
+    let (_, head) = tunnel(&status, "", "203.0.113.1", 80).await;
+    assert!(head.contains("home is offline"), "{head}");
+
+    service.call(Request::Use(None)).await.unwrap();
+    assert_eq!(service.client().await.status().await.unwrap().exit, None);
+    std::fs::remove_dir_all(service.stop().await).unwrap();
+}
+
+#[tokio::test]
+async fn a_taken_name_is_reported() {
+    let hub = hub().await;
+    let _other = hub.device("laptop").await;
+    let service = Service::start("name", false);
+    service.up(&hub, Some("secret")).await;
+    let taken = |s: &Status| matches!(&s.link, LinkState::Failed { reason } if reason.contains("already called 'laptop'"));
+    service.until("the name is taken", taken).await;
+    std::fs::remove_dir_all(service.stop().await).unwrap();
+}
+
+/// Changes this computer's network settings for a few seconds, so only on
+/// request: as root, `cargo test --test service -- --ignored`. Needs internet.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs root, and changes this computer's network settings"]
+async fn the_interface_carries_every_program() {
+    const OUTSIDE: &str = "example.com";
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter("warren=debug")
+        .try_init();
+    let connect = |host: String, port: u16| async move {
+        timeout(Duration::from_secs(10), TcpStream::connect((host, port)))
+            .await
+            .unwrap_or_else(|_| Err(std::io::ErrorKind::TimedOut.into()))
+    };
+    let (hub, port) = (hub().await, echo().await);
+    let _home = hub.device("home").await;
+    let service = Service::start("interface", true);
+    service.up(&hub, Some("secret")).await;
+    let status = service
+        .until("the interface", |s| s.interface != Interface::Off)
+        .await;
+    assert!(
+        matches!(status.interface, Interface::On { .. }),
+        "{status:?}"
+    );
+    let network = status.network.unwrap();
+    let own = std::net::IpAddr::from(network.me.ip.unwrap());
+
+    for host in [
+        "home.warren".to_string(),
+        network.peers[0].ip.unwrap().to_string(),
+    ] {
+        let mut stream = connect(host.clone(), port)
+            .await
+            .unwrap_or_else(|e| panic!("{host}: {e}"));
+        round_trip(&mut stream).await;
+        assert_eq!(stream.local_addr().unwrap().ip(), own);
+    }
+    connect("home.warren".into(), 1).await.unwrap_err();
+    // Everything else is left alone.
+    let direct = connect(OUTSIDE.into(), 80).await.unwrap();
+    assert_ne!(direct.local_addr().unwrap().ip(), own);
+
+    let home_exit = Request::Use(Some("home".into()));
+    service.call(home_exit).await.unwrap();
+    sleep(Duration::from_secs(4)).await;
+    let mut stream = connect(OUTSIDE.into(), 80).await.unwrap();
+    assert_eq!(stream.local_addr().unwrap().ip(), own, "it went around");
+    let request = format!("GET / HTTP/1.0\r\nHost: {OUTSIDE}\r\n\r\n");
+    stream.write_all(request.as_bytes()).await.unwrap();
+    let mut answer = [0; 5];
+    stream.read_exact(&mut answer).await.unwrap();
+    assert_eq!(&answer, b"HTTP/");
+
+    service.call(Request::Use(None)).await.unwrap();
+    sleep(Duration::from_secs(4)).await;
+    let direct = connect(OUTSIDE.into(), 80).await.unwrap();
+    assert_ne!(direct.local_addr().unwrap().ip(), own);
+
+    std::fs::remove_dir_all(service.stop().await).unwrap();
+    let after = connect(OUTSIDE.into(), 80).await.unwrap();
+    assert_ne!(after.local_addr().unwrap().ip(), own);
+    connect("home.warren".into(), port).await.unwrap_err();
+}

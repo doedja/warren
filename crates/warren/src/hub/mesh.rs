@@ -90,7 +90,7 @@ async fn tcp(
         (_, Some(device)) => find_device(hub, &device)
             .await
             .map(|d| (vec![d], SELF_HOST)),
-        (Exit::Device(name), None) => find_device(hub, &DeviceRef::Label(peers::label(name)))
+        (Exit::Device(name), None) => find_device(hub, &named(name))
             .await
             .map(|d| (vec![d], SELF_HOST)),
         _ => exits(hub, &exit, caller)
@@ -117,9 +117,7 @@ async fn tcp(
 
 async fn udp(exit: Exit, mut stream: MuxStream, caller: &Caller, hub: &Arc<Hub>) -> Result<()> {
     let candidates = match &exit {
-        Exit::Device(name) => find_device(hub, &DeviceRef::Label(peers::label(name)))
-            .await
-            .map(|d| vec![d]),
+        Exit::Device(name) => find_device(hub, &named(name)).await.map(|d| vec![d]),
         _ => exits(hub, &exit, caller).await,
     };
     let opened = match candidates {
@@ -189,6 +187,11 @@ impl NodeEntry {
             DeviceRef::Addr(addr) => self.addr == Some(*addr),
         }
     }
+}
+
+/// The device an [`Exit::Device`] means: its address, or its name.
+fn named(name: &str) -> DeviceRef {
+    device_ref(name).unwrap_or_else(|| DeviceRef::Label(peers::label(name)))
 }
 
 /// Look up one device by name or address. The error says why it can't be

@@ -11,8 +11,6 @@ use warren_proto::{Exit, DEVICE_DOMAIN};
 /// benchmarking (RFC 2544), so it is not routed on the internet and rarely used
 /// at home. Tailscale's 100.64.0.0/10 is avoided so both can run side by side.
 const NET: [u8; 2] = [198, 19];
-/// Prefix length of the device network.
-pub const NET_PREFIX: u8 = 16;
 /// Where each device's own resolver answers.
 pub const RESOLVER: Ipv4Addr = Ipv4Addr::new(NET[0], NET[1], 0, 1);
 
