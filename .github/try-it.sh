@@ -53,7 +53,9 @@ until_true interface_is_on
 say "and away"
 $warren leave
 if [ "${RUNNER_OS:-}" = Windows ]; then $warren uninstall; else sudo "$warren" uninstall; fi
-for left in "$home/warren" /usr/local/bin/warren /etc/systemd/system/warren.service \
+# (Windows keeps the file of a running program.)
+[ "${RUNNER_OS:-}" = Windows ] || [ ! -e "$warren" ]
+for left in /usr/local/bin/warren /etc/systemd/system/warren.service \
   /Library/LaunchDaemons/com.warren.device.plist "${PROGRAMFILES:-}/warren/warren.exe"; do
   if [ -e "$left" ]; then
     echo "$left is still there"

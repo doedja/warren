@@ -61,15 +61,20 @@ pub fn operator() -> Option<String> {
 /// Install and start the device service, which `operator` may then control.
 /// Needs [`is_admin`].
 pub fn install_device(operator: Option<String>) -> Result<()> {
+    // Before it starts: it wouldn't take orders from a user it doesn't know.
+    let paths = Paths::system();
+    paths.create()?;
+    protect(&paths.dir);
+    let mut settings = Settings::load(&paths.settings())?;
     if operator.is_some() {
-        // Before it starts: it wouldn't take this from a user it doesn't know.
-        let paths = Paths::system();
-        paths.create()?;
-        protect(&paths.dir);
-        let mut settings = Settings::load(&paths.settings())?;
         settings.operator = operator;
-        settings.save(&paths.settings())?;
     }
+    // The hub and its users know this device by the older service's name.
+    if let Some(name) = node_service_name().filter(|_| settings.hub.is_none()) {
+        settings.name = name;
+        settings.auto_name = false;
+    }
+    settings.save(&paths.settings())?;
     let exe = settle_binary()?;
     let exe = exe.to_string_lossy().into_owned();
     // The older service would compete for the same key and name.
@@ -305,6 +310,36 @@ fn remove_node_service() {
     if removed {
         println!("removed the older {NODE} service");
     }
+}
+
+/// The name the older node service was given, if there is one.
+fn node_service_name() -> Option<String> {
+    let definition = if cfg!(target_os = "linux") {
+        std::fs::read_to_string(systemd_unit(NODE)).ok()?
+    } else if cfg!(target_os = "macos") {
+        let home = login_user()?.home;
+        let plist = format!("{home}/Library/LaunchAgents/{NODE_LAUNCHD}.plist");
+        std::fs::read_to_string(plist).ok()?
+    } else {
+        output("schtasks", &["/Query", "/TN", NODE, "/XML"])?
+    };
+    name_argument(&definition)
+}
+
+/// The value of `--name`, as systemd, launchd and Task Scheduler write it.
+fn name_argument(definition: &str) -> Option<String> {
+    let (_, rest) = definition.split_once("--name")?;
+    let rest = rest.trim_start_matches('"').trim_start_matches("</string>");
+    let rest = rest.trim_start();
+    let name = if let Some(rest) = rest.strip_prefix('"') {
+        rest.split('"').next()?
+    } else if let Some(rest) = rest.strip_prefix("<string>") {
+        rest.split('<').next()?
+    } else {
+        rest.split(|c: char| c.is_whitespace() || c == '<').next()?
+    };
+    // With an escaped character in it, it isn't what the hub knows.
+    (!name.is_empty() && !name.contains(['&', '\\'])).then(|| name.to_string())
 }
 
 fn systemd_unit(name: &str) -> String {
@@ -577,4 +612,23 @@ pub(crate) fn run_cmd_quiet(cmd: &str, args: &[&str]) -> bool {
         .stderr(Stdio::null())
         .status()
         .is_ok_and(|status| status.success())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn finds_the_name_in_an_older_service() {
+        let argv = ["warren", "--join", "x", "--name", "Living Room", "--tls"].map(String::from);
+        let quoted: Vec<_> = argv.iter().map(|arg| systemd_quote(arg)).collect();
+        let name = Some("Living Room".to_string());
+        assert_eq!(name_argument(&quoted.join(" ")), name);
+        assert_eq!(name_argument(&launchd_plist("x", &argv, None)), name);
+        let task = "<Arguments>node run --name tv-box --auto-update</Arguments>";
+        assert_eq!(name_argument(task).as_deref(), Some("tv-box"));
+        let task = "<Arguments>node run --name tv-box</Arguments>";
+        assert_eq!(name_argument(task).as_deref(), Some("tv-box"));
+        assert_eq!(name_argument("ExecStart=\"warren\" \"daemon\""), None);
+    }
 }

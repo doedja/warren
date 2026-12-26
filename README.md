@@ -347,9 +347,9 @@ its first log lines have the dashboard link and join command.
 ### Devices from before 0.6
 
 They keep working with a 0.6 hub and only share their connection, as before. To
-let one use the network, run `warren update` or the installer's `--upgrade` on it,
-then `warren up` with the hub's address: it keeps its name, and the older service
-is replaced. Then turn on "can use the network" for it in the dashboard.
+let one use the network, run the command for adding a device on it. It replaces
+the older service and keeps its name. Then turn on "can use the network" for it in
+the dashboard.
 
 ### Good to know
 
