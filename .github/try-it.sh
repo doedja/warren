@@ -86,7 +86,7 @@ until_true interface_is_on
 [ $((SECONDS - began)) -lt 8 ]
 
 say "the menu"
-.github/try-menu.sh "$warren" || echo "::warning::the menu failed"
+.github/try-menu.sh "$warren"
 
 say "a new version"
 installer $upgrade
