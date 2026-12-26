@@ -83,6 +83,13 @@ jobs:
         timeout-minutes: 3
         shell: bash
         run: .github/try-it.sh
+      - name: Keep the picture of the menu
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: menu-${{ matrix.os }}
+          path: menu.png
+          if-no-files-found: ignore
 
   # Enforce the declared MSRV (rust-version in Cargo.toml). A build with the
   # exact pinned toolchain fails the job if a dependency or new syntax pushes the

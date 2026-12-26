@@ -83,6 +83,24 @@ began=$SECONDS
 until_true interface_is_on
 [ $((SECONDS - began)) -lt 8 ]
 
+say "the menu, which came by itself where there is a desktop"
+is_down() { "$warren" status | grep -q "warren is down"; }
+click() { until_true .github/click-menu.sh "$@"; }
+if [ "${RUNNER_OS:-}" = Linux ]; then
+  DBUS_SESSION_BUS_ADDRESS=$(dbus-daemon --session --fork --print-address)
+  export DBUS_SESSION_BUS_ADDRESS
+  "$warren" tray --run &
+else
+  grep "warren is also in the" up.log
+fi
+click Disconnect
+until_true is_down
+click Connect
+until_true connected
+if [ "${RUNNER_OS:-}" != Linux ]; then
+  .github/click-menu.sh --picture menu.png "This computer"
+fi
+
 say "a new version"
 installer $upgrade
 until_true connected
@@ -93,12 +111,19 @@ say "and away"
 installer $uninstall
 for left in "$warren" /etc/systemd/system/warren.service \
   /Library/LaunchDaemons/com.warren.device.plist /Library/PrivilegedHelperTools/warren \
-  "${LOCALAPPDATA:-}/warren/warren.exe"; do
+  "${LOCALAPPDATA:-}/warren/warren.exe" "$HOME/.warren" \
+  "$HOME/Applications/warren.app" "$HOME/Library/LaunchAgents/com.warren.menu.plist" \
+  "${APPDATA:-}/Microsoft/Windows/Start Menu/Programs/warren.lnk" \
+  "${APPDATA:-}/Microsoft/Windows/Start Menu/Programs/Startup/warren.lnk"; do
   if [ -e "$left" ]; then
     echo "$left is still there"
     exit 1
   fi
 done
+if .github/click-menu.sh; then
+  echo "the menu is still there"
+  exit 1
+fi
 if $hub status; then
   echo "the service is still there"
   exit 1
