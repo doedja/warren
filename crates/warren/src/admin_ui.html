@@ -1687,21 +1687,15 @@
       <div id="access-pending-body"></div>
     </div>
 
-    <!-- Proxy users -->
+    <!-- Devices -->
     <div class="card">
       <div class="card-head">
         <div>
-          <h2 class="card-title">Proxy users</h2>
-          <p class="card-sub">Credentials for HTTP and SOCKS5 clients. Removing the last user opens the proxy port.</p>
+          <h2 class="card-title">Devices</h2>
+          <p class="card-sub">Everyone on this network. A device that can use the network reaches the others and goes out through them; one that can't only shares its connection.</p>
         </div>
-        <form class="inline-form" id="add-user-form">
-          <input class="input" id="new-user-name" placeholder="Username" autocomplete="off" style="width:140px">
-          <input class="input mono" id="new-user-pass" type="text" placeholder="Password" autocomplete="off" style="width:170px">
-          <button class="btn btn-sm" id="gen-user-pass" type="button" title="Generate random password">Generate</button>
-          <button class="btn btn-primary btn-sm" type="submit">Add user</button>
-        </form>
       </div>
-      <div id="access-users-body"></div>
+      <div id="access-keys-body"></div>
     </div>
 
     <!-- Enrollment tokens -->
@@ -1726,15 +1720,21 @@
       <div id="access-tokens-body"></div>
     </div>
 
-    <!-- Approved device keys -->
+    <!-- Proxy users -->
     <div class="card">
       <div class="card-head">
         <div>
-          <h2 class="card-title">Devices</h2>
-          <p class="card-sub">Everyone on this network. A device that can use the network reaches the others and goes out through them; one that can't only shares its connection.</p>
+          <h2 class="card-title">Proxy users</h2>
+          <p class="card-sub">Credentials for HTTP and SOCKS5 clients. Removing the last user opens the proxy port.</p>
         </div>
+        <form class="inline-form" id="add-user-form">
+          <input class="input" id="new-user-name" placeholder="Username" autocomplete="off" style="width:140px">
+          <input class="input mono" id="new-user-pass" type="text" placeholder="Password" autocomplete="off" style="width:170px">
+          <button class="btn btn-sm" id="gen-user-pass" type="button" title="Generate random password">Generate</button>
+          <button class="btn btn-primary btn-sm" type="submit">Add user</button>
+        </form>
       </div>
-      <div id="access-keys-body"></div>
+      <div id="access-users-body"></div>
     </div>
   </section>
 
@@ -2572,12 +2572,12 @@
     const items = [];
     const pCount = STATE.pending.length;
     if (pCount > 0) {
-      const codes = STATE.pending.slice(0, 2).map((p) => p.code).join(', ');
+      const codes = STATE.pending.slice(0, 2).map((p) => p.approve_code || p.code).join(', ');
       items.push(
         `<div class="banner banner-warn">
           ${ICONS.alert}
           <span class="banner-text"><strong>${pCount} ${pCount === 1 ? 'device' : 'devices'} waiting for approval</strong> <span class="muted mono">(${esc(codes)}${pCount > 2 ? '…' : ''})</span></span>
-          <div class="banner-actions"><button class="btn btn-sm" type="button" data-goto-access="pending">Review</button></div>
+          <div class="banner-actions"><button class="btn btn-sm" type="button" data-review-pending>Review</button></div>
         </div>`
       );
     }
@@ -3353,6 +3353,7 @@
     // 1. Pending approvals
     const pCard = $('access-pending-card');
     const pBadge = $('access-pending-count');
+    pCard.hidden = STATE.pending.length === 0;
     pCard.classList.toggle('card-pending-alert', STATE.pending.length > 0);
     pBadge.hidden = STATE.pending.length === 0;
     pBadge.textContent = String(STATE.pending.length);

@@ -915,9 +915,24 @@ impl Agent {
 
         // Graceful drain: if we are shutting down, in-flight splices still ride the
         // yamux driver, so let them finish (up to the budget) BEFORE aborting it.
-        // The read loop already exited, so no new dials are accepted meanwhile.
+        // New ones are turned down at once, so the hub can try another device.
         if *shutdown_rx.borrow() {
-            drain_in_flight(&in_flight).await;
+            let turn_down = async {
+                while let Ok(msg) = read_msg::<_, HubToNode>(&mut rd).await {
+                    let (HubToNode::Dial { conn_id, .. } | HubToNode::UdpOpen { conn_id, .. }) =
+                        msg
+                    else {
+                        continue;
+                    };
+                    let reason = "the device is shutting down".into();
+                    let _ = ntx.send(NodeToHub::DialFailed { conn_id, reason });
+                }
+                std::future::pending::<()>().await;
+            };
+            tokio::select! {
+                () = drain_in_flight(&in_flight) => {}
+                () = turn_down => {}
+            }
         }
 
         writer.abort();

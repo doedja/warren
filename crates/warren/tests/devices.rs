@@ -63,7 +63,18 @@ async fn devices_go_out_through_each_other_but_never_themselves() {
     let reason = refused(&laptop.link, "127.0.0.1", port, gone).await;
     assert_eq!(reason, "no device in Atlantis is online");
 
+    // While a connection through it finishes, it takes no new ones.
+    let busy = laptop
+        .link
+        .tcp("home.warren", port, Exit::Any)
+        .await
+        .unwrap();
     home.stop.send(true).unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let asked = std::time::Instant::now();
+    refused(&laptop.link, "home.warren", port, Exit::Any).await;
+    assert!(asked.elapsed() < Duration::from_secs(2), "it waited");
+    drop(busy);
     let offline = async {
         loop {
             let reason = refused(&laptop.link, "home.warren", port, Exit::Any).await;
