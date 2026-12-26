@@ -2,6 +2,8 @@
 name = "warren-proto"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
 license.workspace = true
 description = "transport-agnostic wire messages between hub and node, serialized with postcard; length-prefixed framing is done by the warren crate, not here."
 
