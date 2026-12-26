@@ -17,10 +17,10 @@ on run labels
 			end ignoring
 			delay 1
 			set theMenu to menu 1 of theIcon
-			set last to count of labels
-			repeat with n from 1 to last
+			set total to count of labels
+			repeat with n from 1 to total
 				set theItem to menu item (item n of labels) of theMenu
-				if n < last or picture is not "" then
+				if n < total or picture is not "" then
 					click theItem
 					delay 1
 					set theMenu to menu 1 of theItem
