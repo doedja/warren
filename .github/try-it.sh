@@ -68,6 +68,13 @@ cat up.log
 connected
 until_true interface_is_on
 
+if [ "${RUNNER_OS:-}" = macOS ]; then
+  # What runs as root must not be a file that others can replace.
+  service=$(plutil -extract ProgramArguments.0 raw /Library/LaunchDaemons/com.warren.device.plist)
+  ls -ld "$(dirname "$service")" "$service"
+  [ "$(stat -f %u "$(dirname "$service")") $(stat -f %u "$service")" = "0 0" ]
+fi
+
 say "down and up again, which is quick"
 "$warren" down
 "$warren" status | grep "warren is down"
@@ -85,7 +92,8 @@ say "and away"
 "$warren" leave
 installer $uninstall
 for left in "$warren" /etc/systemd/system/warren.service \
-  /Library/LaunchDaemons/com.warren.device.plist "${LOCALAPPDATA:-}/warren/warren.exe"; do
+  /Library/LaunchDaemons/com.warren.device.plist /Library/PrivilegedHelperTools/warren \
+  "${LOCALAPPDATA:-}/warren/warren.exe"; do
   if [ -e "$left" ]; then
     echo "$left is still there"
     exit 1
