@@ -28,15 +28,21 @@ jobs:
         run: cargo build --verbose
       - name: Test
         run: cargo test --verbose
+      - name: Test the network interface
+        timeout-minutes: 5
+        run: cargo test --config "target.'cfg(unix)'.runner='sudo -E'" --test service -- --ignored
+      - name: Set up a device the way people do
+        timeout-minutes: 3
+        run: .github/try-it.sh
 
-  # Compile (build + clippy) on macOS and Windows so the platform-specific
-  # service-install paths (launchd, schtasks) are actually checked on their real
-  # targets. The ubuntu job above owns fmt + tests.
-  cross-compile:
+  # macOS and Windows have their own code for services, the network interface and
+  # the control socket, so check those on the real thing. On Intel Macs Homebrew
+  # owns /usr/local/bin, so the service keeps its binary elsewhere.
+  other-systems:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-latest, windows-latest]
+        os: [macos-latest, macos-15-intel, windows-latest]
     runs-on: ${{ matrix.os }}
     steps:
       - name: Checkout
@@ -49,21 +55,44 @@ jobs:
         uses: Swatinem/rust-cache@v2
       - name: Clippy
         run: cargo clippy --all-targets --all-features -- -D warnings
+      - name: Test
+        run: cargo test --lib --test service --test devices
+      - name: Test the network interface (macOS)
+        if: runner.os == 'macOS'
+        timeout-minutes: 5
+        run: cargo test --config "target.'cfg(unix)'.runner='sudo -E'" --test service -- --ignored
+      - name: Test the network interface (Windows)
+        if: runner.os == 'Windows'
+        timeout-minutes: 5
+        run: |
+          $built = cargo test --test service --no-run --message-format=json | ConvertFrom-Json
+          $test = ($built | Where-Object { $_.executable -and $_.target.name -eq 'service' }).executable
+          .github/get-wintun.ps1 (Split-Path $test)
+          & $test --ignored
       - name: Build
-        run: cargo build --verbose
+        if: ${{ !cancelled() }}
+        run: cargo build
+      - name: Fetch the network driver
+        if: ${{ !cancelled() && runner.os == 'Windows' }}
+        run: .github/get-wintun.ps1 target/debug
+      - name: Set up a device the way people do
+        if: ${{ !cancelled() }}
+        timeout-minutes: 3
+        shell: bash
+        run: .github/try-it.sh
 
   # Enforce the declared MSRV (rust-version in Cargo.toml). A build with the
   # exact pinned toolchain fails the job if a dependency or new syntax pushes the
-  # real minimum above 1.89, so the claim cannot silently rot. (The floor is set
-  # by `rusqlite` >= 0.41, the first release bundling a SQLite without
-  # RUSTSEC-2026-0459, which requires 1.89; keep this in sync with Cargo.toml.)
+  # real minimum above 1.91, so the claim cannot silently rot. (The floor is set
+  # by `smoltcp` >= 0.13, the first release on a `heapless` without
+  # RUSTSEC-2026-0574; keep this in sync with Cargo.toml.)
   msrv:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
         uses: actions/checkout@v4
-      - name: Setup Rust 1.89
-        uses: dtolnay/rust-toolchain@1.89
+      - name: Setup Rust 1.91
+        uses: dtolnay/rust-toolchain@1.91
       - name: Cache
         uses: Swatinem/rust-cache@v2
       - name: Build on MSRV

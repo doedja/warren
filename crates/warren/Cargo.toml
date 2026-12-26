@@ -2,8 +2,10 @@
 name = "warren"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
 license.workspace = true
-description = "Residential proxy pool from your own devices. Single binary: hub + node modes."
+description = "Your own private network and proxy pool from the devices you have. One binary: hub, device, command line."
 
 [[bin]]
 name = "warren"
@@ -33,6 +35,9 @@ percent-encoding = "2"
 webpki-roots = "1"
 # Node identity: ed25519 keypair, signed enrollment.
 ed25519-dalek = "3"
+# Keepalives, and pinning sockets to the physical network. In the tree through
+# tokio anyway.
+socket2 = { version = "0.6", features = ["all"] }
 
 # Persistence + admin surface.
 rusqlite = { version = "0.43", features = ["bundled"] }
@@ -43,9 +48,26 @@ yamux = "0.13"
 futures = "0.3"
 tokio-util = { version = "0.7", features = ["compat"] }
 
+# TCP for connections that arrive on the network interface. 0.13 needs Rust 1.91.
+smoltcp = { version = "0.14", default-features = false, features = ["std", "medium-ip", "proto-ipv4", "socket-tcp", "async"] }
+
 # setsid() to detach the unix self-update helper from the service process group.
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+  "Win32_Foundation",
+  "Win32_NetworkManagement_IpHelper",
+  "Win32_NetworkManagement_Ndis",
+  "Win32_Networking_WinSock",
+  "Win32_Security",
+  "Win32_Security_Authorization",
+  "Win32_Storage_FileSystem",
+  "Win32_System_LibraryLoader",
+  "Win32_System_Threading",
+  "Win32_UI_Shell",
+] }
 
 [dev-dependencies]
 # test-util enables tokio's paused clock (start_paused) for fast drain tests.

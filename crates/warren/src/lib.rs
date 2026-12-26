@@ -4,15 +4,29 @@
 //! under `tests/` can drive the hub and node directly.
 
 pub mod admin_ui;
+pub mod cli;
+#[cfg(windows)]
+mod closed_dir;
 pub mod conn;
+pub mod daemon;
+pub mod dns;
+pub mod egress;
 pub mod hub;
 pub mod identity;
+pub mod ipc;
 pub mod joincode;
+pub mod link;
+pub mod localproxy;
 pub mod logbuf;
 pub mod mux;
+pub mod net;
 pub mod node;
+pub mod peers;
 pub mod proxy;
 pub mod proxy_cli;
+pub mod router;
+pub mod service;
+pub mod settings;
 pub mod socks5;
 pub mod store;
 pub mod tls;

@@ -3,8 +3,8 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>warren: your own residential proxy pool</title>
-<meta name="description" content="Turn devices you already own into your own private residential proxy pool. One small binary: your devices dial out, you get one proxy endpoint.">
+<title>warren: your devices on one network, and your own proxy pool</title>
+<meta name="description" content="Put devices you already own on one private network: reach each by name, and send traffic out through any of them. One small binary, your own hub.">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link href="https://fonts.googleapis.com/css2?family=Press+Start+2P&family=VT323&display=swap" rel="stylesheet">
@@ -120,6 +120,7 @@
   .code{background:#0b0805;box-shadow:inset 0 0 0 2px var(--line);padding:16px;position:relative;overflow:auto;margin:12px 0}
   .code pre{margin:0;white-space:pre;font-size:18px;line-height:1.4;color:#e3d6bd;font-family:var(--body)}
   .code .cmt{color:var(--dim)}
+  code{font-family:var(--body);color:var(--amber)}
   .sub code{color:var(--amber);font-size:18px;background:var(--panel);padding:1px 6px;box-shadow:inset 0 0 0 2px var(--line)}
   .stepnum{color:var(--amber);font-family:var(--pix);font-size:9px;margin-right:6px}
   .copy{position:absolute;top:10px;right:10px;background:var(--panel);color:var(--mut);
@@ -152,9 +153,9 @@
   <header class="hero">
     <div>
       <span class="tag">open source &middot; self-hosted &middot; one binary</span>
-      <h1>Your own <span class="u">residential</span> <span class="t">proxy pool</span>.</h1>
-      <p class="lede">Run a tiny agent on devices you already own. They dial out to your hub; you point an app at one address and each request leaves through one of your devices, on its ordinary home IP.</p>
-      <p class="lede" style="font-size:18px;color:var(--mut);margin-top:-12px">For scraping, testing geo-locked sites, or any job that needs a real home IP you control, not a rented datacenter one.</p>
+      <h1>Your devices, <span class="u">one network</span>, and your own <span class="t">proxy pool</span>.</h1>
+      <p class="lede">Run <code>warren up</code> on devices you already own. Reach each of them by name from anywhere, and send your traffic out through any of them, on its ordinary home IP.</p>
+      <p class="lede" style="font-size:18px;color:var(--mut);margin-top:-12px">For getting to your home PC on the road, browsing from home abroad, or any job that needs a real home IP you control.</p>
       <div class="cta">
         <a class="btn primary" href="#install">GET STARTED</a>
         <a class="btn ghost" href="https://github.com/doedja/warren">GITHUB</a>
@@ -206,10 +207,10 @@
       <div class="col new">
         <h3>warren</h3>
         <ul>
-          <li><span class="k">&gt;</span> devices dial out: no mesh VPN, no port-forward</li>
+          <li><span class="k">&gt;</span> devices dial out: no port-forward, no extra VPN</li>
           <li><span class="k">&gt;</span> the one binary is the proxy and the rotator</li>
-          <li><span class="k">&gt;</span> install once, it joins the pool, done</li>
-          <li><span class="k">&gt;</span> approve a new device from the web dashboard</li>
+          <li><span class="k">&gt;</span> <code>warren up</code> once, and the device is in</li>
+          <li><span class="k">&gt;</span> approve a new device by opening a link</li>
           <li><span class="k">&gt;</span> no third party, no bandwidth marketplace</li>
         </ul>
       </div>
@@ -224,8 +225,8 @@
     <p class="sub">Three moving parts, and the devices never accept a connection.</p>
     <div class="steps">
       <div class="step"><span class="n"></span><h3>Devices dial out</h3><p>Each device keeps one outbound link to the hub. Nothing listens on it, so home routers and CGNAT are fine.</p></div>
-      <div class="step"><span class="n"></span><h3>The hub is the door</h3><p>Your app hits the hub's proxy (HTTP or SOCKS5, with a login). The hub picks a healthy device and retries another if one drops.</p></div>
-      <div class="step"><span class="n"></span><h3>The device requests</h3><p>It connects to the site from its own network, so the site sees its home IP. For HTTPS the hub only relays encrypted bytes.</p></div>
+      <div class="step"><span class="n"></span><h3>The hub connects them</h3><p>It relays between your devices, picks a healthy one when any will do, and retries another if one drops. HTTPS and ssh stay encrypted through it.</p></div>
+      <div class="step"><span class="n"></span><h3>The device answers</h3><p>Either itself, when you ask for it by name, or by connecting to a site from its own network, so the site sees its home IP.</p></div>
     </div>
   </section>
 </div>
@@ -235,6 +236,8 @@
   <section id="feat">
     <h2>What you get<span class="b">_</span></h2>
     <div class="feat">
+      <div><b>Every device by name</b> <code>home-pc.warren</code> works in ssh, browsers and anything else, on every port, from anywhere.</div>
+      <div><b>Any device as your exit</b> <code>warren use home-pc</code> sends the whole computer's traffic through it. If it goes offline, nothing leaks.</div>
       <div><b>One endpoint, a pool of devices</b> Automatic, health-aware failover across everything you own, or pin one device by name.</div>
       <div><b>HTTP CONNECT, plain HTTP, SOCKS5</b> All on one port, with username and password auth. UDP too, via SOCKS5 UDP ASSOCIATE (DNS, QUIC, WebRTC).</div>
       <div><b>Live web dashboard</b> Add devices, approve them, copy ready-to-run install commands.</div>
@@ -250,28 +253,29 @@
 <div class="wrap">
   <section id="install">
     <h2>Get started<span class="b">_</span></h2>
-    <p class="sub">Two steps. No secrets to invent: the hub generates the login and token, turns on TLS, and prints a one-paste join code.</p>
+    <p class="sub">Two commands. The hub makes its own passwords and certificate, and prints the second one for you.</p>
 
-    <p class="sub" style="margin:14px 0 4px"><span class="stepnum">01</span>on a server: install warren and start the hub</p>
+    <p class="sub" style="margin:14px 0 4px"><span class="stepnum">01</span>on a server: the hub</p>
     <div class="code"><button class="copy" onclick="cp(this)">COPY</button>
-<pre>curl -fsSL https://raw.githubusercontent.com/doedja/warren/main/install.sh | sh && warren hub --public-node-addr SERVER:7000</pre></div>
-    <p class="sub" style="margin:6px 0 0;font-size:18px">It prints a proxy login, an enroll token, the TLS fingerprint, and a join code. It listens on <code>:7000</code> for devices and <code>:8000</code> for the proxy.</p>
+<pre>curl -fsSL https://raw.githubusercontent.com/doedja/warren/main/install.sh | sh -s -- hub</pre></div>
 
-    <p class="sub" style="margin:18px 0 4px"><span class="stepnum">02</span>on each device you own: paste the join code</p>
+    <p class="sub" style="margin:18px 0 4px"><span class="stepnum">02</span>on each device you own</p>
     <p class="sub" style="margin:0 0 4px;font-size:18px;color:var(--mut)">Linux / macOS:</p>
     <div class="code"><button class="copy" onclick="cp(this)">COPY</button>
-<pre>curl -fsSL https://raw.githubusercontent.com/doedja/warren/main/install.sh | sh -s -- --join warren1.aGVsbG8...</pre></div>
-    <p class="sub" style="margin:8px 0 4px;font-size:18px;color:var(--mut)">Windows (elevated PowerShell):</p>
+<pre>curl -fsSL https://raw.githubusercontent.com/doedja/warren/main/install.sh | sh -s -- up HUB</pre></div>
+    <p class="sub" style="margin:8px 0 4px;font-size:18px;color:var(--mut)">Windows (PowerShell):</p>
     <div class="code"><button class="copy" onclick="cp(this)">COPY</button>
-<pre>&amp; ([scriptblock]::Create((irm https://raw.githubusercontent.com/doedja/warren/main/install.ps1))) -Join warren1.aGVsbG8...</pre></div>
-    <p class="sub" style="margin:6px 0 0;font-size:18px">The code carries the address, token, TLS, and fingerprint, so there are no flags to fill in. The dashboard hands you the right line per OS.</p>
+<pre>&amp; ([scriptblock]::Create((irm https://raw.githubusercontent.com/doedja/warren/main/install.ps1))) -Up HUB</pre></div>
+    <p class="sub" style="margin:6px 0 0;font-size:18px"><code>HUB</code> is the join code the hub printed, or just its address: then the device shows a link where you approve it.</p>
 
-    <p class="sub" style="margin:20px 0 4px">That is the setup. Now point any app at the proxy with the printed login:</p>
+    <p class="sub" style="margin:20px 0 4px">That is the setup. From any device:</p>
     <div class="code"><button class="copy" onclick="cp(this)">COPY</button>
-<pre>curl -x http://warren:PASSWORD@SERVER:8000 https://api.ipify.org</pre></div>
-    <p class="sub" style="margin:8px 0 4px;font-size:18px">Plain user picks any healthy device. Add a device's name to pin one, like an exit node:</p>
+<pre>ssh me@home-pc.warren          <span class="cmt"># reach any device by name</span>
+warren use home-pc             <span class="cmt"># browse the web from home</span>
+curl -x localhost:1080 https://api.ipify.org   <span class="cmt"># one request through the pool</span></pre></div>
+    <p class="sub" style="margin:8px 0 4px;font-size:18px">From an app anywhere else, use the hub's proxy with the login it printed. Add a device's name to pin one:</p>
     <div class="code"><button class="copy" onclick="cp(this)">COPY</button>
-<pre>curl -x http://warren+phone:PASSWORD@SERVER:8000 https://api.ipify.org</pre></div>
+<pre>curl -x http://warren+phone:PASSWORD@HUB:8000 https://api.ipify.org</pre></div>
 
     <p class="sub" style="margin-top:20px">For a localhost-only hub, add <code>--no-tls</code>. A spare Android phone works too, via Termux. Full docs and prebuilt binaries on <a href="https://github.com/doedja/warren" style="color:var(--amber)">GitHub</a>.</p>
   </section>

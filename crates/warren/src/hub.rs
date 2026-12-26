@@ -10,7 +10,10 @@
 //! startup; `--no-tls` drops to plaintext for localhost). The client-facing
 //! proxy auto-detects HTTP CONNECT, SOCKS5, and plain-HTTP on one port.
 
-use std::collections::HashMap;
+mod mesh;
+mod session;
+
+use std::collections::{hash_map::Entry, HashMap};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
@@ -18,6 +21,7 @@ use std::time::Instant;
 use std::{future::Future, pin::Pin};
 
 use anyhow::{Context, Result};
+use axum::body::Bytes;
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::middleware::{self, Next};
@@ -34,11 +38,13 @@ use tokio_rustls::TlsAcceptor;
 
 use warren_proto::{
     DataHello, Greeting, Hello, HelloReply, HubToNode, NodeId, NodeToHub, UdpDatagram,
+    CLIENT_MIN_VERSION, DEVICE_DOMAIN, SELF_HOST,
 };
 
 use crate::conn::Conn;
 use crate::identity;
 use crate::mux::{self, MuxStream};
+use crate::peers;
 use crate::proxy;
 use crate::socks5;
 use crate::store::Store;
@@ -70,8 +76,12 @@ fn effective_fails(raw: u32, last_fail: i64, now: i64) -> u32 {
     }
 }
 
-/// Per-node cap on concurrent in-flight dials.
-const MAX_INFLIGHT_PER_NODE: u32 = 64;
+/// Connections one exit carries for proxy clients.
+const MAX_FOR_CLIENTS: u32 = 64;
+/// Connections one exit carries for devices that picked it: whole computers, so
+/// more. Below what its link can carry, 2048 streams, or 512 before 0.6.
+const MAX_FOR_DEVICES: u32 = 1500;
+const MAX_FOR_DEVICES_OLD: u32 = 400;
 
 /// Cap on distinct hosts tracked per node before low-count entries are dropped.
 const HOST_FAIL_CAP: usize = 256;
@@ -115,9 +125,10 @@ pub struct HubArgs {
     /// Client-facing proxy listen address (HTTP CONNECT).
     #[arg(long, default_value = "0.0.0.0:8000")]
     pub proxy_listen: String,
-    /// SQLite database (enrollment tokens + proxy users). Created if absent.
-    #[arg(long, env = "WARREN_DB", default_value = "warren.db")]
-    pub db: String,
+    /// SQLite database holding everything the hub remembers. Created if absent.
+    /// Defaults to warren.db; with --info, to the installed hub's database.
+    #[arg(long, env = "WARREN_DB")]
+    pub db: Option<String>,
     /// Seed this enrollment token into the DB on startup (blank means unset).
     #[arg(long, env = "WARREN_ENROLL_TOKEN")]
     pub enroll_token: Option<String>,
@@ -156,6 +167,10 @@ pub struct HubArgs {
     /// Public proxy address, shown in the dashboard (e.g. 1.2.3.4:18080).
     #[arg(long, env = "WARREN_PUBLIC_PROXY_ADDR")]
     pub public_proxy_addr: Option<String>,
+    /// Dashboard address to put in approval links, if devices reach it somewhere
+    /// other than this host on the dashboard's port (e.g. https://warren.example.com).
+    #[arg(long, env = "WARREN_PUBLIC_DASHBOARD_URL")]
+    pub public_dashboard_url: Option<String>,
     /// Import proxies from this file at startup and on change (every 30s poll).
     #[arg(long, env = "WARREN_PROXY_FILE")]
     pub proxy_file: Option<String>,
@@ -169,9 +184,9 @@ pub struct EnrollArgs {
     /// Friendly name for the node (informational).
     #[arg(long, default_value = "node")]
     pub name: String,
-    /// SQLite database to add the token to (must match the hub's --db).
-    #[arg(long, env = "WARREN_DB", default_value = "warren.db")]
-    pub db: String,
+    /// The hub's database, if it isn't the installed one or ./warren.db.
+    #[arg(long, env = "WARREN_DB")]
+    pub db: Option<String>,
 }
 
 struct NodeEntry {
@@ -195,8 +210,7 @@ struct NodeEntry {
     /// still "fresh" on a given host (transport-level reachability). App-level
     /// blocks like 429/403 are inside the TLS tunnel and not observable here.
     host_fails: Arc<StdMutex<HashMap<String, u32>>>,
-    /// Number of in-flight dials currently being handled by this node.
-    in_flight: Arc<AtomicU32>,
+    load: Load,
     /// The node's reported protocol version. Routing gates version-specific
     /// features (e.g. UDP relay needs >= 5) so older nodes still serve TCP.
     protocol_version: u16,
@@ -210,6 +224,12 @@ struct NodeEntry {
     /// client target every node in a group with `user-group-NAME`. None for nodes
     /// that joined without a token (admin-approved) or with an unnamed token.
     group: Option<String>,
+    /// Host part of the device's address on the network.
+    addr: Option<u16>,
+    /// Does the device let others use its internet connection? Devices older
+    /// than v7 always do. One that does not stays out of the pool but is still
+    /// reachable by name.
+    share: Arc<AtomicBool>,
     /// Unique per-connection sequence (not the stable node id). A reconnecting
     /// node keeps the same id but gets a fresh conn_seq, so the dead-peer reap of
     /// a stale half-open connection removes only its own entry, never the live
@@ -240,6 +260,8 @@ pub struct HubConfig {
     pub admin: Option<(String, String)>,
     pub public_node_addr: Option<String>,
     pub public_proxy_addr: Option<String>,
+    /// Dashboard base URL to put in approval links.
+    pub public_dashboard_url: Option<String>,
     pub fingerprint: Option<String>,
     /// Pre-bound UDP socket for the SOCKS5 UDP relay (shared across associations,
     /// demuxed by client IP). `None` disables UDP ASSOCIATE.
@@ -369,6 +391,9 @@ struct Hub {
     tls: Option<TlsAcceptor>,
     public_node_addr: Option<String>,
     public_proxy_addr: Option<String>,
+    /// Where to send people to approve a device: a configured URL, else the
+    /// dashboard's port when it listens beyond localhost.
+    dashboard: (Option<String>, Option<u16>),
     fingerprint: Option<String>,
     /// Actual ports bound by the hub for introspection/API.
     node_port: u16,
@@ -395,7 +420,7 @@ struct Hub {
     /// authenticates the data connection: only the node we sent the Dial to
     /// knows it, so a guessed conn_id alone cannot hijack the splice. The waker
     /// resolves to the stream, or the node's DialFailed reason.
-    pending: Mutex<HashMap<u64, (u64, oneshot::Sender<DialOutcome>)>>,
+    pending: Mutex<HashMap<u64, Ask>>,
     rr: AtomicUsize,
     conn_seq: AtomicU64,
     /// Sticky sessions: session key -> (node name, last use). A `user-session-K`
@@ -426,6 +451,16 @@ type NodeStats = HashMap<String, (u32, u32, Option<String>)>;
 /// of a generic "dial timed out").
 type DialOutcome = Result<MuxStream, String>;
 
+/// Where to send messages for one connected device.
+type DeviceTx = mpsc::UnboundedSender<HubToNode>;
+
+/// A device was asked for a data stream and hasn't answered yet.
+struct Ask {
+    nonce: u64,
+    device: DeviceTx,
+    answer: oneshot::Sender<DialOutcome>,
+}
+
 /// Exit metadata returned by a successful health probe.
 #[derive(Clone, Debug, Default)]
 pub struct ProbeOk {
@@ -452,7 +487,7 @@ struct UpstreamRuntime {
     fails: Arc<AtomicU32>,
     last_fail: Arc<AtomicI64>,
     host_fails: Arc<StdMutex<HashMap<String, u32>>>,
-    in_flight: Arc<AtomicU32>,
+    load: Load,
     dial_ok: AtomicU64,
     dial_total: AtomicU64,
     bytes: AtomicU64,
@@ -479,7 +514,7 @@ impl UpstreamRuntime {
             fails: Arc::new(AtomicU32::new(0)),
             last_fail: Arc::new(AtomicI64::new(0)),
             host_fails: Arc::new(StdMutex::new(HashMap::new())),
-            in_flight: Arc::new(AtomicU32::new(0)),
+            load: Load::default(),
             dial_ok: AtomicU64::new(0),
             dial_total: AtomicU64::new(0),
             bytes: AtomicU64::new(0),
@@ -515,12 +550,57 @@ struct ExitSnap {
     fails: Arc<AtomicU32>,
     last_fail: Arc<AtomicI64>,
     host_fails: Arc<StdMutex<HashMap<String, u32>>>,
-    in_flight: Arc<AtomicU32>,
+    load: Load,
+}
+
+/// How many connections an exit carries. Counted apart, so that a computer that
+/// sends everything through one doesn't take the places of proxy clients.
+#[derive(Clone, Default)]
+struct Load {
+    clients: Arc<AtomicU32>,
+    devices: Arc<AtomicU32>,
+}
+
+/// On whose behalf a connection is made.
+#[derive(Clone, Copy)]
+enum For {
+    Client,
+    Device,
+}
+
+impl Load {
+    fn total(&self) -> u32 {
+        self.clients.load(Ordering::Relaxed) + self.devices.load(Ordering::Relaxed)
+    }
+}
+
+impl ExitSnap {
+    /// Reserve a place for one more connection. None if the exit is busy.
+    fn slot(&self, whom: For) -> Option<mux::InFlightGuard> {
+        let (count, limit) = match (whom, &self.dialer) {
+            (For::Client, _) => (&self.load.clients, MAX_FOR_CLIENTS),
+            (
+                For::Device,
+                ExitDialer::Node {
+                    protocol_version, ..
+                },
+            ) if *protocol_version >= CLIENT_MIN_VERSION => (&self.load.devices, MAX_FOR_DEVICES),
+            (For::Device, _) => (&self.load.devices, MAX_FOR_DEVICES_OLD),
+        };
+        mux::InFlightGuard::try_new(count.clone(), limit)
+    }
 }
 
 trait ExitIo: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send {}
 impl<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send> ExitIo for T {}
 type BoxExitIo = Box<dyn ExitIo>;
+
+/// An open connection through an exit, holding its in-flight slot until dropped.
+struct Connected<S = BoxExitIo> {
+    stream: S,
+    exit: ExitSnap,
+    _slot: mux::InFlightGuard,
+}
 
 fn upstream_routing_status(runtime: &UpstreamRuntime) -> String {
     let mut status = runtime.status.lock().unwrap();
@@ -550,7 +630,7 @@ fn upstream_snap(
         fails: runtime.fails.clone(),
         last_fail: runtime.last_fail.clone(),
         host_fails: runtime.host_fails.clone(),
-        in_flight: runtime.in_flight.clone(),
+        load: runtime.load.clone(),
     }
 }
 
@@ -940,20 +1020,8 @@ impl Hub {
             .lock()
             .await
             .iter()
-            .map(|n| ExitSnap {
-                id: ExitId::Node(n.id.clone()),
-                name: n.name.clone(),
-                group: n.group.clone(),
-                country: n.info.lock().unwrap().country.clone(),
-                dialer: ExitDialer::Node {
-                    tx: n.tx.clone(),
-                    protocol_version: n.protocol_version,
-                },
-                fails: n.fails.clone(),
-                last_fail: n.last_fail.clone(),
-                host_fails: n.host_fails.clone(),
-                in_flight: n.in_flight.clone(),
-            })
+            .filter(|n| n.share.load(Ordering::Relaxed))
+            .map(NodeEntry::snap)
             .collect();
         for runtime in self.upstreams.lock().await.values() {
             let stored = runtime.stored.lock().unwrap().clone();
@@ -974,20 +1042,8 @@ impl Hub {
             .await
             .iter()
             .filter(|node| node.name.eq_ignore_ascii_case(name))
-            .map(|node| ExitSnap {
-                id: ExitId::Node(node.id.clone()),
-                name: node.name.clone(),
-                group: node.group.clone(),
-                country: node.info.lock().unwrap().country.clone(),
-                dialer: ExitDialer::Node {
-                    tx: node.tx.clone(),
-                    protocol_version: node.protocol_version,
-                },
-                fails: node.fails.clone(),
-                last_fail: node.last_fail.clone(),
-                host_fails: node.host_fails.clone(),
-                in_flight: node.in_flight.clone(),
-            })
+            .filter(|node| node.share.load(Ordering::Relaxed))
+            .map(NodeEntry::snap)
             .collect();
         for runtime in self.upstreams.lock().await.values() {
             let stored = runtime.stored.lock().unwrap().clone();
@@ -1019,24 +1075,13 @@ impl Hub {
             .await
             .iter()
             .filter(|node| {
-                node.group
-                    .as_deref()
-                    .is_some_and(|value| value.eq_ignore_ascii_case(group))
+                node.share.load(Ordering::Relaxed)
+                    && node
+                        .group
+                        .as_deref()
+                        .is_some_and(|value| value.eq_ignore_ascii_case(group))
             })
-            .map(|node| ExitSnap {
-                id: ExitId::Node(node.id.clone()),
-                name: node.name.clone(),
-                group: node.group.clone(),
-                country: node.info.lock().unwrap().country.clone(),
-                dialer: ExitDialer::Node {
-                    tx: node.tx.clone(),
-                    protocol_version: node.protocol_version,
-                },
-                fails: node.fails.clone(),
-                last_fail: node.last_fail.clone(),
-                host_fails: node.host_fails.clone(),
-                in_flight: node.in_flight.clone(),
-            })
+            .map(NodeEntry::snap)
             .collect();
         for runtime in self.upstreams.lock().await.values() {
             let stored = runtime.stored.lock().unwrap().clone();
@@ -1121,7 +1166,7 @@ impl Hub {
                     now,
                 ),
                 host_fail_count(&exit.host_fails, host),
-                exit.in_flight.load(Ordering::Relaxed),
+                exit.load.total(),
             )
         });
     }
@@ -1135,33 +1180,15 @@ impl Hub {
     ) -> Result<BoxExitIo, String> {
         match &exit.dialer {
             ExitDialer::Node { tx, .. } => {
-                let conn_id = self.next_conn_id();
-                let nonce = rand::random::<u64>();
-                let (otx, orx) = oneshot::channel::<DialOutcome>();
-                self.insert_pending(conn_id, nonce, otx).await;
-                if tx
-                    .send(HubToNode::Dial {
-                        conn_id,
-                        nonce,
-                        host: host.to_string(),
-                        port,
-                    })
-                    .is_err()
-                {
-                    self.take_pending(conn_id).await;
-                    return Err("dial send failed".to_string());
-                }
-                match timeout(node_timeout, orx).await {
-                    Ok(Ok(Ok(stream))) => Ok(Box::new(stream)),
-                    outcome => {
-                        self.take_pending(conn_id).await;
-                        Err(match outcome {
-                            Ok(Ok(Err(reason))) => reason,
-                            Ok(Err(_)) => "node link lost during dial".to_string(),
-                            _ => "dial timed out".to_string(),
-                        })
-                    }
-                }
+                let dial = |conn_id, nonce| HubToNode::Dial {
+                    conn_id,
+                    nonce,
+                    host: host.to_string(),
+                    port,
+                };
+                self.ask_device(tx, dial, node_timeout)
+                    .await
+                    .map(|stream| Box::new(stream) as BoxExitIo)
             }
             ExitDialer::Upstream(spec) => {
                 upstream::dial(spec, host, port, node_timeout.min(Duration::from_secs(10)))
@@ -1170,6 +1197,137 @@ impl Hub {
                     .map_err(|error| error.to_string())
             }
         }
+    }
+
+    /// Have a device open a data stream back to us. Fails with the device's own
+    /// reason, or as soon as its link ends.
+    async fn ask_device(
+        &self,
+        tx: &mpsc::UnboundedSender<HubToNode>,
+        request: impl FnOnce(u64, u64) -> HubToNode,
+        wait: Duration,
+    ) -> Result<MuxStream, String> {
+        let conn_id = self.next_conn_id();
+        let nonce = rand::random::<u64>();
+        let (otx, orx) = oneshot::channel::<DialOutcome>();
+        let ask = Ask {
+            nonce,
+            device: tx.clone(),
+            answer: otx,
+        };
+        self.pending.lock().await.insert(conn_id, ask);
+        let sent = tx.send(request(conn_id, nonce));
+        let outcome = tokio::select! {
+            // An answer that made it before the link ended still counts.
+            biased;
+            outcome = timeout(wait, orx) => match outcome {
+                Ok(Ok(outcome)) => return outcome,
+                Ok(Err(_)) => "the device went offline",
+                Err(_) => "dial timed out",
+            },
+            () = tx.closed() => match sent {
+                Ok(()) => "the device went offline",
+                Err(_) => "dial send failed",
+            },
+        };
+        self.pending.lock().await.remove(&conn_id);
+        Err(outcome.to_string())
+    }
+
+    /// Dial `host:port` through the best of `exits`, failing over to the next
+    /// until one connects or the budget runs out. The error is the last exit's
+    /// reason.
+    async fn connect_via(
+        &self,
+        mut exits: Vec<ExitSnap>,
+        host: &str,
+        port: u16,
+        whom: For,
+    ) -> Result<Connected, String> {
+        self.rank_exits(&mut exits, host);
+        let deadline = tokio::time::Instant::now() + ROUTE_DIAL_BUDGET;
+        let mut last = "every exit is busy".to_string();
+        for exit in exits {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            let Some(slot) = exit.slot(whom) else {
+                continue;
+            };
+            match self
+                .dial_exit(&exit, host, port, remaining.min(Duration::from_secs(15)))
+                .await
+            {
+                Ok(stream) => {
+                    exit.fails.store(0, Ordering::Relaxed);
+                    exit.host_fails.lock().unwrap().remove(host);
+                    self.record_exit_dial(&exit, true, None).await;
+                    return Ok(Connected {
+                        stream,
+                        exit,
+                        _slot: slot,
+                    });
+                }
+                // Nothing listening on that port of the device itself says nothing
+                // about its internet connection; don't hold it against the exit.
+                Err(reason) if host == SELF_HOST => last = reason,
+                Err(reason) => {
+                    exit.fails.fetch_add(1, Ordering::Relaxed);
+                    exit.last_fail.store(unix_now(), Ordering::Relaxed);
+                    self.record_exit_dial(&exit, false, Some(&reason)).await;
+                    let mut host_fails = exit.host_fails.lock().unwrap();
+                    *host_fails.entry(host.to_string()).or_insert(0) += 1;
+                    if host_fails.len() > HOST_FAIL_CAP {
+                        host_fails.retain(|_, count| *count >= UNHEALTHY_AT);
+                    }
+                    tracing::debug!(exit = %exit.name, %host, "exit dial failed, failing over");
+                    last = reason;
+                }
+            }
+        }
+        Err(last)
+    }
+
+    /// Open a UDP relay stream on the best of `exits` that can carry UDP. UDP has
+    /// no per-datagram failover; one device carries the whole association.
+    async fn open_udp(
+        &self,
+        exits: &[ExitSnap],
+        whom: For,
+    ) -> Result<Connected<MuxStream>, String> {
+        let udp: Vec<&ExitSnap> = exits.iter().filter(|e| mesh::carries_udp(e)).collect();
+        // Match TCP health semantics: failures older than the health window stop
+        // counting (effective_fails), so a recovered node is not wrongly excluded.
+        let now = unix_now();
+        let load = |e: &&&ExitSnap| e.load.total();
+        let healthy = |e: &&&ExitSnap| {
+            effective_fails(
+                e.fails.load(Ordering::Relaxed),
+                e.last_fail.load(Ordering::Relaxed),
+                now,
+            ) < UNHEALTHY_AT
+        };
+        let exit = udp
+            .iter()
+            .filter(healthy)
+            .min_by_key(load)
+            .or_else(|| udp.iter().min_by_key(load))
+            .ok_or("this exit cannot carry UDP")?;
+        let exit: ExitSnap = (*exit).clone();
+        let ExitDialer::Node { tx, .. } = &exit.dialer else {
+            return Err("this exit cannot carry UDP".into());
+        };
+        let slot = exit
+            .slot(whom)
+            .ok_or_else(|| format!("{} is busy", exit.name))?;
+        let open = |conn_id, nonce| HubToNode::UdpOpen { conn_id, nonce };
+        let stream = self.ask_device(tx, open, Duration::from_secs(15)).await?;
+        Ok(Connected {
+            stream,
+            exit,
+            _slot: slot,
+        })
     }
 
     /// Look up the sticky exit name for a session key if it is still within TTL.
@@ -1249,11 +1407,18 @@ impl Hub {
             self.node_stats.lock().await.remove(&id.0);
         }
     }
-    async fn insert_pending(&self, id: u64, nonce: u64, tx: oneshot::Sender<DialOutcome>) {
-        self.pending.lock().await.insert(id, (nonce, tx));
-    }
-    async fn take_pending(&self, id: u64) -> Option<(u64, oneshot::Sender<DialOutcome>)> {
-        self.pending.lock().await.remove(&id)
+    /// A device says it could not connect. Counts only from the device that was
+    /// asked: the numbers are easy to guess.
+    async fn dial_failed(&self, from: &DeviceTx, conn_id: u64, reason: String) {
+        let mut pending = self.pending.lock().await;
+        if pending
+            .get(&conn_id)
+            .is_some_and(|ask| ask.device.same_channel(from))
+        {
+            if let Some(ask) = pending.remove(&conn_id) {
+                let _ = ask.answer.send(Err(reason));
+            }
+        }
     }
     async fn list_node_info(&self) -> Vec<NodeInfo> {
         let bytes = self.node_bytes.lock().await.clone();
@@ -1265,7 +1430,7 @@ impl Hub {
             .map(|n| {
                 let r = n.info.lock().unwrap().clone();
                 let (ok, total, last_error) = stats.get(&n.id.0).cloned().unwrap_or((0, 0, None));
-                let success_rate = success_pct(ok, total);
+                let success_rate = success_pct(ok.into(), total.into());
                 NodeInfo {
                     id: n.id.0.clone(),
                     name: n.name.clone(),
@@ -1300,8 +1465,8 @@ fn unix_now() -> i64 {
 
 /// Success rate as a percent, or None until at least one dial has been tried
 /// (avoids divide-by-zero and shows a dash in the dashboard for fresh nodes).
-fn success_pct(ok: u32, total: u32) -> Option<f64> {
-    (total > 0).then(|| (ok as f64 / total as f64) * 100.0)
+fn success_pct(ok: u64, total: u64) -> Option<f64> {
+    (total > 0).then_some((ok as f64 / total as f64) * 100.0)
 }
 
 /// Random lowercase-alnum token (32 chars).
@@ -1387,98 +1552,135 @@ async fn detect_public_ip() -> Option<String> {
     }
 }
 
-/// Print startup information: what do I do now? Shows proxy endpoint, dashboard,
-/// join command, and next steps in a clean aligned block.
-#[allow(clippy::too_many_arguments)]
-fn print_startup(
-    proxy_addr: Option<&str>,
-    proxy_login: Option<(&str, &str)>,
-    node_addr: Option<&str>,
-    token: &str,
+/// Where the installer lives. Also what the dashboard and the device commands use.
+pub const INSTALL_SH: &str = "https://raw.githubusercontent.com/doedja/warren/main/install.sh";
+pub const INSTALL_PS1: &str = "https://raw.githubusercontent.com/doedja/warren/main/install.ps1";
+
+/// What the hub prints when it starts, and again for `warren hub --info`.
+struct Banner<'a> {
+    proxy_addr: Option<&'a str>,
+    proxy_login: Option<(&'a str, &'a str)>,
+    node_addr: Option<&'a str>,
+    token: &'a str,
     tls_on: bool,
-    fingerprint: Option<&str>,
-    admin_addr: Option<&str>,
-    admin_token: Option<&str>,
+    fingerprint: Option<&'a str>,
+    admin_addr: Option<&'a str>,
+    admin_token: Option<&'a str>,
+    dashboard_url: Option<&'a str>,
     addr_inferred: bool,
-    db_path: &str,
-) {
-    println!();
-    println!("  warren hub is ready");
-    println!();
+    db_path: &'a str,
+    /// `--info`: also show the parts only needed for manual setups.
+    details: bool,
+}
 
-    // Proxy endpoint
-    if let Some(addr) = proxy_addr {
-        if let Some((u, p)) = proxy_login {
-            println!("  proxy       http://{u}:{p}@{addr}");
-        } else {
-            println!("  proxy       http://{addr}  (open: no login required)");
-        }
-    }
+/// Host part of `host:port`, brackets kept for IPv6.
+fn host_part(addr: &str) -> &str {
+    addr.rsplit_once(':').map_or(addr, |(host, _)| host)
+}
 
-    // Dashboard
-    if let Some(addr) = admin_addr {
-        // Show public host if admin is bound to 0.0.0.0/[::] and we have a public address
-        let display_addr = if addr.starts_with("0.0.0.0:") || addr.starts_with("[::]:") {
-            if let Some(proxy_addr) = proxy_addr {
-                // Extract port from admin_addr and use public IP
-                if let Some(port) = addr.rsplit(':').next() {
-                    if let Some(host) = proxy_addr.split(':').next() {
-                        format!("{host}:{port}")
-                    } else {
-                        addr.to_string()
-                    }
-                } else {
-                    addr.to_string()
-                }
-            } else {
-                addr.to_string()
+impl Banner<'_> {
+    /// Dashboard link that signs in by itself. The password follows `#`, so the
+    /// browser never sends it as part of a URL.
+    fn dashboard(&self) -> Option<String> {
+        let listen = self.admin_addr?;
+        let base = match self.dashboard_url {
+            Some(url) => url.to_string(),
+            None => {
+                let (host, port) = listen.rsplit_once(':').unwrap_or((listen, "9000"));
+                let public = self.proxy_addr.or(self.node_addr).map(host_part);
+                let host = match host {
+                    "0.0.0.0" | "[::]" => public.unwrap_or("localhost"),
+                    host => host,
+                };
+                format!("http://{host}:{port}")
             }
-        } else {
-            addr.to_string()
         };
-        if let Some(tok) = admin_token {
-            println!("  dashboard   http://{display_addr}   (login: any user / {tok})");
-        } else {
-            println!("  dashboard   http://{display_addr}");
+        Some(match self.admin_token {
+            Some(token) => format!("{base}/#key={token}"),
+            None => base,
+        })
+    }
+
+    fn print(&self) {
+        println!("\n  warren hub is ready\n");
+        match self.dashboard() {
+            Some(url) => println!("  dashboard    {url}"),
+            None => println!("  dashboard    off (--no-dashboard)"),
         }
-    } else {
-        println!("  dashboard   off (--no-dashboard)");
-    }
-
-    // Add a device
-    if let Some(addr) = node_addr {
-        let code = crate::joincode::encode(addr, tls_on, fingerprint, Some(token));
-        println!("  add device  warren node run --join {code}");
-    } else {
-        println!("  add device  set --public-node-addr to get a join command");
-    }
-
-    // Add external proxies
-    println!("  add proxies warren proxy import proxies.txt, or paste them in the dashboard");
-    println!();
-
-    // Enroll token and fingerprint on their own line for copy-paste
-    println!(
-        "  enroll token  {token}      fingerprint  {}",
-        fingerprint.unwrap_or("(no TLS)")
-    );
-
-    // Auto-detection note
-    if addr_inferred {
-        if let Some(addr) = proxy_addr {
-            if let Some(host) = addr.split(':').next() {
-                println!("  {host} was auto-detected; pass --public-node-addr/--public-proxy-addr if that is wrong.");
+        match self.node_addr {
+            Some(addr) => {
+                let code =
+                    crate::joincode::encode(addr, self.tls_on, self.fingerprint, Some(self.token));
+                println!("  add device   curl -fsSL {INSTALL_SH} | sh -s -- up {code}");
+                println!("               (Windows or a phone: open the dashboard)");
+            }
+            None => println!("  add device   set --public-node-addr HOST:PORT to get a command"),
+        }
+        match (self.proxy_addr, self.proxy_login) {
+            (Some(addr), Some((user, pass))) => {
+                println!("  proxy        http://{user}:{pass}@{addr}")
+            }
+            (Some(addr), None) => println!("  proxy        http://{addr}"),
+            (None, _) => {}
+        }
+        println!();
+        if self.details {
+            println!("  enroll token  {}", self.token);
+            println!(
+                "  fingerprint   {}\n",
+                self.fingerprint.unwrap_or("(no TLS)")
+            );
+        }
+        if let Some(host) = self
+            .proxy_addr
+            .map(host_part)
+            .filter(|_| self.addr_inferred)
+        {
+            println!(
+                "  {host} was detected automatically. If devices can't reach the hub there, set"
+            );
+            println!("  --public-node-addr and --public-proxy-addr.");
+        }
+        if !self.details {
+            let db = std::fs::canonicalize(self.db_path)
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|_| self.db_path.to_string());
+            // The form Windows resolves a path to, which nobody would type.
+            let db = db.strip_prefix(r"\\?\").unwrap_or(&db);
+            if db == SERVICE_DB {
+                println!("  show this again: sudo warren hub --info");
+            } else {
+                println!("  show this again: warren hub --info --db {db}");
             }
         }
+        println!();
     }
+}
 
-    // Canonicalize DB path for display if possible
-    let display_db = std::fs::canonicalize(db_path)
-        .ok()
-        .and_then(|p| p.to_str().map(|s| s.to_string()))
-        .unwrap_or_else(|| db_path.to_string());
-    println!("  show this again: warren hub --info --db {display_db}");
-    println!();
+/// Database of a hub installed as a service.
+pub const SERVICE_DB: &str = "/var/lib/warren/warren.db";
+
+/// The database admin commands work on when none is given: one in this
+/// directory, else the installed hub's. (Its directory is private to root, so
+/// look for the service rather than the file.)
+pub fn default_db() -> String {
+    let local = std::path::Path::new("warren.db");
+    let service = std::path::Path::new("/etc/systemd/system/warren-hub.service");
+    if !local.exists() && (service.exists() || std::path::Path::new(SERVICE_DB).exists()) {
+        return SERVICE_DB.to_string();
+    }
+    "warren.db".to_string()
+}
+
+/// Open the hub's database for an admin command, pointing at sudo when that is
+/// what's missing.
+pub fn open_db(db: Option<String>) -> Result<(Store, String)> {
+    let db = db.unwrap_or_else(default_db);
+    if db == SERVICE_DB && std::fs::metadata(&db).is_err() {
+        anyhow::bail!("can't open the hub's database at {db}; run this on the hub with sudo");
+    }
+    let store = Store::open(&db).with_context(|| format!("open {db}"))?;
+    Ok((store, db))
 }
 
 /// Sentinel stored under the `admin_listen` settings key when the hub starts
@@ -1497,13 +1699,15 @@ pub async fn run(mut args: HubArgs) -> Result<()> {
     args.admin_listen = trimmed(args.admin_listen);
     args.public_node_addr = trimmed(args.public_node_addr);
     args.public_proxy_addr = trimmed(args.public_proxy_addr);
+    args.public_dashboard_url =
+        trimmed(args.public_dashboard_url).map(|url| url.trim_end_matches('/').to_string());
     args.proxy_user = non_blank(args.proxy_user);
     args.proxy_pass = non_blank(args.proxy_pass);
     args.admin_token = non_blank(args.admin_token);
 
     // Handle --info flag: print banner from DB and exit
     if args.info {
-        let store = Store::open(&args.db)?;
+        let (store, db_path) = open_db(args.db)?;
 
         // Retrieve stored values
         let public_node_addr = args
@@ -1531,7 +1735,7 @@ pub async fn run(mut args: HubArgs) -> Result<()> {
         // Check if TLS is enabled (default is on)
         let tls_on = !args.no_tls;
         let fingerprint = if tls_on {
-            let cert_dir = args.tls_cert_dir.unwrap_or_else(|| db_parent_dir(&args.db));
+            let cert_dir = args.tls_cert_dir.unwrap_or_else(|| db_parent_dir(&db_path));
             tls::load_fingerprint_from_dir(&cert_dir).ok()
         } else {
             None
@@ -1550,22 +1754,24 @@ pub async fn run(mut args: HubArgs) -> Result<()> {
             }
         };
 
-        // Print the banner
-        let proxy_login_tuple = proxy_creds.as_ref().map(|(u, p)| (u.as_str(), p.as_str()));
-        print_startup(
-            public_proxy_addr.as_deref(),
-            proxy_login_tuple,
-            public_node_addr.as_deref(),
-            &enroll_token,
+        Banner {
+            proxy_addr: public_proxy_addr.as_deref(),
+            proxy_login: proxy_creds.as_ref().map(|(u, p)| (u.as_str(), p.as_str())),
+            node_addr: public_node_addr.as_deref(),
+            token: &enroll_token,
             tls_on,
-            fingerprint.as_deref(),
-            admin_addr.as_deref(),
-            admin_token.as_deref(),
+            fingerprint: fingerprint.as_deref(),
+            admin_addr: admin_addr.as_deref(),
+            admin_token: admin_token.as_deref(),
+            dashboard_url: args.public_dashboard_url.as_deref(),
             addr_inferred,
-            &args.db,
-        );
+            db_path: &db_path,
+            details: true,
+        }
+        .print();
         return Ok(());
     }
+    let db_path = args.db.take().unwrap_or_else(|| "warren.db".to_string());
 
     let node_listener = TcpListener::bind(&args.listen).await.map_err(|e| {
         if e.kind() == std::io::ErrorKind::AddrInUse {
@@ -1596,7 +1802,7 @@ pub async fn run(mut args: HubArgs) -> Result<()> {
         let cert_dir = args
             .tls_cert_dir
             .clone()
-            .unwrap_or_else(|| db_parent_dir(&args.db));
+            .unwrap_or_else(|| db_parent_dir(&db_path));
         let (acceptor, fp) = tls::server_acceptor_from_dir(&cert_dir)?;
         tracing::info!(fingerprint = %fp, cert_dir = %cert_dir, "TLS on (node link)");
         (Some(acceptor), Some(fp))
@@ -1606,16 +1812,16 @@ pub async fn run(mut args: HubArgs) -> Result<()> {
     };
 
     let store = Arc::new(
-        Store::open(&args.db).map_err(|e| {
+        Store::open(&db_path).map_err(|e| {
             // Check if it's a permission/write error
             let err_str = e.to_string().to_lowercase();
             if err_str.contains("permission") || err_str.contains("read-only") || err_str.contains("unable to open") {
                 anyhow::anyhow!(
                     "Cannot write to database at {}. Check directory permissions or use --db with a writable path",
-                    args.db
+                    db_path
                 )
             } else {
-                anyhow::anyhow!("Failed to open database {}: {}", args.db, e)
+                anyhow::anyhow!("Failed to open database {}: {}", db_path, e)
             }
         })?
     );
@@ -1698,7 +1904,7 @@ pub async fn run(mut args: HubArgs) -> Result<()> {
     // zero-flag or --proxy-user/--proxy-pass hub has a user in SQLite before
     // the initial import checks the open-relay guard.
     if let Some(proxy_file) = args.proxy_file.clone() {
-        let db_path = args.db.clone();
+        let db_path = db_path.clone();
         tokio::spawn(async move {
             if let Err(e) = crate::proxy_cli::spawn_proxy_file_watch(
                 db_path,
@@ -1712,47 +1918,22 @@ pub async fn run(mut args: HubArgs) -> Result<()> {
         });
     }
 
-    // Dashboard on by default: generate and persist admin token if not provided.
-    // Check in order: command line flag, env var, persisted in DB.
+    // The dashboard is on unless turned off. Its password is the one given (and
+    // kept for next time), the one from before, or a new one.
     let admin = if args.no_dashboard {
-        // Explicitly disabled
         None
     } else {
-        match (args.admin_listen, args.admin_token) {
-            (Some(l), Some(t)) => {
-                // Explicit admin token provided, persist it for next time
-                store.set_setting("admin_token", &t)?;
-                Some((l, t))
-            }
-            (Some(l), None) => {
-                // Admin listen address but no token - check DB or generate
-                let token = match store.get_setting("admin_token")? {
-                    Some(t) => t,
-                    None => {
-                        let t = gen_token();
-                        store.set_setting("admin_token", &t)?;
-                        t
-                    }
-                };
-                Some((l, token))
-            }
-            (None, Some(_)) => {
-                // Token but no listen address - ignore token
-                None
-            }
-            (None, None) => {
-                // Dashboard on by default: bind to 0.0.0.0:9000
-                let token = match store.get_setting("admin_token")? {
-                    Some(t) => t,
-                    None => {
-                        let t = gen_token();
-                        store.set_setting("admin_token", &t)?;
-                        t
-                    }
-                };
-                Some(("0.0.0.0:9000".to_string(), token))
-            }
+        let stored = store.get_setting("admin_token")?;
+        let given = args.admin_token.is_some();
+        let token = args
+            .admin_token
+            .or(stored.clone())
+            .unwrap_or_else(gen_token);
+        if given || stored.is_none() {
+            store.set_setting("admin_token", &token)?;
         }
+        let listen = args.admin_listen;
+        Some((listen.unwrap_or_else(|| "0.0.0.0:9000".into()), token))
     };
 
     // Persist the effective dashboard listen address (or "off" when disabled)
@@ -1771,21 +1952,25 @@ pub async fn run(mut args: HubArgs) -> Result<()> {
         .as_ref()
         .map(|(addr, token)| (Some(addr.as_str()), Some(token.as_str())))
         .unwrap_or((None, None));
-    let proxy_login_tuple = printed_login
-        .as_ref()
-        .map(|(u, p)| (u.as_str(), p.as_str()));
-    print_startup(
-        public_proxy_addr.as_deref(),
-        proxy_login_tuple,
-        public_node_addr.as_deref(),
-        &enroll_token,
+    // The proxy password is shown in full only when it was just generated; after
+    // that, `--info` and the dashboard have it.
+    Banner {
+        proxy_addr: public_proxy_addr.as_deref(),
+        proxy_login: printed_login
+            .as_ref()
+            .map(|(u, p)| (u.as_str(), p.as_str())),
+        node_addr: public_node_addr.as_deref(),
+        token: &enroll_token,
         tls_on,
-        fingerprint.as_deref(),
+        fingerprint: fingerprint.as_deref(),
         admin_addr,
-        admin_token_for_banner,
+        admin_token: admin_token_for_banner,
+        dashboard_url: args.public_dashboard_url.as_deref(),
         addr_inferred,
-        &args.db,
-    );
+        db_path: &db_path,
+        details: false,
+    }
+    .print();
 
     // UDP relay shares the proxy address (UDP namespace), so clients send UDP
     // datagrams to the same host:port they use for the proxy. Best-effort: if the
@@ -1804,6 +1989,7 @@ pub async fn run(mut args: HubArgs) -> Result<()> {
         admin,
         public_node_addr,
         public_proxy_addr,
+        public_dashboard_url: args.public_dashboard_url,
         fingerprint,
         udp_relay,
         probe_results: None,
@@ -1830,6 +2016,7 @@ pub async fn run_with_listeners(
         admin,
         public_node_addr,
         public_proxy_addr,
+        public_dashboard_url,
         fingerprint,
         udp_relay,
         probe_results,
@@ -1837,11 +2024,18 @@ pub async fn run_with_listeners(
         geo_lookup,
         probe_target,
     } = cfg;
+    // A dashboard on localhost is no use in a link opened from another machine.
+    let dashboard_port = admin
+        .as_ref()
+        .and_then(|(listen, _)| listen.parse::<SocketAddr>().ok())
+        .filter(|addr| !addr.ip().is_loopback() && addr.port() != 0)
+        .map(|addr| addr.port());
     let hub = Arc::new(Hub {
         store,
         tls,
         public_node_addr,
         public_proxy_addr,
+        dashboard: (public_dashboard_url, dashboard_port),
         fingerprint,
         node_port,
         proxy_port,
@@ -2095,15 +2289,21 @@ async fn handle_node_conn(stream: TcpStream, peer_ip: IpAddr, hub: Arc<Hub>) -> 
         };
         let hello = match read_msg::<_, Greeting>(&mut ctrl).await? {
             Greeting::Control(h) => h,
-            Greeting::Data(_) => {
+            Greeting::Data(_) | Greeting::Client(_) => {
                 tracing::warn!("node's first stream was not control; dropping connection");
                 return Ok(None);
             }
         };
-        // On reject/pending the reply is already sent inside enroll_node.
+        // On reject/pending the reply is already written inside enroll_node.
         match enroll_node(&hello, &mut ctrl, &hub).await? {
             Some(id) => Ok::<_, anyhow::Error>(Some((ctrl, hello, id))),
-            None => Ok(None),
+            None => {
+                // The reply is only queued so far, and returning cuts the link.
+                // Wait for the device to read it and hang up, or it would only
+                // see a dropped connection and never learn why.
+                let _ = timeout(Duration::from_secs(3), ctrl.read_u8()).await;
+                Ok(None)
+            }
         }
     })
     .await;
@@ -2125,13 +2325,25 @@ async fn handle_node_conn(stream: TcpStream, peer_ip: IpAddr, hub: Arc<Hub>) -> 
     // external IP-echo service (the old node-side ip-api self-report failed on
     // networks that block its plaintext call). Geo is resolved hub-side below.
     info.lock().unwrap().ip = Some(peer_ip.to_string());
-    // The node's group is the name of the enroll token it presents (the node
-    // sends it on every connect from its join code), so a reconnect keeps the
-    // group without persisting it separately. None if no/unknown/unnamed token.
-    let group = hello
-        .token
-        .as_deref()
-        .and_then(|t| hub.store.token_name(t).ok().flatten());
+    // The device's group is the name of the token it joined with. Older nodes
+    // send it on every connect, newer ones only until they are accepted.
+    if let Some(token) = &hello.token {
+        if hub.store.token_valid(token).unwrap_or(false) {
+            let _ = hub.store.set_node_token(&pubkey, token);
+        }
+    }
+    let group = hub.store.node_group(&pubkey).ok().flatten();
+    let addr = hub.store.node_addr(&pubkey).unwrap_or_else(|error| {
+        tracing::warn!(%error, "could not assign a device address");
+        None
+    });
+    // Newer devices say so themselves in a moment (`Prefs`).
+    let share = Arc::new(AtomicBool::new(hello.protocol_version < CLIENT_MIN_VERSION));
+    let caller = Arc::new(mesh::Caller {
+        pubkey: pubkey.clone(),
+        id: node_id.clone(),
+        name: hello.node_name.clone(),
+    });
     // Unique per-connection sequence so a reconnect (same id) and the dead-peer
     // reap of its stale predecessor cannot evict each other.
     let conn_seq = hub.next_conn_id();
@@ -2143,11 +2355,13 @@ async fn handle_node_conn(stream: TcpStream, peer_ip: IpAddr, hub: Arc<Hub>) -> 
         fails: Arc::new(AtomicU32::new(0)),
         last_fail: Arc::new(AtomicI64::new(0)),
         host_fails: Arc::new(StdMutex::new(HashMap::new())),
-        in_flight: Arc::new(AtomicU32::new(0)),
+        load: Load::default(),
         protocol_version: hello.protocol_version,
         agent_version: hello.agent_version.clone(),
         info: info.clone(),
         group,
+        addr,
+        share: share.clone(),
         conn_seq,
         pubkey,
         shutdown: shutdown.clone(),
@@ -2201,6 +2415,7 @@ async fn handle_node_conn(stream: TcpStream, peer_ip: IpAddr, hub: Arc<Hub>) -> 
     // (no traffic for NODE_READ_TIMEOUT, ~3 missed pings) ends it and tears down.
     let ctrl_info = info.clone();
     let ctrl_hub = hub.clone();
+    let ctrl_tx = tx.clone();
     // Returns WHY it ended so the disconnect can be logged with a reason: a
     // dead-peer timeout (no NodeToHub traffic for LINK_READ_TIMEOUT, ~3 missed
     // pings) or a control read/decode error.
@@ -2211,9 +2426,7 @@ async fn handle_node_conn(stream: TcpStream, peer_ip: IpAddr, hub: Arc<Hub>) -> 
                     NodeToHub::Pong { .. } => {}
                     NodeToHub::DialFailed { conn_id, reason } => {
                         tracing::debug!(conn_id, %reason, "node reported dial failed");
-                        if let Some((_, tx)) = ctrl_hub.take_pending(conn_id).await {
-                            let _ = tx.send(Err(reason));
-                        }
+                        ctrl_hub.dial_failed(&ctrl_tx, conn_id, reason).await;
                     }
                     NodeToHub::Info { .. } => {
                         // Ignored: ip/country/city are hub-authoritative. The hub
@@ -2225,6 +2438,9 @@ async fn handle_node_conn(stream: TcpStream, peer_ip: IpAddr, hub: Arc<Hub>) -> 
                     }
                     NodeToHub::Latency { ms } => {
                         ctrl_info.lock().unwrap().latency_ms = Some(ms);
+                    }
+                    NodeToHub::Prefs { share: wanted } => {
+                        share.store(wanted, Ordering::Relaxed);
                     }
                 },
                 Ok(Err(_)) => return "control connection lost",
@@ -2240,8 +2456,11 @@ async fn handle_node_conn(stream: TcpStream, peer_ip: IpAddr, hub: Arc<Hub>) -> 
     let accept = async {
         while let Some(stream) = stream_rx.recv().await {
             let h = accept_hub.clone();
+            let caller = caller.clone();
             tokio::spawn(async move {
-                let _ = handle_data_stream(stream, h).await;
+                if let Err(error) = handle_data_stream(stream, &caller, h).await {
+                    tracing::debug!(%error, "stream ended");
+                }
             });
         }
     };
@@ -2263,11 +2482,13 @@ async fn handle_node_conn(stream: TcpStream, peer_ip: IpAddr, hub: Arc<Hub>) -> 
     Ok(())
 }
 
-/// A data stream's first frame identifies which pending dial it serves. The read
-/// is bounded so a stream opened but never identified cannot leak this task.
-async fn handle_data_stream(mut s: MuxStream, hub: Arc<Hub>) -> Result<()> {
+/// A stream's first frame says which pending dial it serves, or what the device
+/// wants for itself. The read is bounded so a stream opened but never identified
+/// cannot leak this task.
+async fn handle_data_stream(mut s: MuxStream, caller: &mesh::Caller, hub: Arc<Hub>) -> Result<()> {
     match timeout(DATA_HELLO_TIMEOUT, read_msg::<_, Greeting>(&mut s)).await?? {
         Greeting::Data(dh) => handle_data(dh, s, hub).await,
+        Greeting::Client(req) => mesh::serve(req, s, caller, &hub).await,
         // A second control stream is unexpected; ignore it.
         Greeting::Control(_) => Ok(()),
     }
@@ -2363,6 +2584,18 @@ async fn enroll_node(
         return Ok(None);
     }
 
+    // Names end up in logs and in the terminal of whoever approves the device.
+    if hello.node_name.chars().any(char::is_control) {
+        let _ = write_msg(
+            conn,
+            &HelloReply::Reject {
+                reason: "this device's name has characters in it that can't be shown".into(),
+            },
+        )
+        .await;
+        return Ok(None);
+    }
+
     // 1b. Names disambiguate routing (`user+name`), so a device may not claim a
     //     name already approved for a DIFFERENT key (its own key is excluded, so
     //     reconnects are fine). A store error rejects (fail closed) rather than
@@ -2388,20 +2621,27 @@ async fn enroll_node(
     // 2. Enrollment: an already-approved key, or a valid token (auto-approve),
     //    otherwise record as pending and ask for admin approval.
     let code = identity::short_code(&hello.pubkey);
-    if !hub.store.is_node_approved(&pk_hex).unwrap_or(false) {
-        let by_token = hello
-            .token
-            .as_deref()
-            .map(|t| hub.store.token_valid(t).unwrap_or(false))
-            .unwrap_or(false);
-        if by_token {
+    let token = hello
+        .token
+        .as_deref()
+        .filter(|t| hub.store.token_valid(t).unwrap_or(false));
+    if hub.store.is_node_approved(&pk_hex).unwrap_or(false) {
+        // The name was free a moment ago (1b), so a refusal is a lost race; the
+        // stale name only matters until the next reconnect.
+        let _ = hub.store.rename_node(&pk_hex, &hello.node_name);
+        if let Some(token) = token {
+            let _ = hub.store.grant_access_if_undecided(&pk_hex, token);
+        }
+    } else {
+        if let Some(token) = token {
             // Atomic check-and-approve: closes the race where two nodes with the
             // same name enroll concurrently, both pass the 1b check, both get
             // approved, and then permanently reject each other on reconnect.
-            match hub
-                .store
-                .approve_node_if_name_free(&pk_hex, &hello.node_name)
-            {
+            match hub.store.approve_node_if_name_free(
+                &pk_hex,
+                &hello.node_name,
+                hub.store.token_access(token).unwrap_or(false),
+            ) {
                 Ok(true) => {
                     tracing::info!(%code, name = %hello.node_name, "node approved via token");
                 }
@@ -2420,9 +2660,23 @@ async fn enroll_node(
                 }
             }
         } else {
+            let waiting = hub
+                .store
+                .list_pending()
+                .is_ok_and(|rows| rows.iter().any(|(pk, ..)| *pk == pk_hex));
             let _ = hub.store.add_pending(&pk_hex, &hello.node_name, &code);
-            let _ = write_msg(conn, &HelloReply::Pending { code: code.clone() }).await;
-            tracing::info!(%code, name = %hello.node_name, "node pending admin approval");
+            let reply = if nv >= CLIENT_MIN_VERSION {
+                let (url, port) = hub.dashboard.clone();
+                HelloReply::PendingAt { url, port }
+            } else {
+                HelloReply::Pending { code: code.clone() }
+            };
+            let _ = write_msg(conn, &reply).await;
+            // A waiting device asks again every few seconds; log it once.
+            if !waiting {
+                let code = identity::approve_code(&hello.pubkey, hub.fingerprint.as_deref());
+                tracing::info!(%code, name = %hello.node_name, "device is waiting for approval");
+            }
             return Ok(None);
         }
     }
@@ -2439,17 +2693,17 @@ async fn enroll_node(
 }
 
 async fn handle_data(dh: DataHello, conn: MuxStream, hub: Arc<Hub>) -> Result<()> {
-    match hub.take_pending(dh.conn_id).await {
-        Some((nonce, tx)) if nonce == dh.nonce => {
-            let _ = tx.send(Ok(conn));
+    let mut pending = hub.pending.lock().await;
+    match pending.entry(dh.conn_id) {
+        Entry::Occupied(ask) if ask.get().nonce == dh.nonce => {
+            let _ = ask.remove().answer.send(Ok(conn));
         }
-        Some((nonce, tx)) => {
-            // Right conn_id, wrong nonce: not the node we dialed. Drop it and
-            // put the waker back so the real node's data stream can still arrive.
+        // Right conn_id, wrong nonce: not the node we dialed, whose data stream
+        // can still arrive.
+        Entry::Occupied(_) => {
             tracing::warn!(conn_id = dh.conn_id, "data stream nonce mismatch; dropped");
-            hub.pending.lock().await.insert(dh.conn_id, (nonce, tx));
         }
-        None => tracing::debug!(conn_id = dh.conn_id, "data conn with no pending dial"),
+        Entry::Vacant(_) => tracing::debug!(conn_id = dh.conn_id, "data conn with no pending dial"),
     }
     Ok(())
 }
@@ -2642,61 +2896,35 @@ async fn handle_client(mut client: TcpStream, hub: Arc<Hub>) -> Result<()> {
     // even if a proxy user was added mid-handshake; likewise re-check the store
     // so a concurrent user deletion cannot open a relay.
     let allow_upstreams = need_auth && hub.store.auth_required().unwrap_or(false);
-    let (mut exits, session_key) = hub.route_exits_with_policy(route, allow_upstreams).await;
-    if exits.is_empty() {
+    // `NAME.warren` reaches that device itself, whatever the username says. Like
+    // external proxies, only for clients that logged in.
+    let device = peers::device_ref(&host).filter(|_| allow_upstreams);
+    let (exits, session_key, host) = match device {
+        Some(device) => match mesh::find_device(&hub, &device).await {
+            Ok(device) => (vec![device], None, SELF_HOST.to_string()),
+            Err(_) => (Vec::new(), None, host),
+        },
+        None => {
+            let (exits, key) = hub.route_exits_with_policy(route, allow_upstreams).await;
+            (exits, key, host)
+        }
+    };
+    let Ok(mut connected) = hub.connect_via(exits, &host, port, For::Client).await else {
         reject(&mut client, &mode).await?;
         return Ok(());
+    };
+    if let Some(key) = &session_key {
+        hub.set_session(key, &connected.exit.name).await;
     }
-
-    hub.rank_exits(&mut exits, &host);
-    let route_deadline = tokio::time::Instant::now() + ROUTE_DIAL_BUDGET;
-
-    for exit in exits {
-        let remaining = route_deadline.saturating_duration_since(tokio::time::Instant::now());
-        if remaining.is_zero() {
-            break;
-        }
-        let Some(_guard) =
-            mux::InFlightGuard::try_new(exit.in_flight.clone(), MAX_INFLIGHT_PER_NODE)
-        else {
-            continue;
-        };
-        let result = hub
-            .dial_exit(&exit, &host, port, remaining.min(Duration::from_secs(15)))
-            .await;
-        match result {
-            Ok(mut stream) => {
-                exit.fails.store(0, Ordering::Relaxed);
-                exit.host_fails.lock().unwrap().remove(&host);
-                hub.record_exit_dial(&exit, true, None).await;
-                if let Some(key) = &session_key {
-                    hub.set_session(key, &exit.name).await;
-                }
-                match &mode {
-                    Mode::Connect => proxy::write_established(&mut client).await?,
-                    Mode::Socks5 => socks5::write_reply(&mut client, socks5::REP_SUCCESS).await?,
-                    Mode::Http(head) => stream.write_all(head).await?,
-                }
-                if let Ok((a, b)) = copy_bidirectional(&mut client, &mut stream).await {
-                    hub.add_exit_bytes(&exit, &base_user, a + b).await;
-                }
-                return Ok(());
-            }
-            Err(reason) => {
-                exit.fails.fetch_add(1, Ordering::Relaxed);
-                exit.last_fail.store(unix_now(), Ordering::Relaxed);
-                hub.record_exit_dial(&exit, false, Some(&reason)).await;
-                let mut host_fails = exit.host_fails.lock().unwrap();
-                *host_fails.entry(host.clone()).or_insert(0) += 1;
-                if host_fails.len() > HOST_FAIL_CAP {
-                    host_fails.retain(|_, count| *count >= UNHEALTHY_AT);
-                }
-                tracing::debug!(exit = %exit.name, %host, "exit dial failed, failing over");
-            }
-        }
+    let stream = &mut connected.stream;
+    match &mode {
+        Mode::Connect => proxy::write_established(&mut client).await?,
+        Mode::Socks5 => socks5::write_reply(&mut client, socks5::REP_SUCCESS).await?,
+        Mode::Http(head) => stream.write_all(head).await?,
     }
-
-    reject(&mut client, &mode).await?;
+    if let Ok((a, b)) = copy_bidirectional(&mut client, stream).await {
+        hub.add_exit_bytes(&connected.exit, &base_user, a + b).await;
+    }
     Ok(())
 }
 
@@ -2736,10 +2964,8 @@ async fn handle_udp_associate(
         return Ok(());
     };
 
-    // Pick a node (route-aware), preferring healthy + least-loaded. UDP has no
-    // per-datagram failover; one node carries the whole association. Only nodes
-    // new enough to speak UDP (the 7th tuple field is the protocol version) are
-    // eligible, so an older node in the pool is skipped for UDP but still serves TCP.
+    // Candidate devices for this route; open_udp picks among those that can carry
+    // UDP, so an older node in the pool is skipped here but still serves TCP.
     // Sticky sessions over UDP pin to the device that served the session, same as
     // TCP, falling back to the full pool if that device is gone. Without this,
     // `user-session-KEY` would silently spread datagrams across the pool.
@@ -2788,70 +3014,26 @@ async fn handle_udp_associate(
         .into_iter()
         .filter(|exit| matches!(exit.id, ExitId::Node(_)))
         .collect();
-    let udp: Vec<&ExitSnap> = exits.iter().filter(|exit|
-        matches!(exit.dialer, ExitDialer::Node { protocol_version, .. } if protocol_version >= UDP_MIN_VERSION)
-    ).collect();
-    // Match TCP health semantics: failures older than the health window stop
-    // counting (effective_fails), so a recovered node is not wrongly excluded.
-    let now = unix_now();
-    let chosen = udp
-        .iter()
-        .copied()
-        .filter(|n| {
-            effective_fails(
-                n.fails.load(Ordering::Relaxed),
-                n.last_fail.load(Ordering::Relaxed),
-                now,
-            ) < UNHEALTHY_AT
-        })
-        .min_by_key(|n| n.in_flight.load(Ordering::Relaxed))
-        .or_else(|| {
-            udp.iter()
-                .copied()
-                .min_by_key(|n| n.in_flight.load(Ordering::Relaxed))
-        });
-    let Some(chosen) = chosen else {
-        socks5::write_reply(&mut client, socks5::REP_GENERAL_FAILURE).await?;
-        return Ok(());
-    };
-    // Stick the session to the chosen device so later requests (TCP or UDP) on the
-    // same session key land on it too.
-    if let Some(key) = &session_key {
-        hub.set_session(key, &chosen.name).await;
-    }
-    let ExitDialer::Node { tx: node_tx, .. } = &chosen.dialer else {
-        socks5::write_reply(&mut client, socks5::REP_CMD_NOT_SUPPORTED).await?;
-        return Ok(());
-    };
-    let node_id = match &chosen.id {
-        ExitId::Node(id) => id.0.clone(),
-        ExitId::Upstream(_) => unreachable!(),
-    };
-    let Some(_g) = mux::InFlightGuard::try_new(chosen.in_flight.clone(), MAX_INFLIGHT_PER_NODE)
-    else {
-        socks5::write_reply(&mut client, socks5::REP_GENERAL_FAILURE).await?;
-        return Ok(());
-    };
-
-    // Open the relay stream on the node (same conn_id/nonce handshake as a dial).
-    let conn_id = hub.next_conn_id();
-    let nonce = rand::random::<u64>();
-    let (otx, orx) = oneshot::channel::<DialOutcome>();
-    hub.insert_pending(conn_id, nonce, otx).await;
-    if node_tx.send(HubToNode::UdpOpen { conn_id, nonce }).is_err() {
-        hub.take_pending(conn_id).await;
-        socks5::write_reply(&mut client, socks5::REP_GENERAL_FAILURE).await?;
-        return Ok(());
-    }
-    let stream = match timeout(Duration::from_secs(15), orx).await {
-        Ok(Ok(Ok(s))) => s,
-        _ => {
-            hub.take_pending(conn_id).await;
+    let opened = match hub.open_udp(&exits, For::Client).await {
+        Ok(opened) => opened,
+        Err(reason) => {
+            tracing::debug!(%reason, "udp associate failed");
             socks5::write_reply(&mut client, socks5::REP_GENERAL_FAILURE).await?;
             return Ok(());
         }
     };
-    tracing::debug!(node = %node_id, "udp associate");
+    // Stick the session to the chosen device so later requests (TCP or UDP) on the
+    // same session key land on it too.
+    if let Some(key) = &session_key {
+        hub.set_session(key, &opened.exit.name).await;
+    }
+    let Connected {
+        stream,
+        exit,
+        _slot,
+    } = opened;
+    let conn_id = hub.next_conn_id();
+    tracing::debug!(node = %exit.name, "udp associate");
 
     // Tell the client where to send datagrams BEFORE registering the association,
     // so a failed reply write cannot leak a map entry (the client only sends
@@ -3033,15 +3215,28 @@ async fn geo_lookup_real(ip: &str) -> Option<(Option<String>, Option<String>)> {
     Some((country, city))
 }
 
+/// The certificate fingerprint of the hub that keeps its database at `db`.
+pub fn stored_fingerprint(db: &str) -> Option<String> {
+    tls::load_fingerprint_from_dir(&db_parent_dir(db)).ok()
+}
+
 pub async fn enroll(args: EnrollArgs) -> Result<()> {
     let token = gen_token();
-    let store = Store::open(&args.db).with_context(|| format!("open db {}", args.db))?;
+    let (store, db) = open_db(args.db)?;
     store.add_token(&token, &args.name)?;
-    println!(
-        "enroll token for '{}': {}  (added to {})",
-        args.name, token, args.db
-    );
-    println!("join node:  warren node run --hub <hub-host:7000> --token {token}");
+    // With what the hub recorded when it last started, the new token becomes a
+    // command to paste rather than a value to assemble one from.
+    let addr = store.get_setting("public_node_addr")?;
+    let fingerprint = stored_fingerprint(&db);
+    match addr {
+        Some(addr) => {
+            let tls = fingerprint.is_some();
+            let code = crate::joincode::encode(&addr, tls, fingerprint.as_deref(), Some(&token));
+            println!("On the new device, run:\n");
+            println!("  curl -fsSL {INSTALL_SH} | sh -s -- up {code}\n");
+        }
+        None => println!("enroll token for '{}': {token}", args.name),
+    }
     Ok(())
 }
 
@@ -3143,6 +3338,12 @@ struct PoolExit {
     endpoint: Option<String>,
     url: Option<String>,
     pubkey: Option<String>,
+    /// Devices: address on the network, e.g. 198.19.0.2, and name there.
+    address: Option<String>,
+    hostname: Option<String>,
+    /// Devices: does it let others use its internet connection? Always true for
+    /// external proxies.
+    share: bool,
 }
 
 #[derive(Deserialize)]
@@ -3200,11 +3401,22 @@ struct TokenInfo {
     /// One-paste join code for this token, or null if the hub does not know its
     /// public address yet (set --public-node-addr).
     join_code: Option<String>,
+    /// May devices that join with it use the network, or only share?
+    access: bool,
 }
 
 #[derive(Deserialize)]
 struct NameReq {
     name: String,
+    /// Tokens only. New ones grant access unless told not to.
+    access: Option<bool>,
+}
+
+/// A change to a token. What is left out stays as it is.
+#[derive(Deserialize)]
+struct TokenChange {
+    name: Option<String>,
+    access: Option<bool>,
 }
 
 #[derive(Serialize)]
@@ -3239,9 +3451,12 @@ fn ct_eq(a: &[u8], b: &[u8]) -> bool {
     diff == 0
 }
 
-/// HTTP Basic auth: any username, password must equal the admin token. Compared
-/// in constant time so the token cannot be recovered by timing.
+/// A session cookie, or HTTP Basic auth with any username and the admin token as
+/// password. Compared in constant time so the token cannot be recovered by timing.
 fn authed(headers: &HeaderMap, token: &str) -> bool {
+    if session::signed_in(headers, token) {
+        return true;
+    }
     headers
         .get(axum::http::header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
@@ -3265,24 +3480,11 @@ fn admin_mutate_ok(headers: &HeaderMap, token: &str) -> Result<(), StatusCode> {
     Ok(())
 }
 
-/// 401 with a Basic challenge, so a browser shows its login prompt.
-fn unauthorized() -> axum::response::Response {
-    use axum::response::IntoResponse;
-    (
-        StatusCode::UNAUTHORIZED,
-        [(
-            axum::http::header::WWW_AUTHENTICATE,
-            "Basic realm=\"warren admin\"",
-        )],
-    )
-        .into_response()
-}
-
-/// Dashboard page, gated by Basic auth (nothing renders to the public).
+/// The dashboard, or the sign-in page for anyone who isn't signed in.
 async fn dashboard(State(ctx): State<AdminCtx>, headers: HeaderMap) -> axum::response::Response {
     use axum::response::IntoResponse;
     if !authed(&headers, &ctx.token) {
-        return unauthorized();
+        return session::sign_in_page();
     }
     Html(crate::admin_ui::DASHBOARD).into_response()
 }
@@ -3357,6 +3559,10 @@ async fn run_admin(listen: String, hub: Arc<Hub>, token: String) -> Result<()> {
 fn admin_router(ctx: AdminCtx) -> Router {
     Router::new()
         .route("/", get(dashboard))
+        .route(
+            "/api/session",
+            post(session::sign_in).delete(session::sign_out),
+        )
         .route("/api/upstreams", get(api_upstreams))
         .route("/api/upstreams/import", post(api_import_upstreams))
         .route("/api/upstreams/test", post(api_test_upstreams))
@@ -3374,7 +3580,7 @@ fn admin_router(ctx: AdminCtx) -> Router {
         .route("/api/tokens", get(api_list_tokens).post(api_create_token))
         .route(
             "/api/tokens/:token",
-            delete(api_delete_token).patch(api_rename_token),
+            delete(api_delete_token).patch(api_change_token),
         )
         .route("/api/users", get(api_list_users).post(api_create_user))
         .route(
@@ -3385,7 +3591,10 @@ fn admin_router(ctx: AdminCtx) -> Router {
         .route("/api/pending/:pubkey/approve", post(api_approve_pending))
         .route("/api/pending/:pubkey", delete(api_deny_pending))
         .route("/api/node-keys", get(api_list_node_keys))
-        .route("/api/node-keys/:pubkey", delete(api_delete_node_key))
+        .route(
+            "/api/node-keys/:pubkey",
+            delete(api_delete_node_key).patch(api_patch_node_key),
+        )
         .route("/metrics", get(api_metrics))
         .route("/api/logs", get(api_logs))
         .layer(middleware::from_fn(no_store))
@@ -3416,6 +3625,8 @@ struct InfoJson {
     pending_count: usize,
     /// Whether node_addr/proxy_addr were auto-detected vs explicitly configured.
     addr_inferred: bool,
+    /// Join code without a token: a device using it waits for approval.
+    join_code: Option<String>,
 }
 
 fn proxy_address(hub: &Hub) -> Option<String> {
@@ -3459,9 +3670,9 @@ fn upstream_info(
         latency_ms: exit.latency_ms,
         last_checked: (last_checked > 0).then_some(last_checked),
         last_error: runtime.last_error.lock().unwrap().clone(),
-        active: runtime.in_flight.load(Ordering::Relaxed),
+        active: runtime.load.total(),
         dials: total,
-        success_rate: (total > 0).then(|| ok as f64 * 100.0 / total as f64),
+        success_rate: success_pct(ok, total),
         bytes: runtime.bytes.load(Ordering::Relaxed),
         created: stored.created,
         url,
@@ -3885,7 +4096,7 @@ async fn api_pool(
             country: report.country,
             city: report.city,
             latency_ms: report.latency_ms,
-            success_rate: success_pct(ok, total),
+            success_rate: success_pct(ok.into(), total.into()),
             dials: total as u64,
             fails: effective_fails(
                 node.fails.load(Ordering::Relaxed),
@@ -3894,7 +4105,7 @@ async fn api_pool(
             ),
             last_error: error,
             bytes: bytes.get(&node.id.0).copied().unwrap_or(0),
-            active: node.in_flight.load(Ordering::Relaxed),
+            active: node.load.total(),
             since: Some(node.since),
             last_checked: None,
             version: Some(node.agent_version.clone()),
@@ -3907,6 +4118,11 @@ async fn api_pool(
                 )
             }),
             pubkey: Some(node.pubkey.clone()),
+            address: node.addr.map(|a| peers::addr_ip(a).to_string()),
+            hostname: node
+                .addr
+                .map(|_| format!("{}.{DEVICE_DOMAIN}", peers::label(&node.name))),
+            share: node.share.load(Ordering::Relaxed),
         });
     }
     drop(stats);
@@ -3954,7 +4170,7 @@ async fn api_pool(
                 ),
                 last_error: runtime.last_error.lock().unwrap().clone(),
                 bytes: runtime.bytes.load(Ordering::Relaxed),
-                active: runtime.in_flight.load(Ordering::Relaxed),
+                active: runtime.load.total(),
                 since: None,
                 last_checked: {
                     let ts = runtime.last_checked.load(Ordering::Relaxed);
@@ -3970,6 +4186,9 @@ async fn api_pool(
                     )
                 }),
                 pubkey: None,
+                address: None,
+                hostname: None,
+                share: true,
             },
         ));
     }
@@ -4018,9 +4237,7 @@ async fn api_test_route(
         if remaining.is_zero() {
             break;
         }
-        let Some(_active) =
-            mux::InFlightGuard::try_new(exit.in_flight.clone(), MAX_INFLIGHT_PER_NODE)
-        else {
+        let Some(_active) = exit.slot(For::Client) else {
             continue;
         };
         let started = Instant::now();
@@ -4106,7 +4323,7 @@ async fn api_info(
         tls: ctx.hub.tls.is_some(),
         proxy_user,
         proxy_pass,
-        install_url: "https://raw.githubusercontent.com/doedja/warren/main/install.sh".to_string(),
+        install_url: INSTALL_SH.to_string(),
         version: env!("CARGO_PKG_VERSION").to_string(),
         node_port: ctx.hub.node_port,
         proxy_port: ctx.hub.proxy_port,
@@ -4114,6 +4331,10 @@ async fn api_info(
         auth_required,
         pending_count,
         addr_inferred,
+        join_code: ctx.hub.public_node_addr.as_deref().map(|addr| {
+            let tls = ctx.hub.tls.is_some();
+            crate::joincode::encode(addr, tls, ctx.hub.fingerprint.as_deref(), None)
+        }),
     }))
 }
 
@@ -4306,6 +4527,7 @@ async fn api_list_tokens(
                     .as_deref()
                     .map(|addr| crate::joincode::encode(addr, tls, fp.as_deref(), Some(&token)));
                 TokenInfo {
+                    access: ctx.hub.store.token_access(&token).unwrap_or(false),
                     token,
                     name,
                     created,
@@ -4327,6 +4549,12 @@ async fn api_create_token(
     }
     let token = gen_token();
     ctx.hub.store.add_token(&token, &req.name).map_err(ise)?;
+    if let Some(access) = req.access {
+        ctx.hub
+            .store
+            .set_token_access(&token, access)
+            .map_err(ise)?;
+    }
     Ok(Json(TokenResp { token }))
 }
 
@@ -4345,21 +4573,28 @@ async fn api_delete_token(
     Ok(StatusCode::NO_CONTENT)
 }
 
-/// Rename a token, which relabels its group. The label is re-read from the token
-/// name only when a node (re)connects, so already-connected nodes keep the old
-/// group label until they reconnect; new joins and reconnects get the new one.
-async fn api_rename_token(
+/// Rename a token, which relabels its group, or change what devices joining with
+/// it may do. The label is re-read from the token name only when a node
+/// (re)connects, so already-connected nodes keep the old group label until then.
+async fn api_change_token(
     State(ctx): State<AdminCtx>,
     headers: HeaderMap,
     Path(token): Path<String>,
-    Json(req): Json<NameReq>,
+    Json(req): Json<TokenChange>,
 ) -> Result<StatusCode, ApiError> {
     admin_mutate_ok(&headers, &ctx.token)?;
-    if let Err(error) = Store::validate_token_name(&req.name) {
-        return Err(ApiError::new(StatusCode::BAD_REQUEST, error.to_string()));
+    let store = &ctx.hub.store;
+    let mut found = false;
+    if let Some(name) = &req.name {
+        if let Err(error) = Store::validate_token_name(name) {
+            return Err(ApiError::new(StatusCode::BAD_REQUEST, error.to_string()));
+        }
+        found |= store.rename_token(&token, name).map_err(ise)?;
     }
-    let renamed = ctx.hub.store.rename_token(&token, &req.name).map_err(ise)?;
-    if renamed {
+    if let Some(access) = req.access {
+        found |= store.set_token_access(&token, access).map_err(ise)?;
+    }
+    if found {
         Ok(StatusCode::NO_CONTENT)
     } else {
         Err(ApiError::new(
@@ -4476,6 +4711,8 @@ struct PendingInfo {
     pubkey: String,
     name: String,
     code: String,
+    /// The code the device shows and puts in its approval link.
+    approve_code: String,
     first_seen: i64,
 }
 
@@ -4484,6 +4721,16 @@ struct NodeKeyInfo {
     pubkey: String,
     name: String,
     approved_at: i64,
+    /// May the device use the network, or only share its connection?
+    access: bool,
+    /// Its address on the network, once it has connected.
+    address: Option<String>,
+}
+
+/// What a device may do, set when approving it or later.
+#[derive(Deserialize)]
+struct AccessReq {
+    access: bool,
 }
 
 async fn api_list_pending(
@@ -4497,6 +4744,7 @@ async fn api_list_pending(
     Ok(Json(
         rows.into_iter()
             .map(|(pubkey, name, code, first_seen)| PendingInfo {
+                approve_code: approve_code_for(&pubkey, ctx.hub.fingerprint.as_deref()),
                 pubkey,
                 name,
                 code,
@@ -4506,12 +4754,24 @@ async fn api_list_pending(
     ))
 }
 
+/// The approval code for a stored (hex) key.
+pub(crate) fn approve_code_for(pubkey: &str, fingerprint: Option<&str>) -> String {
+    identity::approve_code(&hex::decode(pubkey).unwrap_or_default(), fingerprint)
+}
+
+/// Approve a waiting device. Without a body it only shares its connection, as
+/// before 0.6.
 async fn api_approve_pending(
     State(ctx): State<AdminCtx>,
     headers: HeaderMap,
     Path(pubkey): Path<String>,
+    body: Bytes,
 ) -> Result<StatusCode, ApiError> {
     admin_mutate_ok(&headers, &ctx.token)?;
+    let access = !body.is_empty()
+        && serde_json::from_slice::<AccessReq>(&body)
+            .map_err(|error| ApiError::new(StatusCode::BAD_REQUEST, error.to_string()))?
+            .access;
     let Some((_, name, ..)) = ctx
         .hub
         .store
@@ -4525,7 +4785,7 @@ async fn api_approve_pending(
             "pending device request not found",
         ));
     };
-    match ctx.hub.store.approve_node(&pubkey, &name) {
+    match ctx.hub.store.approve_node(&pubkey, &name, access) {
         Ok(()) => Ok(StatusCode::NO_CONTENT),
         Err(error) if error.to_string().contains("already in use") => Err(ApiError::new(
             StatusCode::CONFLICT,
@@ -4560,13 +4820,35 @@ async fn api_list_node_keys(
     let rows = ctx.hub.store.list_nodes().map_err(ise)?;
     Ok(Json(
         rows.into_iter()
-            .map(|(pubkey, name, approved_at)| NodeKeyInfo {
-                pubkey,
-                name,
-                approved_at,
+            .map(|node| NodeKeyInfo {
+                pubkey: node.pubkey,
+                name: node.name,
+                approved_at: node.approved_at,
+                access: node.access,
+                address: node.addr.map(|a| peers::addr_ip(a).to_string()),
             })
             .collect(),
     ))
+}
+
+/// Let a device use the network, or limit it to sharing. Applies to its next
+/// connection; ones already open are left alone.
+async fn api_patch_node_key(
+    State(ctx): State<AdminCtx>,
+    headers: HeaderMap,
+    Path(pubkey): Path<String>,
+    Json(req): Json<AccessReq>,
+) -> Result<StatusCode, ApiError> {
+    admin_mutate_ok(&headers, &ctx.token)?;
+    if !ctx
+        .hub
+        .store
+        .set_node_access(&pubkey, req.access)
+        .map_err(ise)?
+    {
+        return Err(ApiError::new(StatusCode::NOT_FOUND, "device not found"));
+    }
+    Ok(StatusCode::NO_CONTENT)
 }
 
 async fn api_delete_node_key(
@@ -4609,8 +4891,9 @@ fn remove_conn(nodes: &mut Vec<NodeEntry>, id: &NodeId, conn_seq: u64) -> bool {
 mod tests {
     use super::{
         admin_mutate_ok, admin_router, ct_eq, displace_and_push, effective_fails, parse_route,
-        proxy_pin_url, remove_conn, route_rank, success_pct, unix_now, AdminCtx, Hub, NodeEntry,
-        NodeId, NodeReport, ProbeFn, ProbeOk, ProbeTarget, Route, HEALTH_WINDOW_SECS, UNHEALTHY_AT,
+        proxy_pin_url, remove_conn, route_rank, success_pct, unix_now, AdminCtx, Hub, Load,
+        NodeEntry, NodeId, NodeReport, ProbeFn, ProbeOk, ProbeTarget, Route, HEALTH_WINDOW_SECS,
+        UNHEALTHY_AT,
     };
     use axum::http::{HeaderMap, HeaderValue, StatusCode};
     use base64::Engine as _;
@@ -4637,6 +4920,7 @@ mod tests {
             tls: None,
             public_node_addr: None,
             public_proxy_addr: None,
+            dashboard: (None, None),
             fingerprint: None,
             node_port: 0,
             proxy_port: 18080,
@@ -4807,7 +5091,7 @@ mod tests {
         store.add_user("u", "p").unwrap();
         let id = add_test_upstream(&store, "external", 8080);
         let other = add_test_upstream(&store, "other", 8081);
-        store.approve_node("device-key", "device").unwrap();
+        store.approve_node("device-key", "device", true).unwrap();
         let calls = Arc::new(AtomicUsize::new(0));
         let hook_calls = calls.clone();
         let hub = test_hub(
@@ -5062,7 +5346,7 @@ mod tests {
         let store = Arc::new(crate::store::Store::open(":memory:").unwrap());
         store.add_user("u", "p").unwrap();
         store
-            .approve_node("key", "http-proxy-example-8080")
+            .approve_node("key", "http-proxy-example-8080", true)
             .unwrap();
         let calls = Arc::new(AtomicUsize::new(0));
         let hook_calls = calls.clone();
@@ -6332,6 +6616,78 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn approving_gives_no_more_than_it_says() {
+        let store = Arc::new(crate::store::Store::open(":memory:").unwrap());
+        let hub = test_hub(
+            store.clone(),
+            Arc::new(|_| Box::pin(async { Err("unused".into()) })),
+        );
+        let address = start_admin(hub).await;
+        for (key, body, status, access) in [
+            ("aa", r#"{"access":true}"#, 204, true),
+            ("ab", r#"{"access":false}"#, 204, false),
+            ("ac", "", 204, false),
+            ("ad", r#"{"acces":false}"#, 400, false),
+            ("ae", "yes", 400, false),
+        ] {
+            store.add_pending(key, key, "CODE").unwrap();
+            let path = format!("/api/pending/{key}/approve");
+            let answer = admin_request(address, "POST", &path, body, true, true).await;
+            assert_eq!(answer.0, status, "{body}");
+            assert_eq!(store.is_node_approved(key).unwrap(), status == 204);
+            assert_eq!(store.node_access(key).unwrap(), access, "{body}");
+        }
+
+        // A token's permission can change without repeating its name.
+        store.add_token("tok", "phones").unwrap();
+        let change = r#"{"access":false}"#;
+        let answer = admin_request(address, "PATCH", "/api/tokens/tok", change, true, true).await;
+        assert_eq!(answer.0, 204);
+        assert!(!store.token_access("tok").unwrap());
+        assert_eq!(store.list_tokens().unwrap()[0].1, "phones");
+        let answer = admin_request(address, "PATCH", "/api/tokens/no", change, true, true).await;
+        assert_eq!(answer.0, 404);
+    }
+
+    #[tokio::test]
+    async fn only_the_device_that_was_asked_can_say_no() {
+        let store = Arc::new(crate::store::Store::open(":memory:").unwrap());
+        let hub = test_hub(
+            store,
+            Arc::new(|_| Box::pin(async { Err("unused".into()) })),
+        );
+        let (asked, mut requests) = mpsc::unbounded_channel();
+        let (other, _requests) = mpsc::unbounded_channel();
+        let asking = {
+            let (hub, asked) = (hub.clone(), asked.clone());
+            tokio::spawn(async move {
+                let dial = |conn_id, nonce| warren_proto::HubToNode::UdpOpen { conn_id, nonce };
+                hub.ask_device(&asked, dial, std::time::Duration::from_secs(5))
+                    .await
+                    .err()
+            })
+        };
+        let Some(warren_proto::HubToNode::UdpOpen { conn_id, .. }) = requests.recv().await else {
+            panic!("not asked");
+        };
+        hub.dial_failed(&other, conn_id, "meddling".into()).await;
+        hub.dial_failed(&asked, conn_id, "no route".into()).await;
+        assert_eq!(asking.await.unwrap().as_deref(), Some("no route"));
+    }
+
+    #[test]
+    fn a_computer_does_not_take_the_places_of_proxy_clients() {
+        let exit = entry("home", 1).snap();
+        let laptop: Vec<_> = std::iter::from_fn(|| exit.slot(super::For::Device)).collect();
+        assert_eq!(laptop.len(), super::MAX_FOR_DEVICES_OLD as usize);
+        let clients: Vec<_> = std::iter::from_fn(|| exit.slot(super::For::Client)).collect();
+        assert_eq!(clients.len(), super::MAX_FOR_CLIENTS as usize);
+        assert_eq!(exit.load.total() as usize, laptop.len() + clients.len());
+        drop(laptop);
+        assert_eq!(exit.load.total(), super::MAX_FOR_CLIENTS);
+    }
+
+    #[tokio::test]
     async fn admin_api_errors_return_json_error_bodies() {
         let store = Arc::new(crate::store::Store::open(":memory:").unwrap());
         let hub = test_hub(
@@ -6644,11 +7000,13 @@ mod tests {
             fails: Arc::new(AtomicU32::new(0)),
             last_fail: Arc::new(AtomicI64::new(0)),
             host_fails: Arc::new(Mutex::new(HashMap::new())),
-            in_flight: Arc::new(AtomicU32::new(0)),
+            load: Load::default(),
             protocol_version: 6,
             agent_version: "0.4.6".into(),
             info: Arc::new(Mutex::new(NodeReport::default())),
             group: None,
+            addr: None,
+            share: Arc::new(std::sync::atomic::AtomicBool::new(true)),
             conn_seq,
             pubkey: String::new(),
             shutdown: Arc::new(Notify::new()),

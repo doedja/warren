@@ -122,6 +122,23 @@ pub fn client_connector(fingerprint: Option<String>, insecure: bool) -> Result<T
     Ok(TlsConnector::from(Arc::new(config)))
 }
 
+/// Fingerprint of the certificate this connection was made with.
+pub fn peer_fingerprint(
+    stream: &tokio_rustls::client::TlsStream<tokio::net::TcpStream>,
+) -> Option<String> {
+    let certs = stream.get_ref().1.peer_certificates()?;
+    Some(hex::encode(Sha256::digest(certs.first()?.as_ref())))
+}
+
+/// Connector for the first contact with a hub known only by its address: any
+/// certificate is accepted (its key still has to be proven, see
+/// [`AcceptAny`]), and the caller pins the one it got with
+/// [`peer_fingerprint`]. Someone in the middle at that moment is caught by the
+/// approval code, see `identity::approve_code`.
+pub fn first_contact_connector() -> Result<TlsConnector> {
+    client_connector(None, true)
+}
+
 /// Verifier that trusts a cert iff its SHA256 matches the pinned value.
 ///
 /// Matching the fingerprint alone is NOT enough: the handshake signature
