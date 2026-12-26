@@ -1,0 +1,213 @@
+//! The device's side of its link to the hub, as the rest of the program sees it:
+//! whether it is up, and a way to ask the hub for something over it.
+//!
+//! `node.rs` keeps the link alive and publishes it here. The local proxy, the
+//! network interface and `warren status` all go through [`Link`], so none of
+//! them need to know about reconnects.
+
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
+
+use serde::{Deserialize, Serialize};
+use tokio::sync::{watch, OwnedSemaphorePermit, Semaphore};
+use tokio::time::{timeout, Duration};
+use warren_proto::{ClientReply, ClientReq, Exit, Greeting};
+
+use crate::mux::{self, MuxStream, Opener};
+use crate::peers::Network;
+use crate::wire::{read_msg, write_msg};
+
+/// Longer than the hub's own 30 s dial budget, so its reason arrives first.
+const REPLY_TIMEOUT: Duration = Duration::from_secs(35);
+/// How long a list of peers stays good enough to route by.
+const PEERS_FRESH: Duration = Duration::from_secs(10);
+/// How long a request waits for the link to come back before giving up. Covers a
+/// reconnect without leaving an app hanging when the hub is really gone.
+const LINK_WAIT: Duration = Duration::from_secs(5);
+
+/// Where the link stands.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum LinkState {
+    /// Told to stay disconnected.
+    #[default]
+    Off,
+    Connecting,
+    /// The hub knows this device but nobody has approved it yet.
+    Waiting {
+        code: String,
+        url: Option<String>,
+    },
+    Online,
+    /// The last attempt failed; another is on its way.
+    Failed {
+        reason: String,
+    },
+}
+
+/// A raw stream through the hub. Holds one of the link's stream slots.
+pub struct Tunnel {
+    pub stream: MuxStream,
+    _slot: OwnedSemaphorePermit,
+}
+
+#[derive(Clone)]
+pub struct Link(Arc<Inner>);
+
+struct Inner {
+    state: watch::Sender<LinkState>,
+    /// The live connection. `Some(None)` is a hub too old to serve devices.
+    opener: watch::Sender<Option<Option<Opener>>>,
+    slots: Arc<Semaphore>,
+    peers: Mutex<Option<(Instant, Arc<Network>)>>,
+}
+
+impl Default for Link {
+    fn default() -> Self {
+        Link(Arc::new(Inner {
+            state: watch::Sender::new(LinkState::Off),
+            opener: watch::Sender::new(None),
+            slots: Arc::new(Semaphore::new(mux::MAX_CLIENT_STREAMS)),
+            peers: Mutex::new(None),
+        }))
+    }
+}
+
+/// Withdraws the connection when it ends, however it ends.
+pub struct Published(Link);
+impl Drop for Published {
+    fn drop(&mut self) {
+        self.0 .0.opener.send_replace(None);
+        self.0.forget_peers();
+    }
+}
+
+impl Link {
+    pub fn state(&self) -> LinkState {
+        self.0.state.borrow().clone()
+    }
+
+    /// Get told about every change of state.
+    pub fn watch(&self) -> watch::Receiver<LinkState> {
+        self.0.state.subscribe()
+    }
+
+    pub fn set_state(&self, state: LinkState) {
+        self.0
+            .state
+            .send_if_modified(|current| std::mem::replace(current, state.clone()) != state);
+    }
+
+    /// Offer a live connection for requests until the guard drops. `None` when
+    /// the hub is too old to answer them.
+    pub fn publish(&self, opener: Option<Opener>) -> Published {
+        self.0.opener.send_replace(Some(opener));
+        self.set_state(LinkState::Online);
+        Published(self.clone())
+    }
+
+    async fn opener(&self) -> Result<Opener, String> {
+        let mut rx = self.0.opener.subscribe();
+        let live = timeout(LINK_WAIT, rx.wait_for(Option::is_some)).await;
+        match live {
+            Ok(Ok(opener)) => opener.clone().flatten().ok_or_else(|| {
+                "the hub is older than 0.6 and can't do this; update it with `warren update` \
+                 on the hub"
+                    .to_string()
+            }),
+            _ => Err(match self.state() {
+                LinkState::Off => "warren is down; run `warren up`".into(),
+                LinkState::Waiting { .. } => "this device is waiting for approval".into(),
+                LinkState::Failed { reason } => format!("not connected to the hub: {reason}"),
+                LinkState::Connecting | LinkState::Online => "not connected to the hub".into(),
+            }),
+        }
+    }
+
+    /// Ask the hub something and return its answer with the stream it came on.
+    async fn ask(&self, req: ClientReq) -> Result<(ClientReply, Tunnel), String> {
+        let opener = self.opener().await?;
+        let slot = self
+            .0
+            .slots
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| "too many open connections".to_string())?;
+        let exchange = async {
+            let mut stream = mux::open(&opener).await?;
+            write_msg(&mut stream, &Greeting::Client(req)).await?;
+            let reply: ClientReply = read_msg(&mut stream).await?;
+            Ok::<_, anyhow::Error>((reply, stream))
+        };
+        match timeout(REPLY_TIMEOUT, exchange).await {
+            Ok(Ok((reply, stream))) => Ok((
+                reply,
+                Tunnel {
+                    stream,
+                    _slot: slot,
+                },
+            )),
+            Ok(Err(_)) => Err("lost the connection to the hub".into()),
+            Err(_) => Err("the hub did not answer".into()),
+        }
+    }
+
+    async fn open(&self, req: ClientReq) -> Result<Tunnel, String> {
+        match self.ask(req).await? {
+            (ClientReply::Ok, tunnel) => Ok(tunnel),
+            (ClientReply::Err { reason }, _) => Err(reason),
+            (ClientReply::Peers { .. }, _) => Err("unexpected answer from the hub".into()),
+        }
+    }
+
+    /// Connect to `host:port` through `exit`, or to a device by its name or address.
+    pub async fn tcp(&self, host: &str, port: u16, exit: Exit) -> Result<Tunnel, String> {
+        let host = host.to_string();
+        self.open(ClientReq::Tcp { host, port, exit }).await
+    }
+
+    /// Open a UDP relay: a stream of `UdpDatagram` frames both ways.
+    pub async fn udp(&self, exit: Exit) -> Result<Tunnel, String> {
+        self.open(ClientReq::Udp { exit }).await
+    }
+
+    /// Ask who is on the network right now.
+    pub async fn peers(&self) -> Result<Arc<Network>, String> {
+        match self.ask(ClientReq::Peers).await? {
+            (ClientReply::Peers { json }, _) => {
+                let network: Network =
+                    serde_json::from_str(&json).map_err(|e| format!("bad peer list: {e}"))?;
+                let network = Arc::new(network);
+                *self.0.peers.lock().unwrap() = Some((Instant::now(), network.clone()));
+                Ok(network)
+            }
+            (ClientReply::Err { reason }, _) => Err(reason),
+            (ClientReply::Ok, _) => Err("unexpected answer from the hub".into()),
+        }
+    }
+
+    /// Like [`Link::peers`], but a list a few seconds old will do.
+    pub async fn recent_peers(&self) -> Result<Arc<Network>, String> {
+        let recent = self
+            .0
+            .peers
+            .lock()
+            .unwrap()
+            .as_ref()
+            .filter(|(at, _)| at.elapsed() < PEERS_FRESH)
+            .map(|(_, network)| network.clone());
+        match recent {
+            Some(network) => Ok(network),
+            None => self.peers().await,
+        }
+    }
+
+    pub fn forget_peers(&self) {
+        *self.0.peers.lock().unwrap() = None;
+    }
+
+    /// Have the hub forget this device.
+    pub async fn leave(&self) -> Result<(), String> {
+        self.open(ClientReq::Leave).await.map(drop)
+    }
+}

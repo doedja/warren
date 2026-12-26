@@ -47,6 +47,13 @@ tokio-util = { version = "0.7", features = ["compat"] }
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
+# Pinning sockets to the physical network. Already in the tree through tokio.
+[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
+socket2 = { version = "0.6", features = ["all"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Networking_WinSock", "Win32_Foundation", "Win32_NetworkManagement_Ndis", "Win32_System_LibraryLoader", "Win32_System_Threading"] }
+
 [dev-dependencies]
 # test-util enables tokio's paused clock (start_paused) for fast drain tests.
 tokio = { version = "1", features = ["full", "test-util"] }

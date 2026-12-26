@@ -1,0 +1,109 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>Sign in · warren</title>
+<style>
+  :root {
+    color-scheme: dark;
+    --bg: #0a0b0e; --surf: #111318; --border: #323848;
+    --fg: #eceff4; --fg-muted: #8c95a6; --bad: #fb7185;
+    --accent: #5b9bff; --accent-btn: #2b6ee8; --accent-btn-hover: #3b7df5;
+  }
+  :root[data-theme="light"] {
+    color-scheme: light;
+    --bg: #f6f7f9; --surf: #ffffff; --border: #c8d0de;
+    --fg: #111622; --fg-muted: #525d6e; --bad: #be123c;
+    --accent: #2563eb; --accent-btn: #2563eb; --accent-btn-hover: #1d4ed8;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; min-height: 100vh; display: grid; place-items: center; padding: 24px;
+    background: var(--bg); color: var(--fg);
+    font: 15px/1.5 ui-sans-serif, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  }
+  main { width: 100%; max-width: 340px; }
+  h1 { font-size: 20px; font-weight: 600; margin: 0 0 6px; }
+  p { margin: 0 0 20px; color: var(--fg-muted); }
+  code { font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace; color: var(--fg); }
+  label { display: block; font-size: 13px; font-weight: 500; margin-bottom: 6px; }
+  input, button { width: 100%; height: 40px; border-radius: 8px; font: inherit; }
+  input { padding: 0 12px; background: var(--surf); color: inherit; border: 1px solid var(--border); }
+  button {
+    margin-top: 12px; border: 0; background: var(--accent-btn); color: #fff;
+    font-weight: 500; cursor: pointer;
+  }
+  button:hover { background: var(--accent-btn-hover); }
+  button:disabled { opacity: 0.6; cursor: default; }
+  :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+  #error { color: var(--bad); min-height: 22px; margin: 10px 0 0; font-size: 13px; }
+  .hint { font-size: 13px; margin: 16px 0 0; }
+</style>
+</head>
+<body>
+<main>
+  <h1 id="title">Sign in to warren</h1>
+  <p id="why">Use the dashboard password the hub printed when it started.</p>
+  <form id="form">
+    <label for="password">Password</label>
+    <input id="password" type="password" autocomplete="current-password" required autofocus>
+    <button id="submit">Sign in</button>
+    <p id="error" role="alert"></p>
+  </form>
+  <p class="hint">Lost it? On the hub, run <code>sudo warren hub --info</code> and open the dashboard link it prints.</p>
+</main>
+<script>
+(function () {
+  var root = document.documentElement;
+  try {
+    var saved = localStorage.getItem('warren-theme');
+    var light = matchMedia('(prefers-color-scheme: light)').matches;
+    if (saved ? saved === 'light' : light) root.dataset.theme = 'light';
+  } catch (_) {}
+
+  var $ = function (id) { return document.getElementById(id); };
+  var hash = new URLSearchParams(location.hash.slice(1));
+  var approve = hash.get('approve');
+  if (approve) {
+    $('title').textContent = 'A device wants to join';
+    $('why').textContent = 'Sign in to approve it. Its code is ' + approve + '.';
+  }
+
+  function signIn(password) {
+    $('submit').disabled = true;
+    $('error').textContent = '';
+    fetch('api/session', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ password: password }),
+    }).then(function (res) {
+      if (res.ok) return location.reload();
+      $('submit').disabled = false;
+      $('error').textContent = res.status === 401 ? 'That password is not right.' : 'The hub answered with an error (' + res.status + ').';
+      $('password').select();
+    }).catch(function () {
+      $('submit').disabled = false;
+      $('error').textContent = 'Could not reach the hub.';
+    });
+  }
+
+  $('form').addEventListener('submit', function (event) {
+    event.preventDefault();
+    signIn($('password').value);
+  });
+
+  // A link from the hub carries the password after '#'. Take it out of the
+  // address bar and the history before using it.
+  var key = hash.get('key');
+  if (key) {
+    hash.delete('key');
+    var rest = hash.toString();
+    history.replaceState(null, '', location.pathname + (rest ? '#' + rest : ''));
+    signIn(key);
+  }
+})();
+</script>
+</body>
+</html>

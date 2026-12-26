@@ -18,7 +18,7 @@ use anyhow::{anyhow, Context, Result};
 use clap::{Args, Subcommand};
 use rand::Rng;
 use tokio::io::{copy_bidirectional, split};
-use tokio::net::{TcpStream, UdpSocket};
+use tokio::net::UdpSocket;
 use tokio::sync::{mpsc, watch};
 use tokio_rustls::rustls::pki_types::ServerName;
 use tokio_rustls::TlsConnector;
@@ -29,7 +29,9 @@ use warren_proto::{
 };
 
 use crate::conn::Conn;
+use crate::egress::{self, Policy};
 use crate::identity::Identity;
+use crate::link::{Link, LinkState};
 use crate::mux;
 use crate::tls;
 use crate::wire::{read_msg, write_msg};
@@ -116,59 +118,112 @@ pub async fn run(args: NodeArgs) -> Result<()> {
     }
 }
 
-/// The connection settings after merging --join (if any) with the flags.
-#[derive(Clone)]
-struct Resolved {
-    hub: String,
-    token: Option<String>,
-    tls: bool,
-    fingerprint: Option<String>,
-    insecure: bool,
+/// Everything the link to the hub needs to know.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LinkConfig {
+    /// Hub address, host:port.
+    pub hub: String,
+    pub token: Option<String>,
+    pub tls: bool,
+    /// Pinned hub certificate. With `tls` and neither this nor `insecure`, the
+    /// certificate seen first is accepted and pinned from then on.
+    pub fingerprint: Option<String>,
+    pub insecure: bool,
+    pub name: String,
+    pub policy: Policy,
+    pub auto_update: bool,
+    /// Set up by `warren up`, so an update only needs to swap the binary: the
+    /// settings are in a file rather than in the service's command line.
+    pub managed: bool,
 }
 
-/// A --join code provides hub/token/tls/fingerprint in one string; otherwise
-/// fall back to the individual flags. Either --join or --hub is required.
-fn resolve(args: &RunArgs) -> Result<Resolved> {
-    if let Some(code) = &args.join {
-        let j = crate::joincode::decode(code)?;
-        Ok(Resolved {
-            hub: j.hub,
-            token: j.token.or_else(|| args.token.clone()),
-            tls: j.tls,
-            fingerprint: j.fingerprint.or_else(|| args.hub_fingerprint.clone()),
-            insecure: args.insecure,
-        })
-    } else {
-        let hub = args
-            .hub
-            .clone()
-            .ok_or_else(|| anyhow!("need --join <code> or --hub <host:port>"))?;
-        Ok(Resolved {
-            hub,
-            token: args.token.clone(),
-            tls: args.tls,
-            fingerprint: args.hub_fingerprint.clone(),
-            insecure: args.insecure,
-        })
+impl LinkConfig {
+    /// Should the first certificate seen be trusted and remembered?
+    fn first_contact(&self) -> bool {
+        self.managed && self.tls && !self.insecure && self.fingerprint.is_none()
+    }
+
+    fn connector(&self) -> Result<Option<TlsConnector>> {
+        if !self.tls {
+            return Ok(None);
+        }
+        if self.first_contact() {
+            return tls::first_contact_connector().map(Some);
+        }
+        tls::client_connector(self.fingerprint.clone(), self.insecure).map(Some)
     }
 }
 
-pub async fn run_agent(args: RunArgs) -> Result<()> {
-    // On Termux (Android), hold a CPU wake lock so Doze does not suspend the node.
-    // Best-effort and self-contained, so a plain `node run` works even without the
-    // install script. Released on clean exit below.
-    termux_wakelock(true);
-    let r = resolve(&args)?;
+/// Why the link ended or never came up.
+#[derive(Debug)]
+pub enum LinkEnd {
+    /// It worked and then closed, or we were asked to stop.
+    Closed,
+    /// The hub is waiting for someone to approve this device.
+    Waiting,
+    /// Another device already uses this name.
+    NameTaken,
+    Failed(anyhow::Error),
+}
+
+/// What the link learned that its owner should remember.
+pub trait LinkEvents: Send + Sync {
+    /// First contact: this is the hub's certificate.
+    fn pinned(&self, _fingerprint: &str) {}
+    /// The hub accepted this device and will know it by its key from now on, so
+    /// the join code has done its work.
+    fn welcomed(&self) {}
+}
+
+/// For `warren node run`, where every setting is on the command line.
+struct NoEvents;
+impl LinkEvents for NoEvents {}
+
+/// A --join code provides hub/token/tls/fingerprint in one string; otherwise
+/// fall back to the individual flags. Either --join or --hub is required.
+fn resolve(args: &RunArgs) -> Result<LinkConfig> {
     let name = if args.name.is_empty() {
         hostname()
     } else {
         args.name.clone()
     };
-    let connector = if r.tls {
-        Some(tls::client_connector(r.fingerprint.clone(), r.insecure)?)
+    let (hub, token, tls, fingerprint) = if let Some(code) = &args.join {
+        let j = crate::joincode::decode(code)?;
+        (
+            j.hub,
+            j.token.or_else(|| args.token.clone()),
+            j.tls,
+            j.fingerprint.or_else(|| args.hub_fingerprint.clone()),
+        )
     } else {
-        None
+        let hub = args
+            .hub
+            .clone()
+            .ok_or_else(|| anyhow!("need --join <code> or --hub <host:port>"))?;
+        (
+            hub,
+            args.token.clone(),
+            args.tls,
+            args.hub_fingerprint.clone(),
+        )
     };
+    Ok(LinkConfig {
+        hub,
+        token,
+        tls,
+        fingerprint,
+        insecure: args.insecure,
+        name,
+        policy: Policy::default(),
+        auto_update: args.auto_update,
+        managed: false,
+    })
+}
+
+pub async fn run_agent(args: RunArgs) -> Result<()> {
+    let config = resolve(&args)?;
+    // Fail on a bad fingerprint now rather than retrying it forever.
+    config.connector()?;
     let key_path = args.key_file.clone().unwrap_or_else(default_key_file);
     let identity =
         Identity::load_or_create(&key_path).with_context(|| format!("node key {key_path}"))?;
@@ -177,53 +232,63 @@ pub async fn run_agent(args: RunArgs) -> Result<()> {
     // Drain on shutdown: a watch channel flips to true on SIGTERM/SIGINT; the
     // control read loop breaks on it, the reconnect loop exits instead of
     // dialing again, and in-flight splices get DRAIN_BUDGET to finish.
-    let (shutdown_tx, shutdown_rx) = watch::channel(false);
-    let in_flight = Arc::new(AtomicU32::new(0));
-    // On unix the signal task owns the sender. On non-unix there is no SIGTERM,
-    // so keep the sender alive here (dropping it would make rx.changed() error
-    // out immediately and spin the read loop).
-    #[cfg(unix)]
-    spawn_signal_handler(shutdown_tx);
-    #[cfg(not(unix))]
-    let _shutdown_tx_keepalive = shutdown_tx;
-
-    // Debounce slot for auto-update, shared across reconnects so a node that
-    // reconnects mid-stagger does not schedule a second update.
-    let update_pending = Arc::new(AtomicBool::new(false));
-    let mut delay_ms: u64 = 0;
-    loop {
-        let res = connect_once(
-            &r,
-            &name,
-            &connector,
-            &identity,
-            shutdown_rx.clone(),
-            in_flight.clone(),
-            args.auto_update,
-            update_pending.clone(),
-        )
-        .await;
-        if *shutdown_rx.borrow() {
-            break;
-        }
-        match res {
-            Ok(()) => {
-                tracing::warn!("control connection closed; reconnecting immediately");
-                delay_ms = 0;
+    let shutdown = shutdown_signal();
+    // On Termux (Android), hold a CPU wake lock so Doze does not suspend the node.
+    // Best-effort and self-contained, so a plain `node run` works even without the
+    // install script. Released on clean exit below.
+    termux_wakelock(true);
+    let agent = Agent::new(identity, Link::default());
+    let mut backoff = Backoff::default();
+    while !*shutdown.borrow() {
+        match agent.connect(&config, &NoEvents, shutdown.clone()).await {
+            LinkEnd::Closed => {
+                if !*shutdown.borrow() {
+                    tracing::warn!("control connection closed; reconnecting immediately");
+                }
+                backoff = Backoff::default();
             }
-            Err(e) => {
-                let sleep = backoff_sleep(&mut delay_ms);
-                tracing::warn!(error = %e, backoff_ms = sleep.as_millis() as u64, "control connection error; reconnecting");
+            end => {
+                let sleep = backoff.next_delay();
+                let error = match end {
+                    LinkEnd::Failed(error) => format!("{error:#}"),
+                    LinkEnd::NameTaken => format!(
+                        "node name '{}' is already in use by another device; pass a unique --name",
+                        config.name
+                    ),
+                    _ => "pending admin approval; approve it in the hub dashboard".into(),
+                };
+                tracing::warn!(%error, backoff_ms = sleep.as_millis() as u64, "control connection error; reconnecting");
                 tokio::time::sleep(sleep).await;
             }
         }
     }
 
-    // connect_once drains in-flight splices on shutdown (while its yamux driver
-    // is still alive), so by the time we break out there is nothing left to wait
-    // for here.
+    // The connection drained its in-flight splices before returning (while its
+    // yamux driver was still alive), so there is nothing left to wait for here.
     termux_wakelock(false); // release on clean exit so we do not pin the CPU.
     Ok(())
+}
+
+/// Flips to true when the process is asked to stop. On non-unix there is no
+/// SIGTERM, so it only ever stays false there.
+pub fn shutdown_signal() -> watch::Receiver<bool> {
+    let (tx, rx) = watch::channel(false);
+    #[cfg(unix)]
+    spawn_signal_handler(tx);
+    // Dropping the sender would make rx.changed() return at once, over and over.
+    #[cfg(not(unix))]
+    std::mem::forget(tx);
+    rx
+}
+
+/// This device's key and what has to survive a reconnect.
+pub struct Agent {
+    identity: Identity,
+    link: Link,
+    in_flight: Arc<AtomicU32>,
+    /// Shared across reconnects so a node that reconnects during the update
+    /// stagger does not schedule a second one.
+    update_pending: Arc<AtomicBool>,
 }
 
 /// Acquire (or release) a Termux CPU wake lock so Android Doze does not suspend
@@ -294,7 +359,8 @@ fn should_schedule_update(
 /// detached task, so a fleet-wide announce does not restart every node at once and
 /// the read loop keeps answering pings while the timer counts down. `pending`
 /// debounces: at most one update is scheduled per process.
-fn maybe_self_update(remote: &str, auto_update: bool, r: &Resolved, pending: &Arc<AtomicBool>) {
+fn maybe_self_update(remote: &str, r: &LinkConfig, pending: &Arc<AtomicBool>) {
+    let auto_update = r.auto_update;
     let local = env!("CARGO_PKG_VERSION");
     // Log the situation regardless of whether we act, so an operator always sees a
     // newer hub even with auto-update off.
@@ -338,13 +404,10 @@ fn maybe_self_update(remote: &str, auto_update: bool, r: &Resolved, pending: &Ar
     });
 }
 
-/// Windows: the running .exe is locked, so a detached PowerShell helper waits for
-/// THIS process to exit, then re-runs install.ps1 (stops the task, swaps the exe,
-/// reinstalls the service, restarts it). We exit right after spawning so the
-/// binary unlocks. `-AutoUpdate` persists the setting across the swap.
+/// The install.ps1 call that reinstalls a `node install` service with its flags.
+/// `-AutoUpdate` is always appended so the setting survives the reinstall.
 #[cfg(windows)]
-fn self_update_now(r: &Resolved) -> bool {
-    let ps_url = "https://raw.githubusercontent.com/doedja/warren/main/install.ps1";
+fn ps_reinstall(ps_url: &str, r: &LinkConfig) -> String {
     let mut inv = format!(
         "& ([scriptblock]::Create((irm {} -UseBasicParsing))) -Hub {}",
         ps_single_quote(ps_url),
@@ -363,6 +426,24 @@ fn self_update_now(r: &Resolved) -> bool {
         inv.push_str(" -Insecure");
     }
     inv.push_str(" -AutoUpdate");
+    inv
+}
+
+/// Windows: the running .exe is locked, so a detached PowerShell helper waits for
+/// THIS process to exit, then re-runs install.ps1 (stops the task, swaps the exe,
+/// reinstalls the service, restarts it). We exit right after spawning so the
+/// binary unlocks.
+#[cfg(windows)]
+fn self_update_now(r: &LinkConfig) -> bool {
+    let ps_url = "https://raw.githubusercontent.com/doedja/warren/main/install.ps1";
+    let inv = if r.managed {
+        format!(
+            "& ([scriptblock]::Create((irm {} -UseBasicParsing))) -Upgrade",
+            ps_single_quote(ps_url)
+        )
+    } else {
+        ps_reinstall(ps_url, r)
+    };
     let script = format!(
         "Wait-Process -Id {} -Timeout 300 -ErrorAction SilentlyContinue; {}",
         std::process::id(),
@@ -395,7 +476,7 @@ fn self_update_now(r: &Resolved) -> bool {
 /// and stopping the service kills it before the swap finishes, leaving the node
 /// down (the v0.4.x bug). See `spawn_detached_unix` for how it survives.
 #[cfg(unix)]
-fn self_update_now(r: &Resolved) -> bool {
+fn self_update_now(r: &LinkConfig) -> bool {
     let cmd = unix_update_cmd(r);
     if spawn_detached_unix(&cmd) {
         tracing::warn!("auto-updating: detached installer will swap the binary and restart");
@@ -417,8 +498,11 @@ fn sh_single_quote(s: &str) -> String {
 /// Build the `curl install.sh | sh -s -- ...` command that re-installs this node.
 /// `--auto-update` is always appended so the setting survives the reinstall.
 #[cfg(unix)]
-fn unix_update_cmd(r: &Resolved) -> String {
-    let url = "https://raw.githubusercontent.com/doedja/warren/main/install.sh";
+fn unix_update_cmd(r: &LinkConfig) -> String {
+    let url = crate::hub::INSTALL_SH;
+    if r.managed {
+        return format!("curl -fsSL {url} | sh -s -- --upgrade");
+    }
     let mut cmd = format!(
         "curl -fsSL {url} | sh -s -- --hub {}",
         sh_single_quote(&r.hub)
@@ -479,7 +563,7 @@ fn unix_command_exists(name: &str) -> bool {
 }
 
 #[cfg(not(any(unix, windows)))]
-fn self_update_now(_r: &Resolved) -> bool {
+fn self_update_now(_r: &LinkConfig) -> bool {
     tracing::warn!("auto-update unsupported on this platform; reinstall manually");
     false
 }
@@ -507,17 +591,23 @@ fn spawn_signal_handler(tx: watch::Sender<bool>) {
     });
 }
 
-fn backoff_sleep(delay_ms: &mut u64) -> Duration {
-    const BASE: u64 = 1_000;
-    const CAP: u64 = 30_000;
-    if *delay_ms == 0 {
-        *delay_ms = BASE;
-        return Duration::ZERO;
+/// Reconnect delays: none, then 1 s doubling to 30 s, with some jitter.
+#[derive(Default)]
+pub struct Backoff(u64);
+
+impl Backoff {
+    pub fn next_delay(&mut self) -> Duration {
+        const BASE: u64 = 1_000;
+        const CAP: u64 = 30_000;
+        if self.0 == 0 {
+            self.0 = BASE;
+            return Duration::ZERO;
+        }
+        let wait = self.0.min(CAP);
+        let j = rand::thread_rng().gen_range(0..=(wait / 4));
+        self.0 = (self.0 * 2).min(CAP);
+        Duration::from_millis(wait + j)
     }
-    let wait = (*delay_ms).min(CAP);
-    let j = rand::thread_rng().gen_range(0..=(wait / 4));
-    *delay_ms = (*delay_ms * 2).min(CAP);
-    Duration::from_millis(wait + j)
 }
 
 fn default_key_file() -> String {
@@ -527,123 +617,251 @@ fn default_key_file() -> String {
     }
 }
 
-/// TCP-connect to `addr`, wrapping in TLS if a connector is configured.
-async fn dial_conn(addr: &str, connector: &Option<TlsConnector>) -> Result<Conn> {
-    let tcp = TcpStream::connect(addr)
+/// Connect to the hub, wrapping in TLS if a connector is configured. Also
+/// returns the fingerprint of the certificate it showed.
+async fn dial_conn(addr: &str, connector: &Option<TlsConnector>) -> Result<(Conn, Option<String>)> {
+    let (host, port) = split_host_port(addr)?;
+    let tcp = egress::connect(host, port)
         .await
         .with_context(|| format!("connect {addr}"))?;
-    let _ = tcp.set_nodelay(true); // proxied splice: no Nagle stalls
     match connector {
         Some(c) => {
             // "warren" is a 'static str, so this ServerName is 'static. The
             // pinned/insecure verifier ignores the name anyway.
             let domain = ServerName::try_from("warren").map_err(|_| anyhow!("bad servername"))?;
-            Ok(Conn::ClientTls(c.connect(domain, tcp).await?))
+            let tls = c.connect(domain, tcp).await?;
+            let fingerprint = tls::peer_fingerprint(&tls);
+            Ok((Conn::ClientTls(tls), fingerprint))
         }
-        None => Ok(Conn::Plain(tcp)),
+        None => Ok((Conn::Plain(tcp), None)),
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn connect_once(
-    r: &Resolved,
-    name: &str,
-    connector: &Option<TlsConnector>,
-    identity: &Identity,
-    mut shutdown_rx: watch::Receiver<bool>,
-    in_flight: Arc<AtomicU32>,
-    auto_update: bool,
-    update_pending: Arc<AtomicBool>,
-) -> Result<()> {
-    // Whole handshake is bounded by CONNECT_TIMEOUT so a transport-up but
-    // enroll-stalled hub cannot wedge us forever; a timeout returns Err and the
-    // caller (run_agent) backs off and retries.
-    let conn = tokio::time::timeout(CONNECT_TIMEOUT, dial_conn(&r.hub, connector))
-        .await
-        .map_err(|_| anyhow!("connect to hub timed out"))??;
-    // One yamux connection carries everything. The node opens streams: the
-    // control stream first, then one per Dial. The driver task owns the yamux
-    // Connection and serves these opens; its handle aborts the driver on drop,
-    // so every return path below tears the connection down without a manual call.
-    let (opener, _driver) = mux::client(conn);
+/// Split `host:port`, taking the brackets off an IPv6 host.
+fn split_host_port(addr: &str) -> Result<(&str, u16)> {
+    let (host, port) = addr
+        .rsplit_once(':')
+        .ok_or_else(|| anyhow!("{addr} has no port"))?;
+    let port = port.parse().map_err(|_| anyhow!("{addr} has a bad port"))?;
+    let host = host
+        .strip_prefix('[')
+        .and_then(|h| h.strip_suffix(']'))
+        .unwrap_or(host);
+    Ok((host, port))
+}
 
-    let timestamp = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    let hello = Hello {
-        protocol_version: PROTOCOL_VERSION,
-        pubkey: identity.pubkey(),
-        token: r.token.clone(),
-        timestamp,
-        signature: identity.sign_auth(timestamp),
-        node_name: name.to_string(),
-        platform: current_platform(),
-        agent_version: env!("CARGO_PKG_VERSION").to_string(),
-    };
-    // Open the control stream + exchange Hello/HelloReply under the same bound.
-    // A plaintext node against a TLS hub fails here (garbled handshake), so when
-    // we are not using TLS, add a pointed hint instead of a bare decode/timeout.
-    let tls_hint = "; if the hub uses TLS, re-run with the join code (or --tls)";
-    let (ctrl, reply) = match tokio::time::timeout(CONNECT_TIMEOUT, async {
-        let mut ctrl = mux::open(&opener).await?;
-        write_msg(&mut ctrl, &Greeting::Control(hello)).await?;
-        let reply: HelloReply = read_msg(&mut ctrl).await?;
-        Ok::<_, anyhow::Error>((ctrl, reply))
-    })
-    .await
-    {
-        Ok(Ok(v)) => v,
-        Ok(Err(e)) if connector.is_none() => {
-            return Err(e.context(format!("enrollment handshake failed{tls_hint}")));
-        }
-        Ok(Err(e)) => return Err(e.context("enrollment handshake failed")),
-        Err(_) if connector.is_none() => {
-            anyhow::bail!("hub enrollment handshake timed out{tls_hint}");
-        }
-        Err(_) => anyhow::bail!("hub enrollment handshake timed out"),
-    };
-    match reply {
-        HelloReply::Welcome { node_id } => {
-            tracing::info!(node = %node_id.0, hub = %r.hub, "enrolled")
-        }
-        HelloReply::Pending { code } => {
-            anyhow::bail!("pending admin approval (code {code}); approve it in the hub dashboard")
-        }
-        HelloReply::Reject { reason } => {
-            anyhow::bail!("hub rejected node: {reason}")
+/// What the hub said to our Hello.
+enum Greeted {
+    Welcome {
+        opener: mux::Opener,
+        ctrl: mux::MuxStream,
+        driver: mux::DriverHandle,
+    },
+    /// The hub only speaks an older protocol.
+    TooNew,
+    End(LinkEnd),
+}
+
+/// Older than this and a hub only takes devices that share, never ones that ask.
+/// Also the version to fall back to when a hub refuses ours.
+const SHARE_ONLY_VERSION: u16 = warren_proto::CLIENT_MIN_VERSION - 1;
+
+impl Agent {
+    pub fn new(identity: Identity, link: Link) -> Self {
+        Agent {
+            identity,
+            link,
+            in_flight: Arc::new(AtomicU32::new(0)),
+            update_pending: Arc::new(AtomicBool::new(false)),
         }
     }
 
-    let (mut rd, mut wr) = split(ctrl);
-    let (ntx, mut nrx) = mpsc::unbounded_channel::<NodeToHub>();
-
-    let writer = tokio::spawn(async move {
-        while let Some(msg) = nrx.recv().await {
-            if write_msg(&mut wr, &msg).await.is_err() {
-                break;
-            }
-        }
-    });
-
-    // Self-report public egress IP + geo to the hub, best-effort, on connect and
-    // every 5 minutes. Old hubs ignore an unknown message; this hub shows it.
-    let report_tx = ntx.clone();
-    let reporter = tokio::spawn(async move {
+    /// Connect once and serve until the link ends or `shutdown` flips.
+    pub async fn connect(
+        &self,
+        config: &LinkConfig,
+        events: &dyn LinkEvents,
+        shutdown: watch::Receiver<bool>,
+    ) -> LinkEnd {
+        let mut version = PROTOCOL_VERSION;
         loop {
-            if let Some((ip, country, city, ms)) = fetch_public_info().await {
-                let _ = report_tx.send(NodeToHub::Info {
-                    public_ip: Some(ip),
-                    country,
-                    city,
-                });
-                let _ = report_tx.send(NodeToHub::Latency { ms });
+            match self.greet(config, events, version).await {
+                Ok(Greeted::Welcome {
+                    opener,
+                    ctrl,
+                    driver,
+                }) => {
+                    // An older hub reads the device's group off the token every time.
+                    if version > SHARE_ONLY_VERSION {
+                        events.welcomed();
+                    }
+                    return match self
+                        .serve(config, version, opener, ctrl, driver, shutdown)
+                        .await
+                    {
+                        Ok(()) => LinkEnd::Closed,
+                        Err(error) => LinkEnd::Failed(error),
+                    };
+                }
+                Ok(Greeted::TooNew) if version > SHARE_ONLY_VERSION => {
+                    tracing::warn!("the hub is older than this device; sharing only");
+                    version = SHARE_ONLY_VERSION;
+                }
+                Ok(Greeted::TooNew) => {
+                    return LinkEnd::Failed(anyhow!("the hub is too old; update it"))
+                }
+                Ok(Greeted::End(end)) => return end,
+                Err(error) => return LinkEnd::Failed(error),
             }
-            tokio::time::sleep(Duration::from_secs(300)).await;
         }
-    });
+    }
 
-    let res: Result<()> = (async {
+    /// Connect, introduce ourselves, and read the hub's verdict.
+    async fn greet(
+        &self,
+        config: &LinkConfig,
+        events: &dyn LinkEvents,
+        version: u16,
+    ) -> Result<Greeted> {
+        let connector = config.connector()?;
+        // Whole handshake is bounded by CONNECT_TIMEOUT so a transport-up but
+        // enroll-stalled hub cannot wedge us forever; a timeout returns Err and
+        // the caller backs off and retries.
+        let (conn, fingerprint) =
+            tokio::time::timeout(CONNECT_TIMEOUT, dial_conn(&config.hub, &connector))
+                .await
+                .map_err(|_| anyhow!("connect to hub timed out"))??;
+        if let Some(seen) = fingerprint.as_deref().filter(|_| config.first_contact()) {
+            events.pinned(seen);
+        }
+        // One yamux connection carries everything. The node opens streams: the
+        // control stream first, then one per Dial. The driver task owns the yamux
+        // Connection and serves these opens; its handle aborts the driver on drop,
+        // so every return path below tears the connection down without a manual call.
+        let (opener, driver) = mux::client(conn);
+
+        let timestamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let hello = Hello {
+            protocol_version: version,
+            pubkey: self.identity.pubkey(),
+            token: config.token.clone(),
+            timestamp,
+            signature: self.identity.sign_auth(timestamp),
+            node_name: config.name.clone(),
+            platform: current_platform(),
+            agent_version: env!("CARGO_PKG_VERSION").to_string(),
+        };
+        // Open the control stream + exchange Hello/HelloReply under the same bound.
+        // A plaintext node against a TLS hub fails here (garbled handshake), so when
+        // we are not using TLS, add a pointed hint instead of a bare decode/timeout.
+        let tls_hint = "; if the hub uses TLS, re-run with the join code (or --tls)";
+        let (ctrl, reply) = match tokio::time::timeout(CONNECT_TIMEOUT, async {
+            let mut ctrl = mux::open(&opener).await?;
+            write_msg(&mut ctrl, &Greeting::Control(hello)).await?;
+            let reply: HelloReply = read_msg(&mut ctrl).await?;
+            Ok::<_, anyhow::Error>((ctrl, reply))
+        })
+        .await
+        {
+            Ok(Ok(v)) => v,
+            Ok(Err(e)) if connector.is_none() => {
+                return Err(e.context(format!("enrollment handshake failed{tls_hint}")));
+            }
+            Ok(Err(e)) => return Err(e.context("enrollment handshake failed")),
+            Err(_) if connector.is_none() => {
+                anyhow::bail!("hub enrollment handshake timed out{tls_hint}");
+            }
+            Err(_) => anyhow::bail!("hub enrollment handshake timed out"),
+        };
+        Ok(match reply {
+            HelloReply::Welcome { node_id } => {
+                tracing::info!(node = %node_id.0, hub = %config.hub, "enrolled");
+                Greeted::Welcome {
+                    opener,
+                    ctrl,
+                    driver,
+                }
+            }
+            HelloReply::Pending { code } => {
+                self.link.set_state(LinkState::Waiting { code, url: None });
+                Greeted::End(LinkEnd::Waiting)
+            }
+            HelloReply::PendingAt { url, port } => {
+                let code =
+                    crate::identity::approve_code(&self.identity.pubkey(), fingerprint.as_deref());
+                let base = url.or_else(|| {
+                    // The dashboard is on the hub itself, at the address that
+                    // just worked from here.
+                    let host = config.hub.rsplit_once(':')?.0;
+                    port.map(|port| format!("http://{host}:{port}"))
+                });
+                let url = base.map(|base| format!("{base}/#approve={code}"));
+                self.link.set_state(LinkState::Waiting { code, url });
+                Greeted::End(LinkEnd::Waiting)
+            }
+            // The hub's words are all an older one gives us to go by.
+            HelloReply::Reject { reason } if reason.starts_with("protocol version unsupported") => {
+                Greeted::TooNew
+            }
+            HelloReply::Reject { reason }
+                if reason.contains("already in use by another device") =>
+            {
+                Greeted::End(LinkEnd::NameTaken)
+            }
+            HelloReply::Reject { reason } => anyhow::bail!("hub rejected node: {reason}"),
+        })
+    }
+
+    /// Serve an accepted link until it ends.
+    async fn serve(
+        &self,
+        config: &LinkConfig,
+        version: u16,
+        opener: mux::Opener,
+        ctrl: mux::MuxStream,
+        _driver: mux::DriverHandle,
+        mut shutdown_rx: watch::Receiver<bool>,
+    ) -> Result<()> {
+        let modern = version >= warren_proto::CLIENT_MIN_VERSION;
+        let _published = self.link.publish(modern.then(|| opener.clone()));
+        let in_flight = self.in_flight.clone();
+        let policy = config.policy;
+        let (mut rd, mut wr) = split(ctrl);
+        let (ntx, mut nrx) = mpsc::unbounded_channel::<NodeToHub>();
+
+        if modern && !policy.share {
+            let _ = ntx.send(NodeToHub::Prefs { share: false });
+        }
+
+        let writer = tokio::spawn(async move {
+            while let Some(msg) = nrx.recv().await {
+                if write_msg(&mut wr, &msg).await.is_err() {
+                    break;
+                }
+            }
+        });
+
+        // Self-report public egress IP + geo to the hub, best-effort, on connect and
+        // every 5 minutes. Old hubs ignore an unknown message; this hub shows it.
+        let report_tx = ntx.clone();
+        let reporter = tokio::spawn(async move {
+            loop {
+                if let Some((ip, country, city, ms)) = fetch_public_info().await {
+                    let _ = report_tx.send(NodeToHub::Info {
+                        public_ip: Some(ip),
+                        country,
+                        city,
+                    });
+                    let _ = report_tx.send(NodeToHub::Latency { ms });
+                }
+                tokio::time::sleep(Duration::from_secs(300)).await;
+            }
+        });
+
+        let res: Result<()> = (async {
         'read: loop {
             // Already draining: stop taking new dials, let the loop exit cleanly.
             if *shutdown_rx.borrow() {
@@ -669,7 +887,7 @@ async fn connect_once(
                             let guard = mux::InFlightGuard::new(in_flight.clone());
                             tokio::spawn(async move {
                                 let _g = guard;
-                                handle_dial(opener, conn_id, nonce, host, port, ntx2).await;
+                                handle_dial(opener, conn_id, nonce, host, port, policy, ntx2).await;
                             });
                         }
                         HubToNode::UdpOpen { conn_id, nonce } => {
@@ -678,11 +896,11 @@ async fn connect_once(
                             let guard = mux::InFlightGuard::new(in_flight.clone());
                             tokio::spawn(async move {
                                 let _g = guard;
-                                handle_udp(opener, conn_id, nonce, ntx2).await;
+                                handle_udp(opener, conn_id, nonce, policy, ntx2).await;
                             });
                         }
                         HubToNode::HubVersion { version } => {
-                            maybe_self_update(&version, auto_update, r, &update_pending);
+                            maybe_self_update(&version, config, &self.update_pending);
                         }
                     },
                     Ok(Err(e)) => break 'read Err(e.into()),
@@ -693,18 +911,19 @@ async fn connect_once(
     })
     .await;
 
-    // Graceful drain: if we are shutting down, in-flight splices still ride the
-    // yamux driver, so let them finish (up to the budget) BEFORE aborting it.
-    // The read loop already exited, so no new dials are accepted meanwhile.
-    if *shutdown_rx.borrow() {
-        drain_in_flight(&in_flight).await;
-    }
+        // Graceful drain: if we are shutting down, in-flight splices still ride the
+        // yamux driver, so let them finish (up to the budget) BEFORE aborting it.
+        // The read loop already exited, so no new dials are accepted meanwhile.
+        if *shutdown_rx.borrow() {
+            drain_in_flight(&in_flight).await;
+        }
 
-    writer.abort();
-    reporter.abort();
-    // _driver's DriverHandle aborts the yamux driver when it drops here (after
-    // the drain above, so in-flight splices were not cut short on shutdown).
-    res
+        writer.abort();
+        reporter.abort();
+        // _driver's DriverHandle aborts the yamux driver when it drops here (after
+        // the drain above, so in-flight splices were not cut short on shutdown).
+        res
+    }
 }
 
 /// Best-effort lookup of this node's public egress IP + geo via ip-api.com
@@ -713,7 +932,7 @@ async fn connect_once(
 async fn fetch_public_info() -> Option<(String, Option<String>, Option<String>, u32)> {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let start = std::time::Instant::now();
-    let connect = TcpStream::connect("ip-api.com:80");
+    let connect = egress::connect("ip-api.com", 80);
     let mut s = tokio::time::timeout(Duration::from_secs(8), connect)
         .await
         .ok()?
@@ -752,6 +971,7 @@ async fn handle_dial(
     nonce: u64,
     host: String,
     port: u16,
+    policy: Policy,
     ntx: mpsc::UnboundedSender<NodeToHub>,
 ) {
     // Dial the target from this node: this is the residential egress. Bounded:
@@ -760,13 +980,10 @@ async fn handle_dial(
     // SIGTERM drain burn its whole budget on dials nobody is waiting for.
     let dial = tokio::time::timeout(
         Duration::from_secs(10),
-        TcpStream::connect((host.as_str(), port)),
+        egress::connect_for(&host, port, policy),
     );
     let mut target = match dial.await {
-        Ok(Ok(t)) => {
-            let _ = t.set_nodelay(true); // proxied splice: no Nagle stalls
-            t
-        }
+        Ok(Ok(t)) => t,
         Ok(Err(e)) => {
             let _ = ntx.send(NodeToHub::DialFailed {
                 conn_id,
@@ -816,6 +1033,7 @@ async fn handle_udp(
     opener: mux::Opener,
     conn_id: u64,
     nonce: u64,
+    policy: Policy,
     ntx: mpsc::UnboundedSender<NodeToHub>,
 ) {
     let mut stream = match mux::open(&opener).await {
@@ -838,7 +1056,7 @@ async fn handle_udp(
     // Egress sockets: IPv4 always, IPv6 best-effort. Targets are routed to the
     // socket matching their resolved address family, so v6-only destinations
     // (QUIC/DNS over IPv6) work too, not just v4.
-    let udp4 = match UdpSocket::bind((std::net::Ipv4Addr::UNSPECIFIED, 0)).await {
+    let udp4 = match egress::udp(false).await {
         Ok(u) => Arc::new(u),
         Err(e) => {
             let _ = ntx.send(NodeToHub::DialFailed {
@@ -848,10 +1066,7 @@ async fn handle_udp(
             return;
         }
     };
-    let udp6 = UdpSocket::bind((std::net::Ipv6Addr::UNSPECIFIED, 0))
-        .await
-        .ok()
-        .map(Arc::new);
+    let udp6 = egress::udp(true).await.ok().map(Arc::new);
 
     let (mut srd, mut swr) = split(stream);
 
@@ -871,8 +1086,9 @@ async fn handle_udp(
 
     // Client datagrams from the hub -> the target, out the family-matched socket.
     while let Ok(dg) = read_msg::<_, UdpDatagram>(&mut srd).await {
-        if let Ok(mut addrs) = tokio::net::lookup_host((dg.host.as_str(), dg.port)).await {
-            match addrs.next() {
+        if let Ok(addrs) = egress::resolve(&dg.host, dg.port).await {
+            let allowed = addrs.into_iter().find(|a| policy.check(a.ip()).is_ok());
+            match allowed {
                 Some(a @ SocketAddr::V4(_)) => {
                     let _ = udp4.send_to(&dg.data, a).await;
                 }
@@ -1372,11 +1588,11 @@ fn current_platform() -> Platform {
 #[cfg(test)]
 mod tests {
     use super::{
-        backoff_sleep, drain_in_flight, node_run_argv, should_schedule_update, version_gt, RunArgs,
-        DRAIN_BUDGET,
+        drain_in_flight, node_run_argv, should_schedule_update, split_host_port, version_gt,
+        Backoff, RunArgs, DRAIN_BUDGET,
     };
     #[cfg(unix)]
-    use super::{sh_single_quote, unix_update_cmd, Resolved};
+    use super::{sh_single_quote, unix_update_cmd, LinkConfig, Policy};
     use std::sync::atomic::{AtomicU32, Ordering};
     use std::sync::Arc;
     use std::time::Duration;
@@ -1395,13 +1611,17 @@ mod tests {
     }
 
     #[cfg(unix)]
-    fn resolved(tls: bool) -> Resolved {
-        Resolved {
+    fn config(tls: bool) -> LinkConfig {
+        LinkConfig {
             hub: "h:7000".into(),
             token: Some("tok".into()),
             tls,
             fingerprint: tls.then(|| "FP".into()),
             insecure: false,
+            name: "n".into(),
+            policy: Policy::default(),
+            auto_update: true,
+            managed: false,
         }
     }
 
@@ -1411,7 +1631,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn unix_update_cmd_includes_flags_and_auto_update() {
-        let c = unix_update_cmd(&resolved(true));
+        let c = unix_update_cmd(&config(true));
         assert!(c.contains("--hub 'h:7000'"));
         assert!(c.contains("--token 'tok'"));
         assert!(c.contains("--tls --hub-fingerprint 'FP'"));
@@ -1430,10 +1650,22 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn unix_update_cmd_omits_tls_when_off() {
-        let c = unix_update_cmd(&resolved(false));
+        let c = unix_update_cmd(&config(false));
         assert!(!c.contains("--tls"));
         assert!(!c.contains("--hub-fingerprint"));
         assert!(c.contains("--auto-update"));
+    }
+
+    // `warren up` keeps its settings in a file, so nothing secret goes on the
+    // installer's command line.
+    #[cfg(unix)]
+    #[test]
+    fn unix_update_cmd_managed_carries_no_settings() {
+        let mut managed = config(true);
+        managed.managed = true;
+        let c = unix_update_cmd(&managed);
+        assert!(c.ends_with("sh -s -- --upgrade"), "{c}");
+        assert!(!c.contains("tok"));
     }
 
     // Zero in-flight: drain returns at once, no waiting.
@@ -1508,28 +1740,20 @@ mod tests {
     }
 
     #[test]
-    fn backoff_from_zero() {
-        let mut delay_ms = 0;
-        let d = backoff_sleep(&mut delay_ms);
-        assert_eq!(d, Duration::ZERO);
-        assert_eq!(delay_ms, 1000);
+    fn backoff_starts_at_once_then_doubles_to_a_cap() {
+        let mut backoff = Backoff::default();
+        assert_eq!(backoff.next_delay(), Duration::ZERO);
+        for base in [1000, 2000, 4000, 8000, 16000, 30000, 30000] {
+            let ms = backoff.next_delay().as_millis() as u64;
+            assert!((base..=base + base / 4).contains(&ms), "{ms} for {base}");
+        }
     }
 
     #[test]
-    fn backoff_doubles_and_jitters() {
-        let mut delay_ms = 1000;
-        let d = backoff_sleep(&mut delay_ms);
-        let ms = d.as_millis() as u64;
-        assert!((1000..=1250).contains(&ms));
-        assert_eq!(delay_ms, 2000);
-    }
-
-    #[test]
-    fn backoff_caps() {
-        let mut delay_ms = 30000;
-        let d = backoff_sleep(&mut delay_ms);
-        let ms = d.as_millis() as u64;
-        assert!((30000..=37500).contains(&ms));
-        assert_eq!(delay_ms, 30000);
+    fn hub_addresses() {
+        assert_eq!(split_host_port("h:7000").unwrap(), ("h", 7000));
+        assert_eq!(split_host_port("[::1]:7000").unwrap(), ("::1", 7000));
+        assert!(split_host_port("h").is_err());
+        assert!(split_host_port("h:x").is_err());
     }
 }
