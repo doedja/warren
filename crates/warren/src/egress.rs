@@ -89,6 +89,11 @@ impl Policy {
         if self.shields_up && (own || is_local(ip)) {
             return Err("this device doesn't accept connections (shields up)");
         }
+        // Devices are reached through the hub. An exit that dialed one here would
+        // do so as itself, with its own rights.
+        if matches!(ip, IpAddr::V4(ip) if crate::peers::ip_addr(ip).is_some()) {
+            return Err("that is a device's address; connect to it directly");
+        }
         if !self.share && !own {
             return Err("this device doesn't share its internet connection");
         }
@@ -201,6 +206,8 @@ async fn connect_any(addrs: &[SocketAddr]) -> io::Result<TcpStream> {
     for addr in addrs {
         match connect_addr(*addr).await {
             Ok(stream) => return Ok(stream),
+            // "Refused" says more than that there is no IPv6 here.
+            Err(_) if last.kind() == io::ErrorKind::ConnectionRefused => {}
             Err(error) => last = error,
         }
     }
@@ -308,6 +315,9 @@ mod tests {
         for ip in ["1.1.1.1", "127.0.0.1", "192.168.1.1", "::1"] {
             assert!(allowed(true, false, ip), "{ip}");
         }
+        // Except other devices, which the exit would reach as itself.
+        assert!(!allowed(true, false, "198.19.0.2"));
+        assert!(!allowed(true, false, "::ffff:198.19.0.2"));
     }
 
     #[test]

@@ -14,30 +14,39 @@ use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use tokio::time::Duration;
 
-use super::{ct_eq, AdminCtx, ApiError};
+use super::{ct_eq, unix_now, AdminCtx, ApiError};
 
 const COOKIE: &str = "warren_session";
 const MAX_AGE_SECS: u32 = 30 * 24 * 60 * 60;
 
-/// The cookie proves knowledge of the password without containing it, and stops
-/// working when the password changes.
-fn cookie_value(token: &str) -> String {
+/// The cookie proves knowledge of the password without containing it. It stops
+/// working at `until` (Unix seconds), and when the password changes.
+fn cookie_value(token: &str, until: i64) -> String {
+    let password = Sha256::digest(token.as_bytes());
     let mut hash = Sha256::new();
     hash.update(b"warren-session-v1");
-    hash.update(token.as_bytes());
-    hex::encode(hash.finalize())
+    hash.update(until.to_be_bytes());
+    hash.update(password);
+    format!("{until}.{}", hex::encode(hash.finalize()))
+}
+
+fn valid(cookie: &str, token: &str, now: i64) -> bool {
+    let until = cookie.split_once('.').and_then(|(t, _)| t.parse().ok());
+    until.is_some_and(|until| {
+        now < until && ct_eq(cookie.as_bytes(), cookie_value(token, until).as_bytes())
+    })
 }
 
 /// Does this request carry a valid session cookie?
 pub(super) fn signed_in(headers: &HeaderMap, token: &str) -> bool {
-    let want = cookie_value(token);
+    let now = unix_now();
     headers
         .get_all(header::COOKIE)
         .iter()
         .filter_map(|v| v.to_str().ok())
         .flat_map(|v| v.split(';'))
         .filter_map(|pair| pair.trim().split_once('='))
-        .any(|(name, value)| name == COOKIE && ct_eq(value.as_bytes(), want.as_bytes()))
+        .any(|(name, value)| name == COOKIE && valid(value, token, now))
 }
 
 /// The sign-in page, served in place of the dashboard. It has no Basic
@@ -68,7 +77,9 @@ pub(super) async fn sign_in(
     let https = headers
         .get("x-forwarded-proto")
         .is_some_and(|proto| proto.as_bytes().eq_ignore_ascii_case(b"https"));
-    Ok(set_cookie(&cookie_value(&ctx.token), MAX_AGE_SECS, https))
+    let until = unix_now() + i64::from(MAX_AGE_SECS);
+    let cookie = cookie_value(&ctx.token, until);
+    Ok(set_cookie(&cookie, MAX_AGE_SECS, https))
 }
 
 pub(super) async fn sign_out() -> Response {
@@ -80,4 +91,21 @@ fn set_cookie(value: &str, max_age: u32, secure: bool) -> Response {
     let cookie =
         format!("{COOKIE}={value}; Path=/; Max-Age={max_age}; HttpOnly; SameSite=Lax{secure}");
     (StatusCode::NO_CONTENT, [(header::SET_COOKIE, cookie)]).into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_session_ends_with_its_time_or_the_password() {
+        let cookie = cookie_value("secret", 1000);
+        assert!(valid(&cookie, "secret", 999));
+        assert!(!valid(&cookie, "secret", 1000));
+        assert!(!valid(&cookie, "changed", 999));
+        // Moving the time doesn't help.
+        let later = cookie.replacen("1000", "9000", 1);
+        assert!(!valid(&later, "secret", 999));
+        assert!(!valid("", "secret", 0));
+    }
 }

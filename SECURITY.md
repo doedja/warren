@@ -45,7 +45,10 @@ judging severity:
 - **On the device.** The local proxy on `localhost:1080` has no password: any
   program or user on that computer can use it. The control socket is open to root
   and to the user who set warren up.
-- **The proxy.** Client access is a username and password. The admin dashboard
+- **The proxy.** Client access is a username and password. Someone who has them
+  can go anywhere the exits can, which includes the exits' local networks, and any
+  device by its name or address (`NAME.warren`), except those with `--shields-up`.
+  Without proxy users the port is open, and reaches exits only. The admin dashboard
   is behind HTTP Basic auth (the admin token is the password). Put the admin
   port behind TLS (a reverse proxy or tunnel) when it is reachable from outside.
   State-changing admin calls (create/delete tokens, users, keys) also require an

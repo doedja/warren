@@ -15,16 +15,12 @@ use tokio::time::{timeout, Duration};
 use warren_proto::{ClientReply, ClientReq, Exit, NodeId, SELF_HOST};
 
 use super::{
-    upstream_routing_status, ExitDialer, ExitId, ExitSnap, Hub, NodeEntry, Route, UDP_MIN_VERSION,
+    upstream_routing_status, ExitDialer, ExitId, ExitSnap, For, Hub, NodeEntry, Route,
+    UDP_MIN_VERSION,
 };
 use crate::mux::MuxStream;
 use crate::peers::{self, addr_ip, device_ref, DeviceRef, Me, Network, Peer};
 use crate::wire::write_msg;
-
-/// Connections one device may hold through a single exit it asked for. Well
-/// above the pool's per-node cap (a whole computer's traffic goes through one
-/// exit), and below the 512 streams a pre-0.6 node's link can carry.
-const MAX_INFLIGHT_DEVICE: u32 = 400;
 
 /// Give up on the reply to a device after this long, so one that stopped reading
 /// cannot hold a task.
@@ -101,10 +97,7 @@ async fn tcp(
             .map(|exits| (exits, host.as_str())),
     };
     let connected = match target {
-        Ok((exits, host)) => {
-            hub.connect_via(exits, host, port, MAX_INFLIGHT_DEVICE)
-                .await
-        }
+        Ok((exits, host)) => hub.connect_via(exits, host, port, For::Device).await,
         Err(reason) => Err(reason),
     };
     let mut connected = match connected {
@@ -124,7 +117,7 @@ async fn udp(exit: Exit, mut stream: MuxStream, caller: &Caller, hub: &Arc<Hub>)
         _ => exits(hub, &exit, caller).await,
     };
     let opened = match candidates {
-        Ok(exits) => hub.open_udp(&exits, MAX_INFLIGHT_DEVICE).await,
+        Ok(exits) => hub.open_udp(&exits, For::Device).await,
         Err(reason) => Err(reason),
     };
     match opened {
@@ -180,14 +173,7 @@ impl NodeEntry {
             fails: self.fails.clone(),
             last_fail: self.last_fail.clone(),
             host_fails: self.host_fails.clone(),
-            in_flight: self.in_flight.clone(),
-        }
-    }
-
-    fn answers_to(&self, device: &DeviceRef) -> bool {
-        match device {
-            DeviceRef::Label(label) => peers::label(&self.name) == *label,
-            DeviceRef::Addr(addr) => self.addr == Some(*addr),
+            load: self.load.clone(),
         }
     }
 }
@@ -200,15 +186,21 @@ fn named(name: &str) -> DeviceRef {
 /// Look up one device by name or address. The error says why it can't be
 /// reached: offline and unknown are different problems for the person asking.
 pub(super) async fn find_device(hub: &Hub, device: &DeviceRef) -> Result<ExitSnap, String> {
-    if let Some(node) = hub.nodes.lock().await.iter().find(|n| n.answers_to(device)) {
-        return Ok(node.snap());
-    }
     let known = hub.store.list_nodes().unwrap_or_default();
-    let offline = known.iter().find(|n| match device {
+    let meant = known.iter().filter(|n| match device {
         DeviceRef::Label(label) => peers::label(&n.name) == *label,
         DeviceRef::Addr(addr) => n.addr == Some(*addr),
     });
-    Err(match (offline, device) {
+    // Before 0.6 two could join with names that differ too little. The first one
+    // has the name then, also while it is offline.
+    let meant = meant.min_by_key(|n| (n.approved_at, n.addr));
+    if let Some(meant) = meant {
+        let nodes = hub.nodes.lock().await;
+        if let Some(node) = nodes.iter().find(|n| n.pubkey == meant.pubkey) {
+            return Ok(node.snap());
+        }
+    }
+    Err(match (meant, device) {
         (Some(node), _) => format!("{} is offline", node.name),
         (None, DeviceRef::Label(label)) => format!("no device called '{label}'"),
         (None, DeviceRef::Addr(addr)) => format!("no device at {}", addr_ip(*addr)),

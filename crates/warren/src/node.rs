@@ -849,8 +849,9 @@ impl Agent {
         let (mut rd, mut wr) = split(ctrl);
         let (ntx, mut nrx) = mpsc::unbounded_channel::<NodeToHub>();
 
-        if modern && !policy.share {
-            let _ = ntx.send(NodeToHub::Prefs { share: false });
+        if modern {
+            let share = policy.share;
+            let _ = ntx.send(NodeToHub::Prefs { share });
         }
 
         let writer = tokio::spawn(async move {

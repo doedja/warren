@@ -69,11 +69,13 @@ jobs:
           .github/get-wintun.ps1 (Split-Path $test)
           & $test --ignored
       - name: Build
+        if: ${{ !cancelled() }}
         run: cargo build
       - name: Fetch the network driver
-        if: runner.os == 'Windows'
+        if: ${{ !cancelled() && runner.os == 'Windows' }}
         run: .github/get-wintun.ps1 target/debug
       - name: Set up a device the way people do
+        if: ${{ !cancelled() }}
         timeout-minutes: 3
         shell: bash
         run: .github/try-it.sh
