@@ -5,12 +5,16 @@
 
 pub mod admin_ui;
 pub mod conn;
+pub mod dns;
+pub mod egress;
 pub mod hub;
 pub mod identity;
 pub mod joincode;
+pub mod link;
 pub mod logbuf;
 pub mod mux;
 pub mod node;
+pub mod peers;
 pub mod proxy;
 pub mod proxy_cli;
 pub mod socks5;
