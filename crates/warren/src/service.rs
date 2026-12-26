@@ -244,7 +244,9 @@ pub fn uninstall() -> Result<()> {
     crate::tray::remove();
     let mut binaries: Vec<PathBuf> = std::env::current_exe().into_iter().collect();
     if cfg!(windows) {
-        binaries.push(service_binary().with_file_name("warren-tray.exe"));
+        let copy = service_binary().with_file_name("warren-tray.exe");
+        // One that was running when it was replaced.
+        binaries.extend([copy.with_extension("old"), copy]);
     }
     if remove_device_service() && !binaries.contains(&service_binary()) {
         binaries.push(service_binary());
@@ -565,7 +567,7 @@ fn load_launchd(domain: &str, label: &str, plist_path: &str) -> Result<()> {
     run_cmd("launchctl", &["load", "-w", plist_path])
 }
 
-/// A macOS user: uid, gid, and home directory.
+/// A user of this computer: uid, gid, and home directory.
 struct LoginUser {
     uid: u32,
     #[cfg_attr(not(unix), allow(dead_code))]
@@ -573,7 +575,7 @@ struct LoginUser {
     home: String,
 }
 
-/// The person using this Mac, even when running as root: SUDO_USER (sudo), then
+/// The person using this computer, even when running as root: SUDO_USER (sudo), then
 /// the owner of the screen (plain root), then the current user. Root's own GUI
 /// domain (gui/0) does not work, so agents must target the human's.
 fn login_user() -> Option<LoginUser> {
@@ -593,18 +595,37 @@ fn login_user() -> Option<LoginUser> {
     })
 }
 
-/// The home of the user who ran this with sudo, if one did.
-pub(crate) fn home_behind_sudo() -> Option<PathBuf> {
-    if !is_admin() || cfg!(windows) {
-        return None;
+/// Run this program as the person behind sudo, who has rights over their own
+/// files and programs only. What is in their home could be meant to mislead root.
+#[cfg(unix)]
+pub(crate) fn as_user_behind_sudo(args: &[&str]) {
+    use std::os::unix::process::CommandExt;
+    use std::time::{Duration, Instant};
+    if !is_admin() || (!cfg!(target_os = "macos") && std::env::var_os("SUDO_USER").is_none()) {
+        return;
     }
-    if cfg!(target_os = "macos") {
-        return login_user().map(|user| user.home.into());
+    let user = login_user().filter(|user| user.uid != 0);
+    let (Some(user), Ok(program)) = (user, std::env::current_exe()) else {
+        return;
+    };
+    let child = Command::new(program)
+        .args(args)
+        .env("HOME", user.home)
+        .current_dir("/")
+        .uid(user.uid)
+        .gid(user.gid)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn();
+    let Ok(mut child) = child else { return };
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while matches!(child.try_wait(), Ok(None)) {
+        if Instant::now() > deadline {
+            let _ = child.kill();
+        }
+        std::thread::sleep(Duration::from_millis(50));
     }
-    let user = std::env::var("SUDO_USER").ok()?;
-    // name:password:uid:gid:about:home:shell
-    let entry = output("getent", &["passwd", &user])?;
-    entry.split(':').nth(5).map(PathBuf::from)
 }
 
 /// The GUI/console session owner, or None when it is root/loginwindow (no human
@@ -616,6 +637,12 @@ fn console_user() -> Option<String> {
 
 /// Look up a macOS user's home dir (dscl), falling back to the /Users convention.
 fn home_for_user(user: &str) -> String {
+    if cfg!(target_os = "linux") {
+        // name:password:uid:gid:about:home:shell
+        let entry = output("getent", &["passwd", user]);
+        let home = entry.and_then(|entry| entry.split(':').nth(5).map(Into::into));
+        return home.unwrap_or_else(|| format!("/home/{user}"));
+    }
     output(
         "dscl",
         &[".", "-read", &format!("/Users/{user}"), "NFSHomeDirectory"],

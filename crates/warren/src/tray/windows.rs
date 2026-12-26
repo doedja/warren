@@ -4,7 +4,7 @@
 use std::cell::RefCell;
 use std::mem::{size_of, zeroed};
 use std::ptr::{null, null_mut};
-use std::sync::atomic::{AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicIsize, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result};
@@ -37,7 +37,11 @@ const CLASS: windows_sys::core::PCWSTR = w!("warren-tray");
 const ICON: u32 = WM_APP;
 /// The view changed, or there is something to tell.
 const REFRESH: u32 = WM_APP + 1;
+/// Take everything of this user's away, and end.
+const RETIRE: u32 = WM_APP + 2;
 
+/// Explorer started, again perhaps, and has no icons yet. Windows picks the number.
+static TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
 /// The hidden window, for the other threads to send messages to.
 static WINDOW: AtomicIsize = AtomicIsize::new(0);
 /// What to tell the user, on the way to the window's thread.
@@ -45,8 +49,6 @@ static TOLD: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
 struct State {
     shared: Arc<Shared>,
-    /// Explorer started, again perhaps, and has no icons yet.
-    taskbar_created: u32,
     icon: HICON,
     drawn: Option<(Look, i32)>,
     /// What the items of the menu do, by their number less one.
@@ -96,12 +98,13 @@ pub async fn run(shared: Arc<Shared>) -> Result<()> {
         RegisterClassW(&class);
         let state = State {
             shared: shared.clone(),
-            taskbar_created: RegisterWindowMessageW(w!("TaskbarCreated")),
             icon: null_mut(),
             drawn: None,
             actions: Vec::new(),
         };
         STATE.set(Some(state));
+        let created = RegisterWindowMessageW(w!("TaskbarCreated"));
+        TASKBAR_CREATED.store(created, Ordering::Relaxed);
         // Not a message-only window: those aren't told of a new taskbar.
         CreateWindowExW(
             0,
@@ -192,17 +195,21 @@ unsafe extern "system" fn on_message(
             show_icon(window);
             0
         }
+        RETIRE => {
+            let shared = STATE.with_borrow(|state| Some(state.as_ref()?.shared.clone()));
+            if let Some(shared) = shared {
+                shared.app.remove();
+            }
+            DestroyWindow(window);
+            0
+        }
         WM_DESTROY => {
             Shell_NotifyIconW(NIM_DELETE, &about(window));
             PostQuitMessage(0);
             0
         }
         _ => {
-            let taskbar = STATE.with_borrow(|state| {
-                let state = state.as_ref();
-                state.is_some_and(|state| message == state.taskbar_created)
-            });
-            if taskbar {
+            if message == TASKBAR_CREATED.load(Ordering::Relaxed) {
                 show_icon(window);
             }
             DefWindowProcW(window, message, wparam, lparam)
@@ -220,10 +227,12 @@ fn about(window: HWND) -> NOTIFYICONDATAW {
     about
 }
 
-/// Show the latest, and what there is to tell.
+/// Show the latest, and what there is to tell. The taskbar is another program:
+/// while it is told, this thread may get other messages, so nothing is borrowed
+/// or locked then.
 unsafe fn show_icon(window: HWND) {
-    STATE.with_borrow_mut(|state| {
-        let Some(state) = state else { return };
+    let latest = STATE.with_borrow_mut(|state| {
+        let state = state.as_mut()?;
         let view = state.shared.view();
         let size = GetSystemMetricsForDpi(SM_CXSMICON, GetDpiForWindow(window).max(96));
         let mut old = null_mut();
@@ -231,25 +240,30 @@ unsafe fn show_icon(window: HWND) {
             old = std::mem::replace(&mut state.icon, make_icon(view.look(), size));
             state.drawn = Some((view.look(), size));
         }
-        let mut about = about(window);
-        about.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP | NIF_SHOWTIP;
-        about.uCallbackMessage = ICON;
-        about.hIcon = state.icon;
-        put(&mut about.szTip, &format!("warren: {}", view.title()));
-        if Shell_NotifyIconW(NIM_MODIFY, &about) == 0 && Shell_NotifyIconW(NIM_ADD, &about) != 0 {
-            about.Anonymous.uVersion = NOTIFYICON_VERSION_4;
-            Shell_NotifyIconW(NIM_SETVERSION, &about);
-        }
-        if !old.is_null() {
-            DestroyIcon(old);
-        }
+        Some((state.icon, old, view.title()))
     });
-    for text in std::mem::take(&mut *TOLD.lock().unwrap()) {
-        let mut about = about(window);
-        about.uFlags = NIF_INFO;
-        put(&mut about.szInfoTitle, "warren");
-        put(&mut about.szInfo, &text);
-        Shell_NotifyIconW(NIM_MODIFY, &about);
+    let Some((icon, old, title)) = latest else {
+        return;
+    };
+    let mut now = about(window);
+    now.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP | NIF_SHOWTIP;
+    now.uCallbackMessage = ICON;
+    now.hIcon = icon;
+    put(&mut now.szTip, &format!("warren: {title}"));
+    if Shell_NotifyIconW(NIM_MODIFY, &now) == 0 && Shell_NotifyIconW(NIM_ADD, &now) != 0 {
+        now.Anonymous.uVersion = NOTIFYICON_VERSION_4;
+        Shell_NotifyIconW(NIM_SETVERSION, &now);
+    }
+    if !old.is_null() {
+        DestroyIcon(old);
+    }
+    let told = std::mem::take(&mut *TOLD.lock().unwrap());
+    for text in told {
+        let mut now = about(window);
+        now.uFlags = NIF_INFO;
+        put(&mut now.szInfoTitle, "warren");
+        put(&mut now.szInfo, &text);
+        Shell_NotifyIconW(NIM_MODIFY, &now);
     }
 }
 
@@ -345,13 +359,19 @@ pub fn quit(_: &Shared) {
     post(WM_CLOSE);
 }
 
-/// Ask the one that runs to end, which takes its icon along.
-pub fn close() {
+/// Is there an icon on this screen, whoever runs it?
+pub fn shown() -> bool {
+    // SAFETY: only looks for a window by its class.
+    unsafe { !FindWindowW(CLASS, null()).is_null() }
+}
+
+/// Ask that one to end, and to remove what it made for the user it runs as.
+pub fn retire() {
     // SAFETY: finds a window by its class, and only sends it a message.
     unsafe {
         let window = FindWindowW(CLASS, null());
         if !window.is_null() {
-            PostMessageW(window, WM_CLOSE, 0, 0);
+            PostMessageW(window, RETIRE, 0, 0);
         }
     }
 }

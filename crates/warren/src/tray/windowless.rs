@@ -29,14 +29,15 @@ fn windowless(mut program: Vec<u8>) -> Option<Vec<u8>> {
 fn make(program: &Path, copy: &Path) -> Result<()> {
     let bytes = std::fs::read(program).with_context(|| format!("read {}", program.display()))?;
     let bytes = windowless(bytes).context("not the kind of program it should be")?;
+    // It may have been running still when it was replaced.
+    let old = copy.with_extension("old");
+    let _ = std::fs::remove_file(&old);
     if std::fs::read(copy).is_ok_and(|now| now == bytes) {
         return Ok(());
     }
     let new = copy.with_extension("new");
-    let old = copy.with_extension("old");
     std::fs::write(&new, bytes).with_context(|| format!("write {}", new.display()))?;
     // One that runs can't be replaced, but it can be moved out of the way.
-    let _ = std::fs::remove_file(&old);
     let _ = std::fs::rename(copy, &old);
     std::fs::rename(&new, copy).with_context(|| format!("write {}", copy.display()))?;
     let _ = std::fs::remove_file(&old);
@@ -52,14 +53,13 @@ pub fn refresh() -> Result<()> {
 
 /// The service's copy, else one of this user's own.
 #[cfg_attr(not(windows), allow(dead_code))]
-pub fn find() -> Result<PathBuf> {
+pub fn find(own_dir: &Path) -> Result<PathBuf> {
     let shared = crate::service::service_binary().with_file_name("warren-tray.exe");
     if shared.exists() {
         return Ok(shared);
     }
-    let paths = crate::settings::Paths::user();
-    paths.create()?;
-    let own = paths.dir.join("warren-tray.exe");
+    std::fs::create_dir_all(own_dir)?;
+    let own = own_dir.join("warren-tray.exe");
     make(&std::env::current_exe()?, &own)?;
     Ok(own)
 }

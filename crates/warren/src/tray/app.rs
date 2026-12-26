@@ -16,25 +16,48 @@ const ICON: &[u8] = include_bytes!("icon.png");
 
 pub struct App {
     home: PathBuf,
+    /// Do the environment's directories belong to this home?
+    ours: bool,
 }
 
 impl App {
     /// The app of the user running this.
     pub fn here() -> App {
-        let home = std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE"));
-        App::of(home.unwrap_or_else(|_| ".".into()))
+        // Some terminals on Windows set HOME, to something else even.
+        let home = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
+        let home = std::env::var(home).unwrap_or_else(|_| ".".into()).into();
+        App { home, ours: true }
     }
 
-    /// The app of whoever's home this is.
-    pub fn of(home: impl Into<PathBuf>) -> App {
-        App { home: home.into() }
+    #[cfg(test)]
+    fn of(home: impl Into<PathBuf>) -> App {
+        let (home, ours) = (home.into(), false);
+        App { home, ours }
     }
 
-    /// A directory the environment may have moved within this home.
+    /// Is this root with the home of the person behind sudo? What it made there
+    /// would be root's, and in that person's way.
+    pub fn is_someone_elses(&self) -> bool {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let owner = fs::metadata(&self.home).map(|home| home.uid());
+            crate::service::is_admin() && owner.is_ok_and(|owner| owner != 0)
+        }
+        #[cfg(not(unix))]
+        false
+    }
+
+    /// A directory that the environment may have moved.
     fn dir(&self, variable: &str, usual: &str) -> PathBuf {
-        let moved = std::env::var(variable).map(PathBuf::from);
-        let moved = moved.ok().filter(|dir| dir.starts_with(&self.home));
+        let moved = std::env::var_os(variable).map(PathBuf::from);
+        let moved = moved.filter(|dir| self.ours && dir.is_absolute());
         moved.unwrap_or_else(|| self.home.join(usual))
+    }
+
+    /// Where it keeps what is only its own.
+    pub fn own_dir(&self) -> PathBuf {
+        self.home.join(".warren")
     }
 
     /// What people open: in the launcher, Applications, or the Start menu.
@@ -70,7 +93,7 @@ impl App {
         if cfg!(target_os = "macos") {
             self.entry().join("Contents/Resources/warren.icns")
         } else if cfg!(windows) {
-            self.home.join(r".warren\warren.ico")
+            self.own_dir().join("warren.ico")
         } else {
             let data = self.dir("XDG_DATA_HOME", ".local/share");
             data.join("icons/hicolor/256x256/apps/warren.png")
@@ -78,7 +101,7 @@ impl App {
     }
 
     fn lock(&self) -> PathBuf {
-        self.home.join(".warren/tray.lock")
+        self.own_dir().join("tray.lock")
     }
 
     pub fn installed(&self) -> bool {
@@ -133,17 +156,22 @@ impl App {
             self.entry(),
             self.icon(),
             self.lock(),
-            self.lock().with_file_name("warren-tray.exe"),
+            self.own_dir().join("warren-tray.exe"),
+            self.own_dir().join("warren-tray.old"),
         ] {
             let _ = fs::remove_file(file);
         }
         // Only when it is empty; harmless otherwise.
-        let _ = fs::remove_dir(self.home.join(".warren"));
+        let _ = fs::remove_dir(self.own_dir());
     }
 
     /// Be the one that runs, for as long as the file is held. None if another is.
     pub fn only_one(&self) -> Result<Option<File>> {
-        Paths::user().create()?;
+        let paths = Paths {
+            dir: self.own_dir(),
+            ..Paths::user()
+        };
+        paths.create()?;
         let path = self.lock();
         let mut options = File::options();
         let options = options.create(true).truncate(false).read(true).write(true);
@@ -159,6 +187,12 @@ impl App {
     }
 
     pub fn running(&self) -> bool {
+        // From an elevated terminal it may be another user's, whose lock this
+        // isn't.
+        #[cfg(windows)]
+        if super::system::shown() {
+            return true;
+        }
         File::open(self.lock()).is_ok_and(|file| file.try_lock().is_err())
     }
 
@@ -204,14 +238,16 @@ impl App {
         Ok(())
     }
 
-    /// Stop the one that runs, and wait until it has.
+    /// Stop the one that runs, and wait until it has. To be followed by `remove`.
     pub fn stop(&self) {
         #[cfg(windows)]
-        super::system::close();
+        super::system::retire();
         #[cfg(unix)]
         if self.running() {
             let pid = fs::read_to_string(self.lock()).ok();
-            if let Some(pid) = pid.and_then(|pid| pid.trim().parse::<i32>().ok()) {
+            let pid = pid.and_then(|pid| pid.trim().parse::<i32>().ok());
+            // The numbers up to 1 mean more than one process, or init.
+            if let Some(pid) = pid.filter(|pid| *pid > 1) {
                 // SAFETY: only sends a signal, to the process holding the lock.
                 unsafe { libc::kill(pid, libc::SIGTERM) };
             }
@@ -232,7 +268,7 @@ const RUN: [&str; 2] = ["tray", "--run"];
 /// The program behind the running app, which an update replaces and an
 /// uninstall deletes.
 pub struct Program {
-    path: PathBuf,
+    pub path: PathBuf,
     made: Option<SystemTime>,
 }
 

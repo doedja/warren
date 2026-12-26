@@ -22,7 +22,7 @@ mod system;
 #[cfg(any(windows, test))]
 mod windowless;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -59,6 +59,10 @@ pub async fn command(args: TrayArgs) -> Result<()> {
         return run().await;
     }
     let app = App::here();
+    anyhow::ensure!(
+        !app.is_someone_elses(),
+        "the icon belongs to whoever uses this computer: run this without sudo"
+    );
     if args.off {
         app.stop();
         app.remove();
@@ -66,6 +70,14 @@ pub async fn command(args: TrayArgs) -> Result<()> {
         return Ok(());
     }
     system::check().await?;
+    if let Some(service) = Client::connect().await.ok().flatten() {
+        let (ours, theirs) = (env!("CARGO_PKG_VERSION"), service.status().await?.version);
+        anyhow::ensure!(
+            ours == theirs,
+            "this is warren {ours}, but {theirs} is running; `warren up` or `warren update` \
+             makes them the same"
+        );
+    }
     show(&app)?;
     println!("warren is {WHERE}. `warren tray --off` removes it.");
     Ok(())
@@ -73,21 +85,45 @@ pub async fn command(args: TrayArgs) -> Result<()> {
 
 /// Put it on the screen, and make it come back at login the first time.
 fn show(app: &App) -> Result<()> {
-    let program = program()?;
-    let new = !app.installed();
-    app.install(&program)?;
-    if new {
-        app.set_at_login(true)?;
+    let program = program(app)?;
+    // An administrator may not be the one who uses this computer. The icon runs
+    // as that one, and then does the rest itself.
+    if !(cfg!(windows) && crate::service::is_admin()) {
+        install(app, &program)?;
     }
     app.start(&program)
 }
 
+fn install(app: &App, program: &Path) -> Result<()> {
+    let at_login = !app.installed() || app.at_login();
+    app.install(program)?;
+    if at_login {
+        app.set_at_login(true)?;
+    }
+    Ok(())
+}
+
 /// The program to run for it, which on Windows is one without a console window.
-fn program() -> Result<PathBuf> {
+fn program(_app: &App) -> Result<PathBuf> {
     #[cfg(windows)]
-    return windowless::find();
+    return windowless::find(&_app.own_dir());
     #[cfg(not(windows))]
-    Ok(std::env::current_exe()?)
+    {
+        // The installed one, which updates replace. This one may be a download
+        // that is deleted tomorrow.
+        let installed = crate::service::service_binary();
+        let version = std::process::Command::new(&installed)
+            .arg("--version")
+            .output();
+        let same = version.is_ok_and(|version| {
+            let ours = concat!("warren ", env!("CARGO_PKG_VERSION"));
+            String::from_utf8_lossy(&version.stdout).trim() == ours
+        });
+        match same {
+            true => Ok(installed),
+            false => Ok(std::env::current_exe()?),
+        }
+    }
 }
 
 /// After joining a network: show the icon if there is a screen to show it on.
@@ -109,9 +145,10 @@ pub async fn offer() {
 /// Before warren is removed from this device: the icon too, of this user and of
 /// the one behind sudo.
 pub fn remove() {
-    let mut apps = vec![App::here()];
-    apps.extend(crate::service::home_behind_sudo().map(App::of));
-    for app in apps {
+    #[cfg(unix)]
+    crate::service::as_user_behind_sudo(&["tray", "--off"]);
+    let app = App::here();
+    if !app.is_someone_elses() {
         app.stop();
         app.remove();
     }
@@ -154,6 +191,14 @@ pub async fn run() -> Result<()> {
         quit: Notify::new(),
         runtime: tokio::runtime::Handle::current(),
     });
+    if cfg!(windows) && !shared.app.installed() {
+        let (shared, program) = (shared.clone(), program.path.clone());
+        tokio::task::spawn_blocking(move || {
+            if let Err(error) = install(&shared.app, &program) {
+                tracing::warn!("not among the programs: {error:#}");
+            }
+        });
+    }
     tokio::spawn(follow(shared.clone(), program));
     system::run(shared).await
 }

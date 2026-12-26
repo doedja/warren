@@ -96,9 +96,10 @@ dashboard. It is filled while connected, has a dot while an exit is in use, and 
 only an outline while disconnected.
 
 It is part of the same program and starts at login. `warren up HUB` turns it on
-where there is a desktop, except over ssh or with `--no-tray`; elsewhere, or for
-another user of the computer, run `warren tray`. Quitting it, or removing it with
-`warren tray --off`, leaves the device connected.
+where there is a desktop, except over ssh or with `--no-tray`; run `warren tray` to
+show it later. Quitting it, or removing it with `warren tray --off`, leaves the
+device connected. On Linux and macOS it works for one user of the computer, the one
+who last ran `warren up`.
 
 GNOME shows such icons only with an extension, which Ubuntu includes:
 [AppIndicator](https://extensions.gnome.org/extension/615/appindicator-support/).
