@@ -122,6 +122,16 @@ pub async fn check() -> Result<()> {
 }
 
 pub async fn run(shared: Arc<Shared>) -> Result<()> {
+    // Panels ask for several parts of the menu at once and count on answers in
+    // the same order: GTK's otherwise shows some submenus empty. So all of this
+    // is on one thread, whose tasks take turns.
+    let one_thread = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    tokio::task::spawn_blocking(move || one_thread.block_on(show(shared))).await?
+}
+
+async fn show(shared: Arc<Shared>) -> Result<()> {
     let mut view = shared.view.subscribe();
     // At login, this may be earlier than the panel.
     let icon = Rabbit(shared.clone()).assume_sni_available(true);
