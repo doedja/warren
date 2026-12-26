@@ -337,25 +337,48 @@ async fn the_interface_carries_every_program() {
 #[ignore = "needs an administrator"]
 fn a_directory_someone_else_made_is_not_trusted() {
     let dir = std::env::temp_dir().join(format!("warren-planted-{}", std::process::id()));
-    let icacls = |args: &[&str]| {
-        let mut icacls = std::process::Command::new("icacls");
-        let done = icacls.arg(&dir).args(args).output().unwrap();
+    let (file, other) = (dir.join("device.json"), dir.with_extension("other"));
+    let run = |program: &str, args: &[&str]| {
+        let done = std::process::Command::new(program)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(done.status.success(), "{program} {args:?}: {done:?}");
         String::from_utf8_lossy(&done.stdout).into_owned()
     };
-    std::fs::create_dir_all(&dir).unwrap();
-    let planted = dir.join("device.json");
-    std::fs::write(&planted, "{}").unwrap();
-    icacls(&["/grant", "*S-1-1-0:(OI)(CI)F"]);
-    icacls(&["/setowner", "*S-1-5-32-545"]);
-    warren::service::protect(&dir).unwrap();
-    assert!(!planted.exists());
-    let rights = icacls(&[]);
-    assert!(!rights.contains("Everyone"), "{rights}");
-    assert_eq!(rights.matches("(F)").count(), 2, "{rights}");
+    let at = dir.to_str().unwrap();
+    let only_admins = |path: &std::path::Path| {
+        let rights = run("icacls", &[path.to_str().unwrap()]);
+        assert!(rights.contains("SYSTEM"), "{rights}");
+        assert_eq!(rights.matches("(F)").count(), 2, "{rights}");
+        assert_eq!(rights.matches(":(").count(), 2, "{rights}");
+    };
 
-    // Ours by now, so it stays.
-    std::fs::write(&planted, "{}").unwrap();
+    std::fs::create_dir(&dir).unwrap();
+    std::fs::write(&file, "{}").unwrap();
+    run("icacls", &[at, "/grant", "*S-1-1-0:(OI)(CI)F"]);
+    run("icacls", &[at, "/setowner", "*S-1-5-32-545"]);
     warren::service::protect(&dir).unwrap();
-    assert!(planted.exists());
+    assert!(!file.exists());
+    only_admins(&dir);
+
+    // It is ours by now, so it stays, and is closed again if need be.
+    std::fs::write(&file, "{}").unwrap();
+    run("icacls", &[at, "/grant", "*S-1-1-0:(OI)(CI)F"]);
+    warren::service::protect(&dir).unwrap();
+    only_admins(&dir);
+    only_admins(&file);
     std::fs::remove_dir_all(&dir).unwrap();
+
+    // One that leads elsewhere isn't followed.
+    std::fs::create_dir(&other).unwrap();
+    std::fs::write(other.join("kept"), "").unwrap();
+    let elsewhere = other.to_str().unwrap();
+    run("cmd", &["/C", "mklink", "/J", at, elsewhere]);
+    warren::service::protect(&dir).unwrap();
+    std::fs::write(&file, "{}").unwrap();
+    assert!(other.join("kept").exists() && !other.join("device.json").exists());
+    only_admins(&dir);
+    std::fs::remove_dir_all(&dir).unwrap();
+    std::fs::remove_dir_all(&other).unwrap();
 }

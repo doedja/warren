@@ -63,8 +63,8 @@ pub fn operator() -> Option<String> {
 pub fn install_device(operator: Option<String>) -> Result<()> {
     // Before it starts: it wouldn't take orders from a user it doesn't know.
     let paths = Paths::system();
-    paths.create()?;
     protect(&paths.dir)?;
+    paths.create()?;
     let mut settings = Settings::load(&paths.settings())?;
     if operator.is_some() {
         settings.operator = operator;
@@ -171,73 +171,14 @@ fn settle_binary() -> Result<PathBuf> {
     Ok(home)
 }
 
-/// Close a directory to everyone but administrators. On Unix its mode already
-/// does that.
-#[cfg(unix)]
-pub fn protect(_: &Path) -> Result<()> {
-    Ok(())
-}
-
-/// Close a directory to everyone but administrators. Anyone may create one in
-/// C:\ProgramData, and would keep a say in it and what is inside, so one that
-/// isn't an administrator's is replaced.
-#[cfg(not(unix))]
+/// Make sure the service's directory exists and is closed to everyone but
+/// administrators. (Elsewhere, [`Paths::create`] does.)
 pub fn protect(dir: &Path) -> Result<()> {
-    if !owned_by_admins(dir).with_context(|| format!("see who owns {}", dir.display()))? {
-        tracing::warn!(dir = %dir.display(), "someone else made this directory; starting afresh");
-        std::fs::remove_dir_all(dir).with_context(|| format!("replace {}", dir.display()))?;
-        std::fs::create_dir_all(dir)?;
-        let path = dir.to_string_lossy();
-        run_cmd_quiet("icacls", &[&*path, "/setowner", "*S-1-5-32-544"]);
-    }
-    let dir = dir.to_string_lossy();
-    // By id, since the names are translated: SYSTEM and Administrators.
-    let (system, admins) = ("*S-1-5-18:(OI)(CI)F", "*S-1-5-32-544:(OI)(CI)F");
-    let grant = ["/inheritance:r", "/grant:r", system, "/grant:r", admins];
-    if !run_cmd_quiet("icacls", &[&[&*dir][..], &grant].concat()) {
-        anyhow::bail!("could not close {dir} to other users");
-    }
+    #[cfg(windows)]
+    crate::closed_dir::make(dir)
+        .with_context(|| format!("set up {} for administrators only", dir.display()))?;
+    let _ = dir;
     Ok(())
-}
-
-#[cfg(windows)]
-fn owned_by_admins(path: &Path) -> std::io::Result<bool> {
-    use std::os::windows::ffi::OsStrExt;
-    use windows_sys::Win32::Foundation::LocalFree;
-    use windows_sys::Win32::Security::Authorization::{GetNamedSecurityInfoW, SE_FILE_OBJECT};
-    use windows_sys::Win32::Security::{
-        IsWellKnownSid, WinBuiltinAdministratorsSid, WinLocalSystemSid, OWNER_SECURITY_INFORMATION,
-    };
-    let path: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
-    let mut owner = std::ptr::null_mut();
-    let mut descriptor = std::ptr::null_mut();
-    // SAFETY: a terminated wide string and two places to write pointers to. The
-    // owner points into the descriptor, which is freed after its last use.
-    unsafe {
-        let error = GetNamedSecurityInfoW(
-            path.as_ptr(),
-            SE_FILE_OBJECT,
-            OWNER_SECURITY_INFORMATION,
-            &mut owner,
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-            &mut descriptor,
-        );
-        if error != 0 {
-            return Err(std::io::Error::from_raw_os_error(error as i32));
-        }
-        let ours = [WinBuiltinAdministratorsSid, WinLocalSystemSid]
-            .iter()
-            .any(|kind| IsWellKnownSid(owner, *kind) != 0);
-        LocalFree(descriptor);
-        Ok(ours)
-    }
-}
-
-#[cfg(not(any(unix, windows)))]
-fn owned_by_admins(_: &Path) -> std::io::Result<bool> {
-    Ok(true)
 }
 
 /// Let one more user read a file in a protected directory (Windows).
