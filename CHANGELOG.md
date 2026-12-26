@@ -5,6 +5,22 @@ workflow publishes each version's section here as its GitHub release notes.
 
 [Keep a Changelog]: https://keepachangelog.com/en/1.1.0/
 
+## [0.7.0] - 2026-12-26
+
+### Added
+
+- **A menu on the desktop**, on Linux, macOS and Windows: a rabbit in the menu bar
+  or system tray to connect and disconnect, choose an exit, copy a device's
+  address, decide what this computer offers, and open the dashboard. It follows
+  what happens as it happens, says so when internet is paused because an exit
+  can't be reached, and offers to stop using it.
+- `warren up HUB` turns it on where there is a desktop (`--no-tray` doesn't).
+  `warren tray` shows it at any time, and `warren tray --off` removes it. It is part
+  of the same program, starts at login, and goes when warren is uninstalled.
+
+On GNOME, it needs the AppIndicator extension, which Ubuntu includes. It works
+with older hubs too, except for opening the dashboard, which needs a 0.7 hub.
+
 ## [0.6.1] - 2026-12-26
 
 ### Fixed

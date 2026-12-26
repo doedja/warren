@@ -11,7 +11,7 @@ Add-Type -Namespace Native -Name User32 -MemberDefinition @'
 [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern IntPtr FindWindowW(string kind, string title);
 [DllImport("user32.dll")] public static extern bool PostMessageW(IntPtr window, uint message, IntPtr w, IntPtr l);
 '@
-$window = [Native.User32]::FindWindowW('warren-tray', $null)
+$window = [Native.User32]::FindWindowW('warren-tray', 'warren')
 if ($window -eq [IntPtr]::Zero) { throw 'warren has no icon here' }
 
 # What the taskbar says after a right click on the icon, near the screen's corner.

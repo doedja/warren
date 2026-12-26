@@ -196,6 +196,11 @@ impl App {
         command
             .spawn()
             .with_context(|| format!("start {}", program.display()))?;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !self.running() {
+            anyhow::ensure!(Instant::now() < deadline, "the icon didn't start");
+            std::thread::sleep(Duration::from_millis(20));
+        }
         Ok(())
     }
 
