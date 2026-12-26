@@ -1489,6 +1489,7 @@ async fn detect_public_ip() -> Option<String> {
 
 /// Where the installer lives. Also what the dashboard and the device commands use.
 pub const INSTALL_SH: &str = "https://raw.githubusercontent.com/doedja/warren/main/install.sh";
+pub const INSTALL_PS1: &str = "https://raw.githubusercontent.com/doedja/warren/main/install.ps1";
 
 /// What the hub prints when it starts, and again for `warren hub --info`.
 struct Banner<'a> {
@@ -3165,6 +3166,11 @@ async fn geo_lookup_real(ip: &str) -> Option<(Option<String>, Option<String>)> {
     Some((country, city))
 }
 
+/// The certificate fingerprint of the hub that keeps its database at `db`.
+pub fn stored_fingerprint(db: &str) -> Option<String> {
+    tls::load_fingerprint_from_dir(&db_parent_dir(db)).ok()
+}
+
 pub async fn enroll(args: EnrollArgs) -> Result<()> {
     let token = gen_token();
     let (store, db) = open_db(args.db)?;
@@ -3172,7 +3178,7 @@ pub async fn enroll(args: EnrollArgs) -> Result<()> {
     // With what the hub recorded when it last started, the new token becomes a
     // command to paste rather than a value to assemble one from.
     let addr = store.get_setting("public_node_addr")?;
-    let fingerprint = tls::load_fingerprint_from_dir(&db_parent_dir(&db)).ok();
+    let fingerprint = stored_fingerprint(&db);
     match addr {
         Some(addr) => {
             let tls = fingerprint.is_some();

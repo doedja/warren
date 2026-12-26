@@ -9,7 +9,7 @@
 //! With `--tls` the node link is TLS; the hub cert is pinned by
 //! `--hub-fingerprint` (or accepted blindly with `--insecure`, dev only).
 
-use std::net::SocketAddr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -33,6 +33,8 @@ use crate::egress::{self, Policy};
 use crate::identity::Identity;
 use crate::link::{Link, LinkState};
 use crate::mux;
+#[cfg(windows)]
+use crate::service::ps_single_quote;
 use crate::tls;
 use crate::wire::{read_msg, write_msg};
 
@@ -114,7 +116,7 @@ pub async fn run(args: NodeArgs) -> Result<()> {
     match args.action {
         NodeAction::Run(r) => run_agent(r).await,
         NodeAction::Install(r) => install_service(r).await,
-        NodeAction::Uninstall => uninstall_service().await,
+        NodeAction::Uninstall => crate::service::uninstall(),
     }
 }
 
@@ -435,7 +437,7 @@ fn ps_reinstall(ps_url: &str, r: &LinkConfig) -> String {
 /// binary unlocks.
 #[cfg(windows)]
 fn self_update_now(r: &LinkConfig) -> bool {
-    let ps_url = "https://raw.githubusercontent.com/doedja/warren/main/install.ps1";
+    let ps_url = crate::hub::INSTALL_PS1;
     let inv = if r.managed {
         format!(
             "& ([scriptblock]::Create((irm {} -UseBasicParsing))) -Upgrade",
@@ -1055,8 +1057,9 @@ async fn handle_udp(
     }
     // Egress sockets: IPv4 always, IPv6 best-effort. Targets are routed to the
     // socket matching their resolved address family, so v6-only destinations
-    // (QUIC/DNS over IPv6) work too, not just v4.
-    let udp4 = match egress::udp(false).await {
+    // (QUIC/DNS over IPv6) work too, not just v4. And one for this device's own
+    // services, which the others may not be able to reach.
+    let udp4 = match egress::udp(Ipv4Addr::UNSPECIFIED.into()).await {
         Ok(u) => Arc::new(u),
         Err(e) => {
             let _ = ntx.send(NodeToHub::DialFailed {
@@ -1066,7 +1069,9 @@ async fn handle_udp(
             return;
         }
     };
-    let udp6 = egress::udp(true).await.ok().map(Arc::new);
+    let open = |ip: IpAddr| async move { egress::udp(ip).await.ok().map(Arc::new) };
+    let udp6 = open(Ipv6Addr::UNSPECIFIED.into()).await;
+    let own = open(Ipv4Addr::LOCALHOST.into()).await;
 
     let (mut srd, mut swr) = split(stream);
 
@@ -1081,29 +1086,28 @@ async fn handle_udp(
         }
     });
     let r4 = spawn_udp_recv(udp4.clone(), reply_tx.clone());
-    let r6 = udp6.clone().map(|s| spawn_udp_recv(s, reply_tx.clone()));
-    drop(reply_tx); // writer ends once both recv tasks (the only senders) stop.
+    let optional = [udp6.clone(), own.clone()];
+    let others = optional.map(|s| s.map(|s| spawn_udp_recv(s, reply_tx.clone())));
+    drop(reply_tx); // writer ends once the recv tasks (the only senders) stop.
 
     // Client datagrams from the hub -> the target, out the family-matched socket.
     while let Ok(dg) = read_msg::<_, UdpDatagram>(&mut srd).await {
         if let Ok(addrs) = egress::resolve(&dg.host, dg.port).await {
             let allowed = addrs.into_iter().find(|a| policy.check(a.ip()).is_ok());
-            match allowed {
-                Some(a @ SocketAddr::V4(_)) => {
-                    let _ = udp4.send_to(&dg.data, a).await;
-                }
-                Some(a @ SocketAddr::V6(_)) => {
-                    if let Some(s6) = &udp6 {
-                        let _ = s6.send_to(&dg.data, a).await;
-                    }
-                }
-                None => {}
+            let Some(to) = allowed else { continue };
+            let socket = match to.ip() {
+                IpAddr::V4(ip) if ip.is_loopback() => own.as_ref(),
+                IpAddr::V4(_) => Some(&udp4),
+                IpAddr::V6(_) => udp6.as_ref(),
+            };
+            if let Some(socket) = socket {
+                let _ = socket.send_to(&dg.data, to).await;
             }
         }
     }
     r4.abort();
-    if let Some(r6) = r6 {
-        r6.abort();
+    for task in others.into_iter().flatten() {
+        task.abort();
     }
     writer.abort();
 }
@@ -1128,9 +1132,6 @@ fn spawn_udp_recv(
         }
     })
 }
-
-const SYSTEMD_UNIT: &str = "/etc/systemd/system/warren-node.service";
-const LAUNCHD_LABEL: &str = "com.warren.node";
 
 /// Build the argv for `warren node run ...` from the install args. A join code
 /// is passed through verbatim (it already encodes hub/token/tls/fingerprint);
@@ -1180,391 +1181,9 @@ fn node_run_argv(exe: &str, a: &RunArgs) -> Vec<String> {
     v
 }
 
-fn run_cmd(cmd: &str, args: &[&str]) -> Result<()> {
-    let status = std::process::Command::new(cmd)
-        .args(args)
-        .status()
-        .with_context(|| format!("run {cmd}"))?;
-    if !status.success() {
-        anyhow::bail!("{cmd} {args:?} exited with {status}");
-    }
-    Ok(())
-}
-
 async fn install_service(args: RunArgs) -> Result<()> {
     let exe = std::env::current_exe()?.to_string_lossy().to_string();
-    let argv = node_run_argv(&exe, &args);
-    match current_platform() {
-        Platform::Linux => install_systemd(&argv),
-        Platform::MacOs => install_launchd(&argv),
-        Platform::Windows => install_windows(&argv),
-        _ => {
-            println!(
-                "Automatic install is not supported on this platform. Run manually:\n  {}",
-                argv.join(" ")
-            );
-            Ok(())
-        }
-    }
-}
-
-/// Windows: a Scheduled Task that runs the node at startup as SYSTEM.
-///
-/// Built with PowerShell's ScheduledTask cmdlets, which generate schema-valid
-/// task XML for us. Hand-written XML is too fragile here: the Settings elements
-/// must appear in a fixed order, and the restart Interval has a 1-minute minimum
-/// (PT15S is rejected as "out of range"). The cmdlets give us the parity the
-/// flat `schtasks /TR` form cannot: restart-on-failure (matches systemd
-/// `Restart=always` / launchd `KeepAlive`), no execution time limit (the flat
-/// form inherits the 72h default and would kill a long-running node), and
-/// run-on-batteries. If PowerShell is unavailable or fails, fall back to the
-/// flat form so the node still starts at boot (just without auto-restart).
-fn install_windows(argv: &[String]) -> Result<()> {
-    let exe = ps_single_quote(&argv[0]);
-    let args = ps_single_quote(&argv[1..].join(" "));
-    // RestartInterval is 1 minute (the Task Scheduler minimum); ExecutionTimeLimit
-    // of zero means no limit; SYSTEM + Highest, triggered at boot.
-    let ps = format!(
-        "$ErrorActionPreference='Stop'; \
-         $a=New-ScheduledTaskAction -Execute {exe} -Argument {args}; \
-         $t=New-ScheduledTaskTrigger -AtStartup; \
-         $p=New-ScheduledTaskPrincipal -UserId 'SYSTEM' -LogonType ServiceAccount -RunLevel Highest; \
-         $s=New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable -ExecutionTimeLimit ([TimeSpan]::Zero) -RestartInterval (New-TimeSpan -Minutes 1) -RestartCount 999; \
-         Register-ScheduledTask -TaskName 'warren-node' -Action $a -Trigger $t -Principal $p -Settings $s -Force | Out-Null"
-    );
-    let registered = run_cmd_quiet(
-        "powershell",
-        &["-NoProfile", "-NonInteractive", "-Command", &ps],
-    );
-    if !registered {
-        // Fallback: the basic boot task without restart-on-failure, using the
-        // flat schtasks form that has always worked. Better a node that starts
-        // at boot than no service at all.
-        let tr = format!("\"{}\" {}", argv[0], argv[1..].join(" "));
-        run_cmd(
-            "schtasks",
-            &[
-                "/Create",
-                "/TN",
-                "warren-node",
-                "/TR",
-                tr.as_str(),
-                "/SC",
-                "ONSTART",
-                "/RU",
-                "SYSTEM",
-                "/RL",
-                "HIGHEST",
-                "/F",
-            ],
-        )
-        .context("schtasks /Create failed (run from an elevated/admin shell?)")?;
-    }
-    let _ = run_cmd_quiet("schtasks", &["/Run", "/TN", "warren-node"]);
-    println!(
-        "installed Windows scheduled task 'warren-node' (runs at startup, restarts on failure)"
-    );
-    Ok(())
-}
-
-/// Wrap a value as a PowerShell single-quoted literal (doubling embedded quotes),
-/// so an exe path or argument cannot break out of the -Command string.
-fn ps_single_quote(s: &str) -> String {
-    format!("'{}'", s.replace('\'', "''"))
-}
-
-/// Quote one argv element for a systemd ExecStart= line (double quotes,
-/// backslash escapes), so a name or token containing a space or quote cannot
-/// split into extra arguments or corrupt the unit.
-fn systemd_quote(s: &str) -> String {
-    format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""))
-}
-
-fn install_systemd(argv: &[String]) -> Result<()> {
-    let exec = argv
-        .iter()
-        .map(|a| systemd_quote(a))
-        .collect::<Vec<_>>()
-        .join(" ");
-    let unit = format!(
-        "[Unit]\n\
-         Description=warren proxy node\n\
-         After=network-online.target\n\
-         Wants=network-online.target\n\n\
-         [Service]\n\
-         ExecStart={exec}\n\
-         Restart=always\n\
-         RestartSec=3\n\n\
-         [Install]\n\
-         WantedBy=multi-user.target\n"
-    );
-    std::fs::write(SYSTEMD_UNIT, unit)
-        .with_context(|| format!("write {SYSTEMD_UNIT} (need root? re-run with sudo)"))?;
-    run_cmd("systemctl", &["daemon-reload"])?;
-    run_cmd("systemctl", &["enable", "--now", "warren-node"])?;
-    println!("installed and started systemd service: warren-node");
-    Ok(())
-}
-
-/// Escape XML text so plist string values containing `&`, `<`, `>`, or quotes
-/// (e.g. a binary path or argument) produce a well-formed plist.
-fn xml_escape(s: &str) -> String {
-    s.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
-        .replace('\'', "&apos;")
-}
-
-fn install_launchd(argv: &[String]) -> Result<()> {
-    // A launchd LaunchAgent is per-user. It must be loaded into the target
-    // user's GUI domain (gui/<uid>), not root's. If the installer runs as root
-    // (curl | sudo sh, or `sudo warren node install`), a root `launchctl load`
-    // lands the agent in the wrong domain and it silently never starts. Resolve
-    // the real login user instead, and chown the plist to them so it stays
-    // user-managed (an upgrade/uninstall later runs without sudo).
-    let t = macos_target()?;
-    let plist_path = format!("{}/Library/LaunchAgents/{LAUNCHD_LABEL}.plist", t.home);
-    let args_xml: String = argv
-        .iter()
-        .map(|a| format!("    <string>{}</string>\n", xml_escape(a)))
-        .collect();
-    let plist = format!(
-        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
-         <!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n\
-         <plist version=\"1.0\"><dict>\n\
-         <key>Label</key><string>{LAUNCHD_LABEL}</string>\n\
-         <key>ProgramArguments</key><array>\n{args_xml}</array>\n\
-         <key>RunAtLoad</key><true/>\n\
-         <key>KeepAlive</key><true/>\n\
-         </dict></plist>\n"
-    );
-    if let Some(dir) = std::path::Path::new(&plist_path).parent() {
-        std::fs::create_dir_all(dir).ok();
-        // If we ran as root, the LaunchAgents dir we may have just created is
-        // root-owned; hand it back to the user so they can manage it.
-        if current_euid() == 0 {
-            chown_to(&dir.to_string_lossy(), t.uid, t.gid);
-        }
-    }
-    std::fs::write(&plist_path, plist).with_context(|| format!("write {plist_path}"))?;
-    if current_euid() == 0 {
-        chown_to(&plist_path, t.uid, t.gid);
-    }
-    let domain = format!("gui/{}", t.uid);
-    load_launchd(&domain, &plist_path)?;
-    println!("installed and loaded launchd agent: {plist_path} (domain {domain})");
-    Ok(())
-}
-
-/// (Re)load a LaunchAgent into a GUI domain. bootout + bootstrap is the modern
-/// path; a KeepAlive service torn down by bootout settles asynchronously, so an
-/// immediate bootstrap can fail with EIO (error 5). Retry a few times, then fall
-/// back to the legacy `load -w` for pre-bootstrap macOS.
-fn load_launchd(domain: &str, plist_path: &str) -> Result<()> {
-    let service = format!("{domain}/{LAUNCHD_LABEL}");
-    let _ = run_cmd_quiet("launchctl", &["bootout", &service]);
-    for _ in 0..4 {
-        if run_cmd_quiet("launchctl", &["bootstrap", domain, plist_path]) {
-            return Ok(());
-        }
-        std::thread::sleep(std::time::Duration::from_millis(700));
-        let _ = run_cmd_quiet("launchctl", &["bootout", &service]);
-    }
-    // Loud fallback: surfaces the real launchctl error if this also fails.
-    run_cmd("launchctl", &["load", "-w", plist_path])
-}
-
-/// The user the agent should run as: uid, gid, and home directory.
-struct MacTarget {
-    uid: u32,
-    gid: u32,
-    home: String,
-}
-
-/// Resolve the login user even when the installer runs as root. Priority:
-/// SUDO_USER (sudo), then the console (GUI session) owner (plain root), then the
-/// current user. Loading an agent into root's own domain (gui/0) does not work,
-/// so root installs must target the human user's domain.
-fn macos_target() -> Result<MacTarget> {
-    let user = std::env::var("SUDO_USER")
-        .ok()
-        .filter(|u| !u.trim().is_empty())
-        .map(|u| u.trim().to_string())
-        .or_else(|| {
-            if current_euid() == 0 {
-                console_user()
-            } else {
-                None
-            }
-        });
-    if let Some(user) = user {
-        let uid = id_num("-u", &user).with_context(|| format!("resolve uid for {user}"))?;
-        let gid = id_num("-g", &user).with_context(|| format!("resolve gid for {user}"))?;
-        return Ok(MacTarget {
-            uid,
-            gid,
-            home: home_for_user(&user),
-        });
-    }
-    Ok(MacTarget {
-        uid: current_euid(),
-        gid: current_egid(),
-        home: std::env::var("HOME").context("HOME not set")?,
-    })
-}
-
-/// The GUI/console session owner (`stat -f%Su /dev/console`), or None when it is
-/// root/loginwindow (no human session to target).
-fn console_user() -> Option<String> {
-    let out = std::process::Command::new("stat")
-        .args(["-f", "%Su", "/dev/console"])
-        .output()
-        .ok()?;
-    let user = String::from_utf8(out.stdout).ok()?.trim().to_string();
-    if user.is_empty() || user == "root" || user == "loginwindow" {
-        None
-    } else {
-        Some(user)
-    }
-}
-
-/// `id <flag> <user>` as a number (e.g. `id -u alice`).
-fn id_num(flag: &str, user: &str) -> Result<u32> {
-    let out = std::process::Command::new("id")
-        .args([flag, user])
-        .output()?;
-    String::from_utf8(out.stdout)?
-        .trim()
-        .parse::<u32>()
-        .map_err(Into::into)
-}
-
-fn current_euid() -> u32 {
-    id_self("-u")
-}
-
-fn current_egid() -> u32 {
-    id_self("-g")
-}
-
-fn id_self(flag: &str) -> u32 {
-    std::process::Command::new("id")
-        .arg(flag)
-        .output()
-        .ok()
-        .and_then(|o| String::from_utf8(o.stdout).ok())
-        .and_then(|s| s.trim().parse::<u32>().ok())
-        .unwrap_or(0)
-}
-
-/// Look up a macOS user's home dir (dscl), falling back to the /Users convention.
-fn home_for_user(user: &str) -> String {
-    if let Ok(out) = std::process::Command::new("dscl")
-        .args([".", "-read", &format!("/Users/{user}"), "NFSHomeDirectory"])
-        .output()
-    {
-        if let Ok(s) = String::from_utf8(out.stdout) {
-            if let Some(path) = s.split_whitespace().last() {
-                if path.starts_with('/') {
-                    return path.to_string();
-                }
-            }
-        }
-    }
-    format!("/Users/{user}")
-}
-
-fn run_cmd_quiet(cmd: &str, args: &[&str]) -> bool {
-    std::process::Command::new(cmd)
-        .args(args)
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false)
-}
-
-/// chown a path to (uid, gid). No-op on non-unix (the crate also builds for
-/// Windows, where std::os::unix is absent and this path never runs).
-#[cfg(unix)]
-fn chown_to(path: &str, uid: u32, gid: u32) {
-    let _ = std::os::unix::fs::chown(path, Some(uid), Some(gid));
-}
-#[cfg(not(unix))]
-fn chown_to(_path: &str, _uid: u32, _gid: u32) {}
-
-async fn uninstall_service() -> Result<()> {
-    match current_platform() {
-        Platform::Linux => {
-            let _ = run_cmd("systemctl", &["disable", "--now", "warren-node"]);
-            std::fs::remove_file(SYSTEMD_UNIT).ok();
-            let _ = run_cmd("systemctl", &["daemon-reload"]);
-            println!("removed systemd service: warren-node");
-        }
-        Platform::MacOs => {
-            let t = macos_target()?;
-            let plist_path = format!("{}/Library/LaunchAgents/{LAUNCHD_LABEL}.plist", t.home);
-            let service = format!("gui/{}/{LAUNCHD_LABEL}", t.uid);
-            // bootout the modern way; fall back to legacy unload.
-            if !run_cmd_quiet("launchctl", &["bootout", &service]) {
-                let _ = run_cmd_quiet("launchctl", &["unload", "-w", &plist_path]);
-            }
-            std::fs::remove_file(&plist_path).ok();
-            println!("removed launchd agent: {plist_path}");
-        }
-        Platform::Windows => {
-            let _ = run_cmd("schtasks", &["/End", "/TN", "warren-node"]);
-            run_cmd("schtasks", &["/Delete", "/TN", "warren-node", "/F"])?;
-            println!("removed Windows scheduled task: warren-node");
-        }
-        _ => println!("nothing to uninstall on this platform"),
-    }
-    remove_node_state();
-    Ok(())
-}
-
-/// Leave the device clean after the service is gone: delete the node identity
-/// (and its dir if now empty), and best-effort remove the installed binary.
-fn remove_node_state() {
-    // Keys to clear. On Windows the boot task runs as SYSTEM (see install_windows),
-    // so the identity was created under the SYSTEM profile, not the interactive
-    // user. Uninstall runs as the elevated admin user, so default_key_file() here
-    // resolves to that user's profile, the WRONG path. Add the SYSTEM profile key
-    // explicitly: otherwise the stale key survives uninstall, a reinstall reuses
-    // it, and the hub keeps the node bound to its old approval (forcing you to
-    // revoke the key on the hub before a fresh enroll takes effect).
-    let mut keys = vec![default_key_file()];
-    if cfg!(windows) {
-        if let Ok(root) = std::env::var("SystemRoot").or_else(|_| std::env::var("windir")) {
-            keys.push(format!(
-                "{root}/System32/config/systemprofile/.warren/node.key"
-            ));
-        }
-    }
-    for key in &keys {
-        if std::fs::remove_file(key).is_ok() {
-            println!("removed node key: {key}");
-        }
-        if let Some(dir) = std::path::Path::new(key).parent() {
-            // Only removes the .warren dir when it is empty; harmless otherwise.
-            let _ = std::fs::remove_dir(dir);
-        }
-    }
-    match std::env::current_exe() {
-        // A running .exe cannot delete itself on Windows; the PowerShell
-        // uninstaller removes the install dir, so just point at it here.
-        Ok(exe) if cfg!(windows) => println!("remove the binary to finish: {}", exe.display()),
-        // On Unix, unlinking the running binary is fine (the inode lives until
-        // the process exits). Announce it before the unlink.
-        Ok(exe) => {
-            println!("removing binary: {}", exe.display());
-            if std::fs::remove_file(&exe).is_err() {
-                println!("could not remove {}; delete it to finish", exe.display());
-            }
-        }
-        Err(_) => {}
-    }
+    crate::service::install_node(&node_run_argv(&exe, &args))
 }
 
 fn hostname() -> String {

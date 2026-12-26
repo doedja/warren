@@ -5,10 +5,14 @@
 //! network interface and `warren status` all go through [`Link`], so none of
 //! them need to know about reconnects.
 
+use std::io;
+use std::pin::Pin;
 use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
 use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::{watch, OwnedSemaphorePermit, Semaphore};
 use tokio::time::{timeout, Duration};
 use warren_proto::{ClientReply, ClientReq, Exit, Greeting};
@@ -51,6 +55,32 @@ pub struct Tunnel {
     _slot: OwnedSemaphorePermit,
 }
 
+impl AsyncRead for Tunnel {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.stream).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for Tunnel {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.stream).poll_write(cx, buf)
+    }
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.stream).poll_flush(cx)
+    }
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.stream).poll_shutdown(cx)
+    }
+}
+
 #[derive(Clone)]
 pub struct Link(Arc<Inner>);
 
@@ -78,7 +108,6 @@ pub struct Published(Link);
 impl Drop for Published {
     fn drop(&mut self) {
         self.0 .0.opener.send_replace(None);
-        self.0.forget_peers();
     }
 }
 
@@ -108,6 +137,12 @@ impl Link {
 
     async fn opener(&self) -> Result<Opener, String> {
         let mut rx = self.0.opener.subscribe();
+        // Nothing to wait for unless a connection is on its way.
+        match self.state() {
+            LinkState::Off => return Err("warren is down; run `warren up`".into()),
+            LinkState::Waiting { .. } => return Err("this device is waiting for approval".into()),
+            _ => {}
+        }
         let live = timeout(LINK_WAIT, rx.wait_for(Option::is_some)).await;
         match live {
             Ok(Ok(opener)) => opener.clone().flatten().ok_or_else(|| {
@@ -116,10 +151,8 @@ impl Link {
                     .to_string()
             }),
             _ => Err(match self.state() {
-                LinkState::Off => "warren is down; run `warren up`".into(),
-                LinkState::Waiting { .. } => "this device is waiting for approval".into(),
                 LinkState::Failed { reason } => format!("not connected to the hub: {reason}"),
-                LinkState::Connecting | LinkState::Online => "not connected to the hub".into(),
+                _ => "not connected to the hub".into(),
             }),
         }
     }
@@ -202,6 +235,16 @@ impl Link {
         }
     }
 
+    /// The peers for looking up an address, which doesn't change: when the hub
+    /// can't be asked, what it said last still holds.
+    pub async fn last_peers(&self) -> Option<Arc<Network>> {
+        match timeout(Duration::from_secs(2), self.recent_peers()).await {
+            Ok(Ok(network)) => Some(network),
+            _ => self.0.peers.lock().unwrap().as_ref().map(|p| p.1.clone()),
+        }
+    }
+
+    /// Ask anew next time: something changed.
     pub fn forget_peers(&self) {
         *self.0.peers.lock().unwrap() = None;
     }

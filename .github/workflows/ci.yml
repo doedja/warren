@@ -28,11 +28,13 @@ jobs:
         run: cargo build --verbose
       - name: Test
         run: cargo test --verbose
+      - name: Test the network interface
+        timeout-minutes: 5
+        run: cargo test --config "target.'cfg(unix)'.runner='sudo -E'" --test service -- --ignored
 
-  # Compile (build + clippy) on macOS and Windows so the platform-specific
-  # service-install paths (launchd, schtasks) are actually checked on their real
-  # targets. The ubuntu job above owns fmt + tests.
-  cross-compile:
+  # macOS and Windows have their own code for services, the network interface and
+  # the control socket, so check those on the real thing.
+  other-systems:
     strategy:
       fail-fast: false
       matrix:
@@ -49,8 +51,18 @@ jobs:
         uses: Swatinem/rust-cache@v2
       - name: Clippy
         run: cargo clippy --all-targets --all-features -- -D warnings
-      - name: Build
-        run: cargo build --verbose
+      - name: Test
+        run: cargo test --lib --test service --test devices
+      - name: Test the network interface (macOS)
+        if: runner.os == 'macOS'
+        timeout-minutes: 5
+        run: cargo test --config "target.'cfg(unix)'.runner='sudo -E'" --test service -- --ignored
+      - name: Test the network interface (Windows)
+        if: runner.os == 'Windows'
+        timeout-minutes: 5
+        run: |
+          .github/get-wintun.ps1 target/debug/deps
+          cargo test --test service -- --ignored
 
   # Enforce the declared MSRV (rust-version in Cargo.toml). A build with the
   # exact pinned toolchain fails the job if a dependency or new syntax pushes the
