@@ -7,10 +7,13 @@
 //! there can be an interface, a [`Bypass`] pins them to the physical network,
 //! from the first one on: a connection can't be moved off a route later.
 
+use std::future::Future;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::RwLock;
+use std::time::Duration;
 
+use futures::stream::{FuturesUnordered, StreamExt};
 use tokio::net::{TcpSocket, TcpStream, UdpSocket};
 
 use crate::dns;
@@ -122,7 +125,7 @@ fn is_mine(ip: IpAddr) -> bool {
 /// `remote` from another. The connection itself would take minutes to notice.
 pub async fn moved(local: SocketAddr, remote: SocketAddr) {
     loop {
-        tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+        tokio::time::sleep(Duration::from_secs(5)).await;
         let mut own = local;
         own.set_port(0);
         if std::net::UdpSocket::bind(own).is_ok() {
@@ -211,15 +214,23 @@ fn find_host(hosts: &str, host: &str) -> Option<IpAddr> {
     })
 }
 
-/// Connect on the real network, trying each address in turn.
+/// How long an address may stay silent before the next one is tried too. Longer
+/// than nearly every connection takes, so most servers never see a second.
+const PATIENCE: Duration = Duration::from_millis(300);
+
+/// Connect on the real network, to the first of its addresses that answers.
 pub async fn connect(host: &str, port: u16) -> io::Result<TcpStream> {
     connect_any(&resolve(host, port).await?).await
 }
 
 /// Connect for another device: only to addresses the policy allows.
 pub async fn connect_for(host: &str, port: u16, policy: Policy) -> io::Result<TcpStream> {
+    connect_any(&allowed(resolve(host, port).await?, policy)?).await
+}
+
+/// Those of the addresses that the policy allows, or why it allows none.
+fn allowed(mut addrs: Vec<SocketAddr>, policy: Policy) -> io::Result<Vec<SocketAddr>> {
     let mut refused = None;
-    let mut addrs = resolve(host, port).await?;
     addrs.retain(|addr| match policy.check(addr.ip()) {
         Ok(()) => true,
         Err(why) => {
@@ -229,21 +240,57 @@ pub async fn connect_for(host: &str, port: u16, policy: Policy) -> io::Result<Tc
     });
     match refused {
         Some(why) if addrs.is_empty() => Err(io::Error::new(io::ErrorKind::PermissionDenied, why)),
-        _ => connect_any(&addrs).await,
+        _ => Ok(addrs),
     }
 }
 
 async fn connect_any(addrs: &[SocketAddr]) -> io::Result<TcpStream> {
+    first_to_answer(addrs, connect_addr).await
+}
+
+/// Connect to whichever address answers first. The next one is tried once the one
+/// before failed, or has said nothing for [`PATIENCE`]: a name can lead to IPv6
+/// where that goes nowhere, or to a server that is gone, and nobody waits that out.
+async fn first_to_answer<T, F>(
+    addrs: &[SocketAddr],
+    connect: impl Fn(SocketAddr) -> F,
+) -> io::Result<T>
+where
+    F: Future<Output = io::Result<T>>,
+{
     let mut last = io::Error::new(io::ErrorKind::NotFound, "no address to connect to");
-    for addr in addrs {
-        match connect_addr(*addr).await {
-            Ok(stream) => return Ok(stream),
+    let mut untried = both_kinds(addrs).into_iter();
+    let mut tries = FuturesUnordered::new();
+    loop {
+        match untried.next() {
+            Some(addr) => tries.push(connect(addr)),
+            None if tries.is_empty() => return Err(last),
+            None => {}
+        }
+        let ended = tokio::select! {
+            ended = tries.next() => ended,
+            () = tokio::time::sleep(PATIENCE), if untried.len() > 0 => None,
+        };
+        match ended {
+            // The others are dropped, which ends them.
+            Some(Ok(stream)) => return Ok(stream),
             // "Refused" says more than that there is no IPv6 here.
-            Err(_) if last.kind() == io::ErrorKind::ConnectionRefused => {}
-            Err(error) => last = error,
+            Some(Err(_)) if last.kind() == io::ErrorKind::ConnectionRefused => {}
+            Some(Err(error)) => last = error,
+            None => {}
         }
     }
-    Err(last)
+}
+
+/// The addresses with IPv4 and IPv6 taking turns, so that a name with many of the
+/// kind that doesn't work here gets to the other one soon. The first stays first.
+fn both_kinds(addrs: &[SocketAddr]) -> Vec<SocketAddr> {
+    let first = addrs.first().is_some_and(SocketAddr::is_ipv6);
+    let mut one = addrs.iter().filter(|addr| addr.is_ipv6() == first);
+    let mut other = addrs.iter().filter(|addr| addr.is_ipv6() != first);
+    let turns = std::iter::from_fn(|| Some([one.next(), other.next()]));
+    let turns = turns.take_while(|turn| turn.iter().any(Option::is_some));
+    turns.flatten().flatten().copied().collect()
 }
 
 async fn connect_addr(addr: SocketAddr) -> io::Result<TcpStream> {
@@ -388,6 +435,93 @@ mod tests {
         assert_eq!(find_host(hosts, "HUB.LAN"), Some([10, 0, 0, 5].into()));
         assert_eq!(find_host(hosts, "no"), None);
         assert_eq!(find_host(hosts, "mine"), None);
+    }
+
+    /// Which addresses are tried, after how many milliseconds, until one connects.
+    /// An address's port says what it does: 1 nothing, 2 refuses, 3 has no way
+    /// there, more answers after so many milliseconds.
+    async fn tried(addrs: &[&str]) -> (Vec<(String, u128)>, io::Result<SocketAddr>) {
+        let addrs: Vec<SocketAddr> = addrs.iter().map(|a| a.parse().unwrap()).collect();
+        let start = tokio::time::Instant::now();
+        let tried = std::sync::Mutex::new(Vec::new());
+        let connect = |addr: SocketAddr| {
+            let at = start.elapsed().as_millis();
+            tried.lock().unwrap().push((addr.ip().to_string(), at));
+            async move {
+                match addr.port() {
+                    1 => std::future::pending().await,
+                    2 => return Err(io::ErrorKind::ConnectionRefused.into()),
+                    3 => return Err(io::ErrorKind::NetworkUnreachable.into()),
+                    ms => tokio::time::sleep(Duration::from_millis(ms.into())).await,
+                }
+                Ok(addr)
+            }
+        };
+        let limit = Duration::from_secs(10);
+        let result = tokio::time::timeout(limit, first_to_answer(&addrs, connect)).await;
+        let result = result.unwrap_or_else(|_| Err(io::ErrorKind::TimedOut.into()));
+        (tried.into_inner().unwrap(), result)
+    }
+
+    fn at(tries: &[(&str, u128)]) -> Vec<(String, u128)> {
+        tries.iter().map(|(ip, ms)| (ip.to_string(), *ms)).collect()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_prompt_server_is_asked_once() {
+        let (tries, result) = tried(&["[2001:db8::1]:250", "192.0.2.1:20", "192.0.2.2:20"]).await;
+        assert_eq!(tries, at(&[("2001:db8::1", 0)]));
+        assert!(result.unwrap().is_ipv6());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_silent_address_does_not_hold_up_the_next() {
+        // Several IPv6 addresses that go nowhere, the usual way for this to happen.
+        let dead = ["[2001:db8::1]:1", "[2001:db8::2]:1", "[2001:db8::3]:1"];
+        let (tries, result) = tried(&[dead[0], dead[1], dead[2], "192.0.2.1:40"]).await;
+        assert_eq!(tries, at(&[("2001:db8::1", 0), ("192.0.2.1", 300)]));
+        assert!(result.unwrap().is_ipv4());
+        // Slow is not dead: the first may still win.
+        let (tries, result) = tried(&["192.0.2.1:400", "192.0.2.2:400"]).await;
+        assert_eq!(tries, at(&[("192.0.2.1", 0), ("192.0.2.2", 300)]));
+        assert_eq!(result.unwrap().ip().to_string(), "192.0.2.1");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_failure_moves_on_at_once_and_the_best_reason_is_kept() {
+        let (tries, result) = tried(&["[2001:db8::1]:3", "192.0.2.1:20"]).await;
+        assert_eq!(tries, at(&[("2001:db8::1", 0), ("192.0.2.1", 0)]));
+        assert!(result.is_ok());
+        for refused_last in [
+            ["192.0.2.1:3", "192.0.2.2:2"],
+            ["192.0.2.1:2", "192.0.2.2:3"],
+        ] {
+            let (_, result) = tried(&refused_last).await;
+            assert_eq!(result.unwrap_err().kind(), io::ErrorKind::ConnectionRefused);
+        }
+        let (tries, result) = tried(&[]).await;
+        assert!(tries.is_empty() && result.is_err());
+    }
+
+    #[test]
+    fn only_allowed_addresses_are_left_to_try() {
+        let shields = Policy {
+            share: true,
+            shields_up: true,
+        };
+        let addrs = |list: &[&str]| list.iter().map(|a| a.parse().unwrap()).collect::<Vec<_>>();
+        // A public name can lead to private addresses among others.
+        let mixed = [
+            "10.0.0.1:80",
+            "1.1.1.1:80",
+            "[::1]:80",
+            "192.168.1.1:80",
+            "8.8.8.8:80",
+        ];
+        let left = super::allowed(addrs(&mixed), shields).unwrap();
+        assert_eq!(left, addrs(&["1.1.1.1:80", "8.8.8.8:80"]));
+        let error = super::allowed(addrs(&["10.0.0.1:80"]), shields).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
     }
 
     #[tokio::test]
