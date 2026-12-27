@@ -143,6 +143,10 @@ const PROXY_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
 /// Without it, N dead exits cost N per-exit timeouts and most clients give up
 /// (around 30 s) before they ever see the clean 502 / SOCKS failure.
 const ROUTE_DIAL_BUDGET: Duration = Duration::from_secs(30);
+/// How often to look whether someone else wrote to the database.
+const DATABASE_LOOK: Duration = Duration::from_secs(1);
+/// How often to read the external proxies again, whatever that says.
+const DATABASE_RELOAD: Duration = Duration::from_secs(30);
 /// Where probes learn an exit's egress IP; overridable for networks that cannot
 /// reach it (`--probe-url`).
 const DEFAULT_PROBE_URL: &str = "http://api.ipify.org/";
@@ -1067,6 +1071,33 @@ impl Hub {
             }
         }
         Ok(())
+    }
+
+    /// Take over the external proxies that another program writes to the database,
+    /// or the one that watches `--proxy-file`, and check the new ones if `checks`.
+    async fn follow_database(self: Arc<Self>, checks: bool) {
+        let mut known = None;
+        let mut changed = false;
+        let mut reloaded = tokio::time::Instant::now();
+        loop {
+            tokio::time::sleep(DATABASE_LOOK).await;
+            let writes = self.store.writes_elsewhere().ok();
+            // A long import writes again and again. Reading all of them each time
+            // would hold up requests, so wait until it's done.
+            let quiet = writes == known;
+            changed |= !quiet;
+            known = writes;
+            if !(changed && quiet) && reloaded.elapsed() < DATABASE_RELOAD {
+                continue;
+            }
+            if let Err(error) = self.reload_upstreams().await {
+                tracing::warn!(%error, "failed to refresh upstreams from store");
+            } else if changed && checks {
+                self.probe_due().await;
+            }
+            changed = false;
+            reloaded = tokio::time::Instant::now();
+        }
     }
 
     /// Re-verify that `runtime` is still the live entry in `self.upstreams` and
@@ -2185,7 +2216,8 @@ async fn serve(
             }
         }
     });
-    if probe_results.is_none() {
+    let checks = probe_results.is_none();
+    if checks {
         let probe_hub = hub.clone();
         tokio::spawn(async move {
             probe_hub.probe_due().await;
@@ -2205,17 +2237,7 @@ async fn serve(
             }
         });
     }
-    let refresh_hub = hub.clone();
-    tokio::spawn(async move {
-        let mut interval = tokio::time::interval(Duration::from_secs(30));
-        interval.tick().await;
-        loop {
-            interval.tick().await;
-            if let Err(error) = refresh_hub.reload_upstreams().await {
-                tracing::warn!(%error, "failed to refresh upstreams from store");
-            }
-        }
-    });
+    tokio::spawn(hub.clone().follow_database(checks));
 
     // Central UDP demux: one socket, datagrams routed to an association by the
     // client's source IP (set when the association is created).
@@ -6583,6 +6605,59 @@ mod tests {
             map.contains_key(&added),
             "reload must observe rows committed while waiting for the lock"
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_proxy_added_by_another_program_is_checked_within_seconds() {
+        let second = std::time::Duration::from_secs(1);
+        let dir = std::env::temp_dir().join(format!("warren-follow-{}", rand::random::<u64>()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("warren.db");
+        let open = || crate::store::Store::open(path.to_str().unwrap()).unwrap();
+        let (store, elsewhere) = (Arc::new(open()), open());
+        store.add_user("u", "p").unwrap();
+        let hub = test_hub(store, Arc::new(|_| Box::pin(async { Err("dead".into()) })));
+        tokio::spawn(hub.clone().follow_database(true));
+        tokio::time::sleep(second * 5).await;
+        let known = |hub: Arc<Hub>, id: i64| async move {
+            let current = hub.upstreams.lock().await;
+            let status = |runtime: &Arc<super::UpstreamRuntime>| {
+                let status = runtime.status.lock().unwrap();
+                status.clone()
+            };
+            current.get(&id).map(status)
+        };
+
+        let id = add_test_upstream(&elsewhere, "added", 8080);
+        tokio::time::sleep(second * 3).await;
+        assert_eq!(known(hub.clone(), id).await.as_deref(), Some("down"));
+
+        // Whoever writes all the time doesn't make the hub read all the time.
+        let first = add_test_upstream(&elsewhere, "first", 9000);
+        for port in 9001..9020 {
+            tokio::time::sleep(second).await;
+            add_test_upstream(&elsewhere, &format!("more-{port}"), port);
+            assert_eq!(known(hub.clone(), first).await, None);
+        }
+        // But not for longer than before either.
+        for port in 9020..9040 {
+            tokio::time::sleep(second).await;
+            add_test_upstream(&elsewhere, &format!("more-{port}"), port);
+        }
+        assert!(known(hub.clone(), first).await.is_some());
+
+        assert!(elsewhere.delete_upstream(id).unwrap());
+        tokio::time::sleep(second * 3).await;
+        assert_eq!(known(hub.clone(), id).await, None);
+        assert_eq!(hub.upstreams.lock().await.len(), 40);
+
+        // What the hub writes itself is no news.
+        let before = hub.store.writes_elsewhere().unwrap();
+        hub.store.add_user("v", "p").unwrap();
+        assert_eq!(hub.store.writes_elsewhere().unwrap(), before);
+        elsewhere.add_user("w", "p").unwrap();
+        assert_ne!(hub.store.writes_elsewhere().unwrap(), before);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[tokio::test]

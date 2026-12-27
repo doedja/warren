@@ -200,7 +200,7 @@ warren proxy rm NAME
 ```
 
 To load a file at every start, run the hub with `--proxy-file proxies.txt`; it is
-read again within 30 seconds of a change. Duplicates are skipped.
+read again a few seconds after a change. Duplicates are skipped.
 
 **Supported formats** (one per line, blank lines and `#` comments ignored):
 

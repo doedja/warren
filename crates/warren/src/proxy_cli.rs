@@ -234,19 +234,26 @@ pub fn remove_proxy(name_or_id: &str, db_path: &str) -> Result<()> {
     anyhow::bail!("Upstream '{}' not found", name_or_id);
 }
 
+/// How often to look at the proxy file.
+const FILE_LOOK: Duration = Duration::from_secs(1);
+/// For how many more looks it has to stay the same before it's read. Whoever writes
+/// it may not be done, and some file systems keep the time to two seconds only.
+const FILE_STILL: u32 = 2;
+/// How long to wait after a failure before trying the same file again.
+const FILE_RETRY: Duration = Duration::from_secs(30);
+
 /// Watch a proxy file and import on startup and when it changes (for hub integration).
 pub async fn spawn_proxy_file_watch(
     db_path: String,
     proxy_file: String,
     default_scheme: Scheme,
 ) -> Result<()> {
-    use std::time::Duration;
-    use tokio::time::interval;
+    use tokio::time::Instant;
 
     let store = Store::open(&db_path)?;
 
     // Before the import, so that a change during it isn't missed.
-    let mut last_mtime = get_mtime(&proxy_file).ok();
+    let mut last = state_of(&proxy_file).ok();
     // Initial import
     match import_from_file(&store, &proxy_file, default_scheme).await {
         Ok((imported, duplicates, errors)) => {
@@ -265,19 +272,30 @@ pub async fn spawn_proxy_file_watch(
             tracing::warn!(path = %proxy_file, error = %e, "failed to import proxy file");
             // Try again, unless someone has to do something first.
             if !e.to_string().contains(crate::store::NO_PROXY_USERS_ERR) {
-                last_mtime = None;
+                last = None;
             }
         }
     }
 
-    // Poll for changes every 30s
-    let mut ticker = interval(Duration::from_secs(30));
-
+    let mut seen = last;
+    let mut still = 0;
+    let mut failed = None;
     loop {
-        ticker.tick().await;
+        tokio::time::sleep(FILE_LOOK).await;
 
-        match get_mtime(&proxy_file) {
-            Ok(mtime) if Some(mtime) != last_mtime => {
+        let found = state_of(&proxy_file);
+        let state = found.as_ref().ok().copied();
+        // Whoever writes it may not be done yet.
+        still = if state == seen { still + 1 } else { 0 };
+        seen = state;
+        match found {
+            Ok(_) if state != last => {
+                let wait = |(before, at): (FileState, Instant)| {
+                    Some(before) == state && at.elapsed() < FILE_RETRY
+                };
+                if still < FILE_STILL || failed.is_some_and(wait) {
+                    continue;
+                }
                 tracing::debug!(path = %proxy_file, "proxy file changed, re-importing");
                 // Reopen store for each import to pick up concurrent changes
                 let store = Store::open(&db_path)?;
@@ -290,17 +308,18 @@ pub async fn spawn_proxy_file_watch(
                             errors,
                             "re-imported proxy file"
                         );
-                        last_mtime = Some(mtime);
+                        last = state;
                     }
                     Err(e) => {
                         tracing::warn!(path = %proxy_file, error = %e, "failed to re-import proxy file");
+                        failed = state.map(|state| (state, Instant::now()));
                     }
                 }
             }
             Ok(_) => {} // No change
-            Err(e) if last_mtime.is_some() => {
+            Err(e) if last.is_some() => {
                 tracing::debug!(path = %proxy_file, error = %e, "proxy file disappeared");
-                last_mtime = None;
+                last = None;
             }
             Err(_) => {} // Still missing
         }
@@ -341,9 +360,12 @@ async fn import_from_file(
     Ok((imported, duplicates, errors))
 }
 
-fn get_mtime(path: &str) -> io::Result<std::time::SystemTime> {
+/// When a file was last written to, and its size.
+type FileState = (std::time::SystemTime, u64);
+
+fn state_of(path: &str) -> io::Result<FileState> {
     let metadata = std::fs::metadata(path)?;
-    metadata.modified()
+    Ok((metadata.modified()?, metadata.len()))
 }
 
 #[cfg(test)]
@@ -587,18 +609,78 @@ mod tests {
         file.sync_all()?;
 
         let path_str = file_path.to_str().unwrap();
-        let mtime1 = get_mtime(path_str)?;
+        let mtime1 = state_of(path_str)?;
 
         // Wait a bit and modify
         sleep(Duration::from_millis(100)).await;
         writeln!(file, "http://proxy2.example:8080")?;
         file.sync_all()?;
 
-        let mtime2 = get_mtime(path_str)?;
+        let mtime2 = state_of(path_str)?;
         assert!(mtime2 > mtime1);
 
         // Cleanup
         let _ = std::fs::remove_file(&file_path);
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_changed_file_is_read_once_nobody_writes_to_it() -> Result<()> {
+        use tokio::time::sleep;
+
+        let second = Duration::from_secs(1);
+        let dir = std::env::temp_dir().join(format!("warren-watch-{}", rand::random::<u64>()));
+        std::fs::create_dir(&dir)?;
+        let (db, list) = (dir.join("warren.db"), dir.join("proxies.txt"));
+        let (db, list) = (db.to_str().unwrap(), list.to_str().unwrap());
+        let store = Store::open(db)?;
+        store.add_user("u", "p")?;
+        let known = || store.list_upstreams().unwrap().len();
+        std::fs::write(list, "http://one.example:8080\n")?;
+        let watch = spawn_proxy_file_watch(db.into(), list.into(), Scheme::Http);
+        let watch = tokio::spawn(watch);
+        sleep(second / 2).await;
+        assert_eq!(known(), 1);
+
+        std::fs::write(list, "http://one.example:8080\nhttp://two.example:8080\n")?;
+        sleep(second * 4).await;
+        assert_eq!(known(), 2);
+
+        // Someone writes it slowly, and has only half a port when we look.
+        let mut text = std::fs::read_to_string(list)?;
+        for part in [
+            "http://three.exa",
+            "mple:31",
+            "28\nhttp://four.example:8",
+            "080\n",
+        ] {
+            text.push_str(part);
+            std::fs::write(list, &text)?;
+            assert_eq!(known(), 2);
+            sleep(second * 2).await;
+        }
+        sleep(second * 2).await;
+        let mut ports: Vec<_> = store.list_upstreams()?;
+        ports.sort_by_key(|it| it.id);
+        let ports: Vec<_> = ports.iter().map(|it| it.spec.port).collect();
+        assert_eq!(ports, [8080, 8080, 3128, 8080]);
+
+        // Gone, and back with something else.
+        std::fs::remove_file(list)?;
+        sleep(second * 5).await;
+        std::fs::write(list, "http://five.example:8080\n")?;
+        sleep(second * 4).await;
+        assert_eq!(known(), 5);
+
+        // What can't be read is tried again, but not every second.
+        std::fs::write(list, b"http://\xff.example:8080\n")?;
+        sleep(second * 60).await;
+        assert!(!watch.is_finished());
+        std::fs::write(list, "http://six.example:8080\n")?;
+        sleep(second * 4).await;
+        assert_eq!(known(), 6);
+        watch.abort();
+        std::fs::remove_dir_all(dir)?;
         Ok(())
     }
 

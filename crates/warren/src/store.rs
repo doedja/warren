@@ -968,6 +968,13 @@ impl Store {
         names(&self.conn.lock().unwrap())
     }
 
+    /// A number that is another one after someone else has written to the database,
+    /// in this program or another. What this `Store` writes doesn't count.
+    pub fn writes_elsewhere(&self) -> Result<i64> {
+        let conn = self.conn.lock().unwrap();
+        Ok(conn.query_row("PRAGMA data_version", [], |row| row.get(0))?)
+    }
+
     pub fn auth_required(&self) -> Result<bool> {
         let conn = self.conn.lock().unwrap();
         let count: i64 =
