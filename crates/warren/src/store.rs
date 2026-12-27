@@ -42,6 +42,17 @@ impl fmt::Debug for StoredUpstream {
     }
 }
 
+/// The last check that an external proxy passed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UpstreamCheck {
+    pub exit_ip: Option<String>,
+    pub country: Option<String>,
+    pub city: Option<String>,
+    pub latency_ms: Option<u32>,
+    /// When, in Unix seconds.
+    pub checked: i64,
+}
+
 /// An approved device.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StoredNode {
@@ -326,7 +337,27 @@ impl Store {
                 enabled INTEGER NOT NULL DEFAULT 1,
                 created INTEGER NOT NULL
             );
-            CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);",
+            CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS upstream_checks (
+                id INTEGER PRIMARY KEY,
+                exit_ip TEXT,
+                country TEXT,
+                city TEXT,
+                latency_ms INTEGER,
+                checked INTEGER NOT NULL
+            );
+            -- What a check found out ends with the proxy it was about, whoever
+            -- changes that: also the command line, or an older version.
+            CREATE TRIGGER IF NOT EXISTS upstream_gone AFTER DELETE ON upstreams BEGIN
+                DELETE FROM upstream_checks WHERE id = OLD.id;
+            END;
+            CREATE TRIGGER IF NOT EXISTS upstream_edited
+            AFTER UPDATE OF scheme, host, port, username, password, enabled ON upstreams
+            WHEN (OLD.scheme, OLD.host, OLD.port, OLD.username, OLD.password, OLD.enabled)
+                IS NOT (NEW.scheme, NEW.host, NEW.port, NEW.username, NEW.password, NEW.enabled)
+            BEGIN
+                DELETE FROM upstream_checks WHERE id = OLD.id;
+            END;",
         )?;
         // 0.6: devices can use the network, not just share. Default 0 so that
         // upgrading never lets an already-enrolled device (or a join code already
@@ -861,6 +892,66 @@ impl Store {
         Ok(outcomes)
     }
 
+    /// The checks that external proxies passed, by proxy.
+    pub fn upstream_checks(&self) -> Result<HashMap<i64, UpstreamCheck>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, exit_ip, country, city, latency_ms, checked FROM upstream_checks",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            let check = UpstreamCheck {
+                exit_ip: row.get(1)?,
+                country: row.get(2)?,
+                city: row.get(3)?,
+                latency_ms: row.get(4)?,
+                checked: row.get(5)?,
+            };
+            Ok((row.get(0)?, check))
+        })?;
+        rows.collect::<rusqlite::Result<_>>().map_err(Into::into)
+    }
+
+    /// Note which checks these proxies passed, `None` for one that no longer
+    /// passes. One that was edited or switched off meanwhile is left out.
+    pub fn save_upstream_checks(
+        &self,
+        checks: &[(StoredUpstream, Option<UpstreamCheck>)],
+    ) -> Result<()> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        {
+            let mut passed = tx.prepare_cached(
+                "INSERT OR REPLACE INTO upstream_checks
+                 (id, exit_ip, country, city, latency_ms, checked)
+                 SELECT id, ?2, ?3, ?4, ?5, ?6 FROM upstreams WHERE id = ?1
+                 AND (scheme, host, port, username, password) IS (?7, ?8, ?9, ?10, ?11)
+                 AND enabled",
+            )?;
+            let mut failed = tx.prepare_cached("DELETE FROM upstream_checks WHERE id = ?1")?;
+            for (upstream, check) in checks {
+                let Some(check) = check else {
+                    failed.execute([upstream.id])?;
+                    continue;
+                };
+                passed.execute(rusqlite::params![
+                    upstream.id,
+                    check.exit_ip,
+                    check.country,
+                    check.city,
+                    check.latency_ms,
+                    check.checked,
+                    upstream.spec.scheme.as_str(),
+                    upstream.spec.host,
+                    upstream.spec.port,
+                    upstream.spec.username,
+                    upstream.spec.password,
+                ])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     pub fn delete_upstream(&self, id: i64) -> Result<bool> {
         let conn = self.conn.lock().unwrap();
         Ok(conn.execute("DELETE FROM upstreams WHERE id = ?1", [id])? > 0)
@@ -1169,6 +1260,45 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_passed_check_ends_with_the_proxy_it_was_about() {
+        let store = Store::open(":memory:").unwrap();
+        store.add_user("u", "p").unwrap();
+        let spec = crate::upstream::parse_line("10.0.0.1:1:u:p", crate::upstream::Scheme::Http);
+        let spec = spec.unwrap();
+        store.add_upstream("exit", &spec, None).unwrap();
+        let row = store.list_upstreams().unwrap().remove(0);
+        let check = UpstreamCheck {
+            exit_ip: Some("198.51.100.1".into()),
+            country: None,
+            city: None,
+            latency_ms: Some(7),
+            checked: 5,
+        };
+        let known = |store: &Store| store.upstream_checks().unwrap().remove(&row.id);
+        // Whoever changes the proxy, also without this code.
+        for (change, kept) in [
+            ("UPDATE upstreams SET name = 'x', group_name = 'g'", true),
+            ("UPDATE upstreams SET port = port", true),
+            ("UPDATE upstreams SET port = 2", false),
+            ("UPDATE upstreams SET password = NULL", false),
+            ("UPDATE upstreams SET enabled = 0", false),
+            ("DELETE FROM upstreams", false),
+        ] {
+            let before = store.list_upstreams().unwrap().remove(0);
+            let enabled = "UPDATE upstreams SET enabled = 1";
+            store.conn.lock().unwrap().execute_batch(enabled).unwrap();
+            let save = [(before, Some(check.clone()))];
+            store.save_upstream_checks(&save).unwrap();
+            assert_eq!(known(&store), Some(check.clone()));
+            store.conn.lock().unwrap().execute_batch(change).unwrap();
+            assert_eq!(known(&store).is_some(), kept, "{change}");
+            // A check of the proxy as it was before says nothing about it now.
+            store.save_upstream_checks(&save).unwrap();
+            assert_eq!(known(&store).is_some(), kept, "{change}");
+        }
+    }
 
     #[test]
     fn upstream_crud_dedupes_and_preserves_updates() -> Result<()> {

@@ -57,7 +57,7 @@ use crate::peers;
 use crate::proxy;
 use crate::socks5;
 use crate::store::Store;
-use crate::store::{AddUpstream, UpstreamUpdate};
+use crate::store::{AddUpstream, UpstreamCheck, UpstreamUpdate};
 use crate::tls;
 use crate::upstream::{self, UpstreamSpec};
 use crate::wire::{read_msg, write_msg};
@@ -104,6 +104,13 @@ const SESSION_CAP: usize = 10_000;
 const GEO_CACHE_CAP: usize = 10_000;
 /// How long somebody who tests an exit waits for its country.
 const GEO_PATIENCE: Duration = Duration::from_secs(2);
+/// An external proxy that passed a check at most this long (in seconds) before
+/// the hub started is used at once. It's checked again right away all the same.
+const RECENT_CHECK: i64 = 3600;
+/// How often passed checks are noted for the next start.
+const SAVE_CHECKS_EVERY: Duration = Duration::from_secs(300);
+/// A note about a proxy on which nothing has changed gets this old, in seconds.
+const CHECK_NOTE_AGE: i64 = 900;
 
 /// Bound on enrollment (control stream open + Hello) so a peer that finishes TLS
 /// then stalls cannot pin a connection + driver task indefinitely.
@@ -514,6 +521,8 @@ struct UpstreamRuntime {
     last_checked: AtomicI64,
     last_error: StdMutex<Option<String>>,
     probe_fails: AtomicU32,
+    /// In use because of a check before the hub started, none since.
+    recalled: AtomicBool,
     next_probe_at: AtomicI64,
     probe_lock: Arc<Mutex<()>>,
     /// True while a background probe task is already queued or running for this
@@ -545,6 +554,7 @@ impl UpstreamRuntime {
             last_checked: AtomicI64::new(0),
             last_error: StdMutex::new(None),
             probe_fails: AtomicU32::new(0),
+            recalled: AtomicBool::new(false),
             next_probe_at: AtomicI64::new(0),
             probe_lock: Arc::new(Mutex::new(())),
             probe_queued: Arc::new(AtomicBool::new(false)),
@@ -765,15 +775,17 @@ impl Hub {
             return;
         };
         let (hub, exit) = (self.clone(), Arc::downgrade(runtime));
+        let mut located = info.clone();
         let task = tokio::spawn(async move {
-            let geo = hub.place(&ip).await;
+            located.add_place(hub.place(&ip).await);
             if let Some(runtime) = exit.upgrade() {
                 let mut exit = runtime.exit.lock().unwrap();
                 if exit.exit_ip.as_ref() == Some(&ip) {
-                    exit.add_place(geo.clone());
+                    exit.country = located.country.clone();
+                    exit.city = located.city.clone();
                 }
             }
-            geo
+            (located.country, located.city)
         });
         // One question per exit is enough, also when the service is silent.
         let previous = runtime
@@ -807,16 +819,22 @@ impl Hub {
         mut result: Result<ProbeOk, String>,
         patience: Duration,
     ) -> Result<ProbeOk, String> {
-        if let Ok(info) = &mut result {
+        let mut noted = result.clone();
+        if let (Ok(info), Ok(noted)) = (&mut result, &mut noted) {
             if let Some(ip) = info.exit_ip.as_deref().filter(|_| !info.located()) {
                 // Before the exit is updated, so that it never lacks a country it had.
                 if let Some(geo) = self.known_place(ip).await {
-                    info.add_place(geo);
+                    info.add_place(geo.clone());
+                    noted.add_place(geo);
+                } else {
+                    let before = runtime.exit.lock().unwrap().clone();
+                    if before.exit_ip == info.exit_ip {
+                        noted.add_place((before.country, before.city));
+                    }
                 }
             }
         }
-        self.apply_probe_result(runtime, generation, result.clone())
-            .await;
+        self.apply_probe_result(runtime, generation, noted).await;
         if let Ok(info) = &mut result {
             self.locate(runtime, info, patience).await;
         }
@@ -826,7 +844,8 @@ impl Hub {
     /// Apply a finished probe's outcome to `runtime` if it is still the live
     /// entry at the same generation and remains enabled.
     ///
-    /// A `pending` upstream has never passed a probe, so there is no healthy
+    /// A `pending` upstream has never passed a probe (and a recalled one none since
+    /// the hub started), so there is no healthy
     /// state to protect from flapping — its first failure marks it `down`
     /// immediately so Prune can clear dead imports right away. A previously
     /// healthy or degraded upstream still requires `UNHEALTHY_AT` (3)
@@ -848,6 +867,7 @@ impl Hub {
             return;
         }
         runtime.last_checked.store(unix_now(), Ordering::Relaxed);
+        let recalled = runtime.recalled.swap(false, Ordering::Relaxed);
         match result {
             Ok(info) => {
                 runtime.probe_fails.store(0, Ordering::Relaxed);
@@ -885,7 +905,7 @@ impl Hub {
                     .store(unix_now() + retry_minutes * 60, Ordering::Relaxed);
                 *runtime.last_error.lock().unwrap() = Some(error);
                 let mut status = runtime.status.lock().unwrap();
-                if *status == "pending" || failures >= UNHEALTHY_AT {
+                if *status == "pending" || recalled || failures >= UNHEALTHY_AT {
                     *status = "down".to_string();
                 }
             }
@@ -933,6 +953,86 @@ impl Hub {
             }
         }
         current.retain(|id, _| seen.contains(id));
+        Ok(())
+    }
+
+    /// Take up which checks were passed before this start, and return them all.
+    async fn recall_checks(&self) -> Result<HashMap<i64, UpstreamCheck>> {
+        let checks = self.store.upstream_checks()?;
+        let now = unix_now();
+        for (id, runtime) in self.upstreams.lock().await.iter() {
+            let Some(check) = checks.get(id) else {
+                continue;
+            };
+            // One in the future says nothing about its age.
+            let recent = (0..=RECENT_CHECK).contains(&(now - check.checked));
+            if !recent || !runtime.stored.lock().unwrap().enabled {
+                continue;
+            }
+            *runtime.exit.lock().unwrap() = ProbeOk {
+                exit_ip: check.exit_ip.clone(),
+                country: check.country.clone(),
+                city: check.city.clone(),
+                latency_ms: check.latency_ms,
+            };
+            runtime.last_checked.store(check.checked, Ordering::Relaxed);
+            runtime.recalled.store(true, Ordering::Relaxed);
+            *runtime.status.lock().unwrap() = "healthy".to_string();
+        }
+        Ok(checks)
+    }
+
+    /// Note which proxies pass their checks. `saved` is what the store has.
+    async fn save_checks(&self, saved: &mut HashMap<i64, UpstreamCheck>) -> Result<()> {
+        let mut changes = Vec::new();
+        {
+            let upstreams = self.upstreams.lock().await;
+            saved.retain(|id, _| upstreams.contains_key(id));
+            for (id, runtime) in upstreams.iter() {
+                let stored = runtime.stored.lock().unwrap().clone();
+                let status = upstream_routing_status(runtime);
+                let in_use = matches!(status.as_str(), "healthy" | "degraded");
+                if in_use && runtime.probe_fails.load(Ordering::Relaxed) > 0 {
+                    continue; // The last check it passed was noted, this one wasn't.
+                }
+                let passed = in_use.then(|| {
+                    let exit = runtime.exit.lock().unwrap().clone();
+                    UpstreamCheck {
+                        exit_ip: exit.exit_ip,
+                        country: exit.country,
+                        city: exit.city,
+                        latency_ms: exit.latency_ms,
+                        checked: runtime.last_checked.load(Ordering::Relaxed),
+                    }
+                });
+                let changed = match (&passed, saved.get(id)) {
+                    (None, None) => false,
+                    (Some(now), Some(then)) => {
+                        now.exit_ip != then.exit_ip
+                            || now.country != then.country
+                            || now.checked - then.checked >= CHECK_NOTE_AGE
+                    }
+                    _ => true,
+                };
+                if changed {
+                    changes.push((stored, passed));
+                }
+            }
+        }
+        // In parts, because everybody who logs in waits for each of them.
+        for part in changes.chunks(1000) {
+            let (store, part) = (self.store.clone(), part.to_vec());
+            let part = tokio::task::spawn_blocking(move || {
+                store.save_upstream_checks(&part).map(|()| part)
+            })
+            .await??;
+            for (upstream, check) in part {
+                match check {
+                    Some(check) => saved.insert(upstream.id, check),
+                    None => saved.remove(&upstream.id),
+                };
+            }
+        }
         Ok(())
     }
 
@@ -2033,6 +2133,19 @@ async fn serve(
         last_auth: StdMutex::new(HashMap::new()),
     });
     hub.reload_upstreams().await?;
+    let mut saved = hub.recall_checks().await.unwrap_or_else(|error| {
+        tracing::warn!(%error, "could not read which proxies worked");
+        HashMap::new()
+    });
+    let save_hub = hub.clone();
+    tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(SAVE_CHECKS_EVERY).await;
+            if let Err(error) = save_hub.save_checks(&mut saved).await {
+                tracing::warn!(%error, "could not note which proxies work");
+            }
+        }
+    });
     if probe_results.is_none() {
         let probe_hub = hub.clone();
         tokio::spawn(async move {
@@ -5779,6 +5892,149 @@ mod tests {
             "healthy",
             "geo failure must not mark the upstream down"
         );
+    }
+
+    /// A hub that starts with the proxies in `store`, all of which leave from
+    /// 198.51.100.1. Where that is, takes a minute to find out: `land`.
+    async fn restarted_hub(store: &Arc<crate::store::Store>, land: &'static str) -> Arc<Hub> {
+        let mut hub = test_hub(
+            store.clone(),
+            Arc::new(|_| Box::pin(async { Err("unused".into()) })),
+        );
+        Arc::get_mut(&mut hub).unwrap().geo_lookup = Arc::new(move |_| {
+            Box::pin(async move {
+                tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+                Some((Some(land.into()), None))
+            })
+        });
+        hub.reload_upstreams().await.unwrap();
+        hub
+    }
+
+    fn passed() -> Result<ProbeOk, String> {
+        Ok(ProbeOk {
+            exit_ip: Some("198.51.100.1".into()),
+            ..ProbeOk::default()
+        })
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn proxies_that_worked_are_used_right_after_a_restart() {
+        let store = Arc::new(crate::store::Store::open(":memory:").unwrap());
+        store.add_user("u", "p").unwrap();
+        let names = [
+            "works",
+            "dead",
+            "unchecked",
+            "edited",
+            "off",
+            "old",
+            "future",
+        ];
+        let ids: Vec<_> = (0..names.len())
+            .map(|i| add_test_upstream(&store, names[i], 8080 + i as u16))
+            .collect();
+        let hub = restarted_hub(&store, "Oldland").await;
+        for (i, name) in names.iter().enumerate() {
+            match *name {
+                "unchecked" => {}
+                "dead" => hub.record_probe(ids[i], Err("refused".into())).await,
+                _ => hub.record_probe(ids[i], passed()).await,
+            }
+        }
+        tokio::time::sleep(std::time::Duration::from_secs(61)).await;
+        let mut saved = HashMap::new();
+        hub.save_checks(&mut saved).await.unwrap();
+        assert_eq!(saved, store.upstream_checks().unwrap());
+        assert_eq!(saved.len(), 5);
+        let spec = crate::upstream::parse_line("127.0.0.1:9", crate::upstream::Scheme::Http);
+        let edits = [
+            (ids[3], Some(spec.unwrap()), None),
+            (ids[4], None, Some(false)),
+        ];
+        for (id, spec, enabled) in &edits {
+            let update = crate::store::UpstreamUpdate {
+                spec: spec.as_ref(),
+                enabled: *enabled,
+                ..Default::default()
+            };
+            assert!(store.update_upstream(*id, update).unwrap());
+        }
+        for (id, age) in [(ids[5], super::RECENT_CHECK + 1), (ids[6], -60)] {
+            let row = store.get_upstream(id).unwrap().unwrap();
+            let mut check = saved[&id].clone();
+            check.checked = unix_now() - age;
+            store.save_upstream_checks(&[(row, Some(check))]).unwrap();
+        }
+
+        let hub = restarted_hub(&store, "Newland").await;
+        assert!(hub.snapshot().await.is_empty());
+        hub.recall_checks().await.unwrap();
+        let used =
+            |exits: Vec<super::ExitSnap>| exits.into_iter().map(|e| e.name).collect::<Vec<_>>();
+        assert_eq!(used(hub.snapshot().await), ["works"]);
+        assert_eq!(used(hub.snapshot_region("oldland").await), ["works"]);
+        // A check follows. The country is asked for again as well, and kept until
+        // there is an answer.
+        hub.record_probe(ids[0], passed()).await;
+        assert_eq!(used(hub.snapshot_region("oldland").await), ["works"]);
+        tokio::time::sleep(std::time::Duration::from_secs(61)).await;
+        assert!(hub.snapshot_region("oldland").await.is_empty());
+        assert_eq!(used(hub.snapshot_region("newland").await), ["works"]);
+        // From now on it takes three failures again. Until then the note about the
+        // last check it passed stays as it is.
+        hub.save_checks(&mut saved).await.unwrap();
+        let note = store.upstream_checks().unwrap()[&ids[0]].clone();
+        assert_eq!(note.country.as_deref(), Some("Newland"));
+        let runtime = hub.upstreams.lock().await[&ids[0]].clone();
+        for left in [1, 1, 0] {
+            hub.record_probe(ids[0], Err("refused".into())).await;
+            assert_eq!(hub.snapshot().await.len(), left);
+            if left == 1 {
+                let later = unix_now() + 2 * super::CHECK_NOTE_AGE;
+                runtime.last_checked.store(later, Ordering::Relaxed);
+                hub.save_checks(&mut saved).await.unwrap();
+                assert_eq!(store.upstream_checks().unwrap()[&ids[0]], note);
+            }
+        }
+
+        // One that no longer passes is not in use after the next start.
+        hub.save_checks(&mut saved).await.unwrap();
+        assert!(store.upstream_checks().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_proxy_that_worked_before_the_start_and_fails_now_is_down() {
+        let store = Arc::new(crate::store::Store::open(":memory:").unwrap());
+        store.add_user("u", "p").unwrap();
+        let id = add_test_upstream(&store, "exit", 8080);
+        let hub = restarted_hub(&store, "Land").await;
+        hub.record_probe(id, passed()).await;
+        hub.save_checks(&mut HashMap::new()).await.unwrap();
+        let hub = restarted_hub(&store, "Land").await;
+        hub.recall_checks().await.unwrap();
+        assert_eq!(hub.snapshot().await.len(), 1);
+        hub.record_probe(id, Err("refused".into())).await;
+        assert!(hub.snapshot().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn checks_are_written_only_when_they_say_something_new() {
+        let store = Arc::new(crate::store::Store::open(":memory:").unwrap());
+        store.add_user("u", "p").unwrap();
+        let id = add_test_upstream(&store, "exit", 8080);
+        let hub = restarted_hub(&store, "Land").await;
+        let runtime = hub.upstreams.lock().await[&id].clone();
+        let mut saved = HashMap::new();
+        hub.record_probe(id, passed()).await;
+        for (later, written) in [(0, true), (300, false), (600, false), (900, true)] {
+            hub.record_probe(id, passed()).await;
+            let checked = unix_now() + later;
+            runtime.last_checked.store(checked, Ordering::Relaxed);
+            hub.save_checks(&mut saved).await.unwrap();
+            let note = &store.upstream_checks().unwrap()[&id];
+            assert_eq!(note.checked == checked, written, "{later}");
+        }
     }
 
     #[tokio::test(start_paused = true)]
