@@ -18,11 +18,15 @@ use warren_proto::UdpDatagram;
 
 use crate::egress::Policy;
 
-/// Look a name up again when its address has been silent for this long.
+/// Look a name up again when its address answered before and has been silent for
+/// this long, and no more often than that.
+const SILENT: Duration = Duration::from_secs(10);
+/// The same when it never answered, as with programs that only send. And after a
+/// pause of this long: the server may have moved while nobody was asking.
 const KEPT: Duration = Duration::from_secs(60);
 /// Don't ask again this soon about a name that couldn't be looked up.
 const FAILED: Duration = Duration::from_secs(1);
-/// Names remembered per relay. The one due for a lookup first makes room.
+/// Names remembered per relay. The one used least recently makes room.
 const MAX_NAMES: usize = 256;
 /// Lookups at once, datagrams kept for each, and bytes kept for all of them. What
 /// is over that is lost, as datagrams are.
@@ -30,8 +34,7 @@ const MAX_LOOKUPS: usize = 32;
 const MAX_WAITING: usize = 64;
 const MAX_BYTES: usize = 256 * 1024;
 
-/// When each address last answered, if it did since it was looked up. Shared with
-/// whoever receives.
+/// When each address last answered, if it ever did. Shared with whoever receives.
 #[derive(Clone, Default)]
 pub struct Heard(Arc<Mutex<HashMap<IpAddr, Option<Instant>>>>);
 
@@ -51,10 +54,13 @@ impl Heard {
 struct Name {
     /// None until it has been looked up, and when that failed.
     ip: Option<IpAddr>,
-    /// Look it up again after this.
-    until: Instant,
+    /// When it was last looked up, or the answer to that came.
+    asked: Option<Instant>,
     /// A lookup is under way.
     asking: bool,
+    used: Instant,
+    /// When the first datagram since the last answer was sent.
+    unanswered: Option<Instant>,
     /// Datagrams that came before the address did.
     waiting: Vec<UdpDatagram>,
 }
@@ -102,19 +108,33 @@ where
             self.make_room();
             let new = Name {
                 ip: None,
-                until: now,
+                asked: None,
                 asking: false,
+                used: now,
+                unanswered: None,
                 waiting: Vec::new(),
             };
             self.known.insert(datagram.host.clone(), new);
         }
         let name = self.known.get_mut(&datagram.host)?;
-        if let Some(at) = name.ip.and_then(|ip| self.heard.last(ip)) {
-            name.until = name.until.max(at + KEPT);
+        name.used = now;
+        let heard = name.ip.and_then(|ip| self.heard.last(ip));
+        if name.unanswered.is_none() || heard > name.unanswered {
+            name.unanswered = Some(now);
         }
-        if now >= name.until && self.lookups.len() < MAX_LOOKUPS {
+        let silent = name.unanswered.is_some_and(|since| now >= since + SILENT);
+        let doubtful = heard.is_none_or(|at| silent || now >= at + KEPT);
+        let pause = match (name.ip, heard) {
+            // In case the answer never comes.
+            _ if name.asking => KEPT,
+            (None, _) => FAILED,
+            (_, None) => KEPT,
+            (_, Some(_)) => SILENT,
+        };
+        let due = name.asked.is_none_or(|at| now >= at + pause);
+        if doubtful && due && self.lookups.len() < MAX_LOOKUPS {
             name.asking = true;
-            name.until = now + KEPT;
+            name.asked = Some(now);
             let (host, lookup) = (datagram.host.clone(), (self.lookup)(datagram.host.clone()));
             self.lookups.spawn(async move { (host, lookup.await) });
         }
@@ -148,20 +168,25 @@ where
         };
         name.asking = false;
         let now = Instant::now();
-        name.until = now + FAILED;
+        name.asked = Some(now);
         // When this lookup failed, one that was found before is the best guess.
         if let Ok(addrs) = addrs {
             let mut ips = addrs.iter().map(|addr| addr.ip());
-            // Stay with a server that has answered, if it is still one of them.
+            // Stay with a server that answered before, if it is still one of them and
+            // hasn't been silent for long.
             let same = name.ip.filter(|old| {
-                let answered = self.heard.last(*old).is_some();
+                let lost = name.unanswered.is_some_and(|since| now >= since + KEPT);
+                let answered = self.heard.last(*old).is_some() && !lost;
                 answered && ips.clone().any(|ip| ip == *old)
             });
             let ok = |ip: &IpAddr| self.policy.check(*ip).is_ok();
-            name.ip = same.filter(ok).or_else(|| ips.find(ok));
-            if let Some(ip) = name.ip {
-                name.until = now + KEPT;
-                self.heard.0.lock().unwrap().insert(ip, None);
+            let new = same.filter(ok).or_else(|| ips.find(ok));
+            if new != name.ip {
+                name.unanswered = None;
+            }
+            name.ip = new;
+            if let Some(ip) = new {
+                self.heard.0.lock().unwrap().entry(ip).or_default();
             }
         }
         let waiting = std::mem::take(&mut name.waiting);
@@ -185,7 +210,7 @@ where
         if self.known.len() < MAX_NAMES {
             return;
         }
-        let first = self.known.iter().min_by_key(|(_, name)| name.until);
+        let first = self.known.iter().min_by_key(|(_, name)| name.used);
         if let Some(host) = first.map(|(host, _)| host.clone()) {
             let gone = self.known.remove(&host);
             self.waiting -= gone.map_or(0, |name| size(&name.waiting));
@@ -284,15 +309,15 @@ mod tests {
         assert_eq!(names.send(to("a.example", 1)).unwrap().0, addr(1));
         names.found().await;
         assert_eq!(names.send(to("a.example", 2)).unwrap().0, addr(1));
-        // Once it stops answering, whichever comes first is as good.
-        let mut servers = Vec::new();
-        for _ in 0..2 {
-            advance(KEPT).await;
-            names.send(to("a.example", 3));
-            names.found().await;
-            servers.push(names.send(to("a.example", 4)).unwrap().0);
+        // Once it stops answering, whichever comes first is as good, but not at once.
+        for (pause, expected) in [(SILENT, [1, 1]), (SILENT, [1, 1]), (KEPT, [1, 2])] {
+            for expected in expected {
+                advance(pause).await;
+                names.send(to("a.example", 3));
+                names.found().await;
+                assert_eq!(names.send(to("a.example", 4)).unwrap().0, addr(expected));
+            }
         }
-        assert_eq!(servers, [addr(1), addr(2)]);
     }
 
     #[tokio::test(start_paused = true)]
@@ -308,6 +333,104 @@ mod tests {
         assert_eq!(names.found().await, []);
         assert_eq!(names.send(to("a.example", 1)).unwrap().0, addr(2));
         assert_eq!(asked.load(Ordering::Relaxed), 2);
+    }
+
+    /// Lets a second pass, and all lookups that finish in it.
+    async fn a_second<L, F>(names: &mut Names<L>)
+    where
+        L: Fn(String) -> F,
+        F: Future<Output = io::Result<Vec<SocketAddr>>> + Send + 'static,
+    {
+        let all = async {
+            loop {
+                names.found().await;
+            }
+        };
+        let _ = timeout(Duration::from_secs(1), all).await;
+    }
+
+    /// Sends every second for `secs`. The server answers at `at`, and nowhere else.
+    /// Returns when the first datagram went to `then`.
+    async fn until_it_moves<L, F>(names: &mut Names<L>, secs: u64, at: u8, then: u8) -> Option<u64>
+    where
+        L: Fn(String) -> F,
+        F: Future<Output = io::Result<Vec<SocketAddr>>> + Send + 'static,
+    {
+        let mut moved = None;
+        for sec in 0..secs {
+            if let Some((to, _)) = names.send(to("a.example", 0)) {
+                if to == addr(at) {
+                    names.heard().from(to.ip());
+                }
+                if to == addr(then) {
+                    moved = moved.or(Some(sec));
+                }
+            }
+            a_second(names).await;
+        }
+        moved
+    }
+
+    /// A server that is at 1.1.1.1 until told to move, and how often it was asked for.
+    fn moving() -> (Arc<AtomicU8>, Arc<AtomicU8>, impl Fn(String) -> Lookup) {
+        let (place, asked) = (Arc::new(AtomicU8::new(1)), Arc::new(AtomicU8::new(0)));
+        let (at, count) = (place.clone(), asked.clone());
+        let lookup = move |_| -> Lookup {
+            count.fetch_add(1, Ordering::Relaxed);
+            let found = match at.load(Ordering::Relaxed) {
+                0 => Err(io::ErrorKind::NotFound.into()),
+                at => Ok(vec![addr(at)]),
+            };
+            Box::pin(std::future::ready(found))
+        };
+        (place, asked, lookup)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_server_that_moves_is_found_again() {
+        let (place, asked, lookup) = moving();
+        let mut names = Names::new(Policy::default(), lookup);
+        until_it_moves(&mut names, 100, 1, 1).await;
+        assert_eq!(asked.load(Ordering::Relaxed), 1);
+        // The name leads elsewhere, but the old address goes on answering.
+        place.store(2, Ordering::Relaxed);
+        assert_eq!(until_it_moves(&mut names, 100, 1, 2).await, None);
+        // Now it is silent.
+        let moved = until_it_moves(&mut names, 100, 2, 2).await.unwrap();
+        assert!((10..=11).contains(&moved), "{moved}");
+        // The name is gone, and the server silent: nowhere better to send to.
+        place.store(0, Ordering::Relaxed);
+        assert_eq!(until_it_moves(&mut names, 100, 9, 1).await, None);
+        // Until it comes back somewhere.
+        place.store(3, Ordering::Relaxed);
+        let moved = until_it_moves(&mut names, 100, 3, 3).await.unwrap();
+        assert!(moved <= 11, "{moved}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_program_that_only_sends_costs_one_lookup_a_minute() {
+        let (_, asked, lookup) = moving();
+        let mut names = Names::new(Policy::default(), lookup);
+        until_it_moves(&mut names, 600, 9, 9).await;
+        let asked = asked.load(Ordering::Relaxed);
+        assert!((9..=11).contains(&asked), "{asked}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn names_in_use_stay_and_the_others_make_room() {
+        let (_, _, lookup) = moving();
+        let mut names = Names::new(Policy::default(), lookup);
+        // An hour of a new name every second, beside one conversation.
+        for n in 0..3600 {
+            names.send(to("a.example", 0));
+            names.send(to(&format!("{n}.example"), 0));
+            a_second(&mut names).await;
+            assert!(names.known.contains_key("a.example"));
+            assert!(names.known.len() <= MAX_NAMES);
+            assert!(names.heard.0.lock().unwrap().len() <= MAX_NAMES + 1);
+            assert!(names.lookups.len() <= MAX_LOOKUPS);
+        }
+        assert!(!names.known.contains_key("3000.example"));
     }
 
     #[tokio::test(start_paused = true)]
