@@ -618,16 +618,20 @@ async fn a_confirmed_change_counts_for_every_later_request() {
     // proxies that are switched off, and that are deleted; then two that ask.
     let facts: Arc<Vec<Fact>> = Arc::new((0..5 * EACH + 2).map(|_| Fact::default()).collect());
     let (login, access) = (5 * EACH, 5 * EACH + 1);
-    let (ends, counted) = (
-        Instant::now() + Duration::from_millis(1500),
-        Arc::new(AtomicUsize::new(0)),
-    );
+    // Requests that saw no change under way. On a busy computer it takes longer
+    // until there are enough of them; a minute means that nothing moves.
+    let counted = Arc::new(AtomicUsize::new(0));
+    let (started, count) = (Instant::now(), counted.clone());
+    let done = move || {
+        let (took, counted) = (started.elapsed(), count.load(Ordering::Relaxed));
+        took > Duration::from_millis(1500) && counted >= 300 || took > Duration::from_secs(60)
+    };
     let mut tasks = tokio::task::JoinSet::new();
     let (link, _driver) = world.link(usize::MAX).await;
     for i in 0..5 * EACH {
         let (world, facts) = (world.clone(), facts.clone());
         world.works.lock().unwrap().insert(i, true);
-        let link = link.clone();
+        let (link, done) = (link.clone(), done.clone());
         tasks.spawn(async move {
             let mut rng = StdRng::seed_from_u64(i as u64);
             let place = Place {
@@ -683,7 +687,7 @@ async fn a_confirmed_change_counts_for_every_later_request() {
                 })
                 .await;
                 tokio::time::sleep(rest(&mut rng)).await;
-                if Instant::now() > ends {
+                if done() {
                     break;
                 }
                 fact.change(false, async {
@@ -722,7 +726,7 @@ async fn a_confirmed_change_counts_for_every_later_request() {
         });
     }
     for asks in [login, access] {
-        let facts = facts.clone();
+        let (facts, done) = (facts.clone(), done.clone());
         tasks.spawn(async move {
             let mut rng = StdRng::seed_from_u64(asks as u64);
             for turn in 0.. {
@@ -739,7 +743,7 @@ async fn a_confirmed_change_counts_for_every_later_request() {
                     }
                 };
                 facts[asks].change(on, change).await;
-                if on && Instant::now() > ends {
+                if on && done() {
                     break;
                 }
                 let rest = Duration::from_micros(rng.gen_range(0..15_000));
@@ -749,10 +753,11 @@ async fn a_confirmed_change_counts_for_every_later_request() {
     }
     for client in 0..8u64 {
         let (world, facts, counted) = (world.clone(), facts.clone(), counted.clone());
+        let done = done.clone();
         tasks.spawn(async move {
             let mut rng = StdRng::seed_from_u64(100 + client);
             let mut turn = 0;
-            while Instant::now() < ends {
+            while !done() {
                 turn += 1;
                 let host = format!("{client}-{turn}.test");
                 let wanted = rng.gen_range(0..5 * EACH);
