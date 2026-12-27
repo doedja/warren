@@ -15,9 +15,99 @@ use std::task::{ready, Context, Poll};
 
 use tokio::io::{copy_bidirectional, AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::{oneshot, watch};
-use tokio::time::{sleep, Duration, Instant, Sleep};
+use tokio::time::{sleep, sleep_until, Duration, Instant, Sleep};
 
 use crate::mux::MuxStream;
+
+/// The pieces of a running download follow each other more closely than this.
+const MOMENT: Duration = Duration::from_millis(100);
+
+/// How long to hold back the goodbye of a program at most, while they do.
+const HOLD: Duration = Duration::from_millis(250);
+
+/// Only for answers larger than this. The last piece of a page also comes just
+/// before its program closes, and that must not keep its places any longer.
+const LARGE: u64 = 64 * 1024;
+
+/// Copy both ways between a program and what it asks for.
+///
+/// The end of a program looks like it has only finished sending, until something
+/// more arrives for it: then its system answers with a reset. A stream to the hub or
+/// an exit can only be reset as long as no goodbye was said on it. So in the middle
+/// of a download the goodbye waits for the next pieces.
+pub async fn ask<P, S>(program: &mut P, target: &mut S) -> io::Result<(u64, u64)>
+where
+    P: AsyncRead + AsyncWrite + Unpin + ?Sized,
+    S: AsyncRead + AsyncWrite + Unpin + ?Sized,
+{
+    let mut target = Target {
+        stream: target,
+        size: 0,
+        last: None,
+        until: None,
+        timer: None,
+    };
+    copy_bidirectional(program, &mut target).await
+}
+
+struct Target<'a, S: ?Sized> {
+    stream: &'a mut S,
+    /// How much has come.
+    size: u64,
+    /// When the last piece came. None before the first and after the end.
+    last: Option<Instant>,
+    /// The goodbye is said by then, whatever comes.
+    until: Option<Instant>,
+    timer: Option<Pin<Box<Sleep>>>,
+}
+
+impl<S: AsyncRead + Unpin + ?Sized> AsyncRead for Target<'_, S> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let before = buf.filled().len();
+        ready!(Pin::new(&mut *self.stream).poll_read(cx, buf))?;
+        let more = buf.filled().len() - before;
+        self.size += more as u64;
+        self.last = (more > 0).then(Instant::now);
+        if more == 0 && self.timer.take().is_some() {
+            cx.waker().wake_by_ref(); // Nothing left to wait for.
+        }
+        Poll::Ready(Ok(()))
+    }
+}
+
+impl<S: AsyncWrite + Unpin + ?Sized> AsyncWrite for Target<'_, S> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        data: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut *self.stream).poll_write(cx, data)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut *self.stream).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let until = *self.until.get_or_insert_with(|| Instant::now() + HOLD);
+        while let Some(last) = self.last.filter(|_| self.size >= LARGE) {
+            let next = until.min(last + MOMENT);
+            if next <= Instant::now() {
+                break;
+            }
+            let timer = self
+                .timer
+                .get_or_insert_with(|| Box::pin(sleep_until(next)));
+            ready!(timer.as_mut().poll(cx));
+            self.timer = None;
+        }
+        Pin::new(&mut *self.stream).poll_shutdown(cx)
+    }
+}
 
 /// How long someone who has finished sending may leave the answer lying before
 /// they count as gone. Reading only shows here once half a window has been read, and
@@ -348,6 +438,157 @@ mod tests {
     use crate::mux::tests::{becomes, link, pair};
 
     const PATIENCE: Duration = Duration::from_secs(20);
+
+    /// A target that remembers when it was told goodbye.
+    struct Told {
+        stream: DuplexStream,
+        at: Arc<Mutex<Option<Instant>>>,
+    }
+
+    impl AsyncRead for Told {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.stream).poll_read(cx, buf)
+        }
+    }
+
+    impl AsyncWrite for Told {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            data: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            Pin::new(&mut self.stream).poll_write(cx, data)
+        }
+
+        fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.stream).poll_flush(cx)
+        }
+
+        fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            self.at.lock().unwrap().get_or_insert_with(Instant::now);
+            Pin::new(&mut self.stream).poll_shutdown(cx)
+        }
+    }
+
+    /// A program, the server it talks to, when that was told goodbye, and how it
+    /// went.
+    struct Asked {
+        program: DuplexStream,
+        server: DuplexStream,
+        told: Arc<Mutex<Option<Instant>>>,
+        asking: JoinHandle<io::Result<(u64, u64)>>,
+    }
+
+    impl Asked {
+        /// The program has got this much of the answer.
+        async fn after(size: usize) -> Asked {
+            let (mut program, mut near) = duplex(16 * 1024);
+            let (stream, mut server) = duplex(16 * 1024);
+            let told = Arc::new(Mutex::new(None));
+            let mut target = Told {
+                stream,
+                at: told.clone(),
+            };
+            let asking = tokio::spawn(async move { ask(&mut near, &mut target).await });
+            let (sent, mut got) = (vec![1; size], vec![0; size]);
+            let (sending, getting) =
+                tokio::join!(server.write_all(&sent), program.read_exact(&mut got));
+            sending.unwrap();
+            getting.unwrap();
+            Asked {
+                program,
+                server,
+                told,
+                asking,
+            }
+        }
+    }
+
+    /// The end of a program in the middle of a download. Only what comes next shows
+    /// that it's gone, and if a goodbye was said before that, it was in vain.
+    #[tokio::test(start_paused = true)]
+    async fn a_program_that_is_gone_says_no_goodbye() {
+        let mut asked = Asked::after(LARGE as usize).await;
+        drop(asked.program);
+        sleep(MOMENT / 2).await;
+        asked.server.write_all(b"next").await.unwrap();
+        assert!(asked.asking.await.unwrap().is_err());
+        assert_eq!(*asked.told.lock().unwrap(), None);
+    }
+
+    /// When does the server hear that a program has finished sending?
+    #[tokio::test(start_paused = true)]
+    async fn a_goodbye_waits_only_in_the_middle_of_a_download() {
+        let (page, large) = (LARGE as usize - 1, LARGE as usize);
+        let (now, short, long) = (Duration::ZERO, MOMENT / 5, MOMENT * 2);
+        for (size, quiet_before, pieces_every, hears_after) in [
+            // Before anything has come, and after a page: at once.
+            (0, now, None, now),
+            (0, now, Some(short), now),
+            (page, now, None, now),
+            // Nothing came lately.
+            (large, long, None, now),
+            (large, long, Some(short), now),
+            // Nothing comes any more, or not for long.
+            (large, now, None, MOMENT),
+            (large, now, Some(long), MOMENT),
+            // More and more comes.
+            (large, now, Some(short), HOLD),
+        ] {
+            let mut asked = Asked::after(size).await;
+            sleep(quiet_before).await;
+            let start = Instant::now();
+            asked.program.write_all(b"bye").await.unwrap();
+            asked.program.shutdown().await.unwrap();
+            let mut more = 0;
+            for _ in 0..50 {
+                if pieces_every.is_some() {
+                    asked.server.write_all(&[2; 100]).await.unwrap();
+                    more += 100;
+                }
+                sleep(pieces_every.unwrap_or(short)).await;
+            }
+            let case = format!("{size} bytes, quiet for {quiet_before:?}, then {pieces_every:?}");
+            let heard = asked.told.lock().unwrap().expect(&case) - start;
+            let off = heard.abs_diff(hears_after);
+            assert!(off <= Duration::from_millis(2), "{case}: {heard:?}");
+            // The server got it all, and so does the program.
+            let mut request = [0; 3];
+            asked.server.read_exact(&mut request).await.unwrap();
+            assert_eq!(&request, b"bye");
+            assert_eq!(asked.server.read(&mut request).await.unwrap(), 0);
+            drop(asked.server);
+            let mut answer = Vec::new();
+            asked.program.read_to_end(&mut answer).await.unwrap();
+            assert_eq!(answer, vec![2; more], "{case}");
+            let sizes = asked.asking.await.unwrap().unwrap();
+            assert_eq!(sizes, (3, (size + more) as u64), "{case}");
+        }
+    }
+
+    /// Whoever goes first, nobody waits once the answer has ended.
+    #[tokio::test(start_paused = true)]
+    async fn after_the_end_of_an_answer_goodbye_is_said_at_once() {
+        for program_first in [true, false] {
+            let mut asked = Asked::after(LARGE as usize).await;
+            let start = Instant::now();
+            if program_first {
+                asked.program.shutdown().await.unwrap();
+                sleep(Duration::from_millis(10)).await;
+                asked.server.shutdown().await.unwrap();
+            } else {
+                asked.server.shutdown().await.unwrap();
+                assert_eq!(asked.program.read(&mut [0]).await.unwrap(), 0);
+                asked.program.shutdown().await.unwrap();
+            }
+            asked.asking.await.unwrap().unwrap();
+            assert!(start.elapsed() < Duration::from_millis(20));
+        }
+    }
 
     /// Serve the far end of a stream. Returns the other end of what answers, and how
     /// it went.

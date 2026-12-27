@@ -27,7 +27,7 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddrV4};
 use std::sync::{Arc, Mutex};
 
 use anyhow::Result;
-use tokio::io::{copy_bidirectional, split, AsyncRead, AsyncWrite};
+use tokio::io::{split, AsyncRead, AsyncWrite};
 use tokio::sync::{mpsc, watch};
 use tokio::time::{sleep, timeout, Duration, Instant};
 use warren_proto::{Exit, UdpDatagram};
@@ -37,6 +37,7 @@ use crate::ipc::Interface;
 use crate::link::{self, LinkState};
 use crate::peers::{ip_addr, RESOLVER};
 use crate::router::{Router, Stream};
+use crate::splice;
 use crate::wire::{read_msg, write_msg};
 use names::Names;
 use packet::{Flow, Packet};
@@ -390,7 +391,7 @@ impl Engine {
                 }
             };
             if let Ok(mut stream) = engine.tcp.accept(flow, syn) {
-                let _ = copy_bidirectional(&mut stream, &mut target).await;
+                let _ = splice::ask(&mut stream, &mut target).await;
             }
         });
     }

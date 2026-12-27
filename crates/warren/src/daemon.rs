@@ -4,7 +4,7 @@
 use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result};
-use tokio::io::{copy_bidirectional, AsyncReadExt};
+use tokio::io::AsyncReadExt;
 use tokio::sync::watch;
 use tokio::time::{sleep, timeout, Duration};
 use warren_proto::Exit;
@@ -17,7 +17,7 @@ use crate::node::{Agent, Backoff, LinkConfig, LinkEnd, LinkEvents};
 use crate::peers::{dashboard, device_ref, label};
 use crate::router::{Router, Stream};
 use crate::settings::{Paths, Settings};
-use crate::{localproxy, net, service, tray};
+use crate::{localproxy, net, service, splice, tray};
 
 /// How often a device asks whether it has been approved. The hub refuses two
 /// handshakes in the same second.
@@ -312,7 +312,7 @@ impl Daemon {
             return;
         }
         if let Some(mut target) = dialed {
-            let _ = copy_bidirectional(&mut stream, &mut target).await;
+            let _ = splice::ask(&mut stream, &mut target).await;
         }
     }
 

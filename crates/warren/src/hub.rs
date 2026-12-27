@@ -38,7 +38,7 @@ use axum::routing::{delete, get, patch, post};
 use axum::{Json, Router};
 use clap::Args;
 use serde::{Deserialize, Serialize};
-use tokio::io::{copy_bidirectional, split, AsyncReadExt, AsyncWriteExt};
+use tokio::io::{split, AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::sync::{mpsc, oneshot, watch, Mutex, Notify};
 use tokio::time::{timeout, Duration};
@@ -58,6 +58,7 @@ use crate::mux::{self, MuxStream};
 use crate::peers;
 use crate::proxy;
 use crate::socks5;
+use crate::splice;
 use crate::store::Store;
 use crate::store::{AddUpstream, Joined, Joining, UpstreamCheck, UpstreamUpdate};
 use crate::tls;
@@ -3104,7 +3105,7 @@ async fn handle_client(mut client: TcpStream, hub: Arc<Hub>) -> Result<()> {
         Mode::Socks5 => socks5::write_reply(&mut client, socks5::REP_SUCCESS).await?,
         Mode::Http(head) => stream.write_all(head).await?,
     }
-    if let Ok((a, b)) = copy_bidirectional(&mut client, stream).await {
+    if let Ok((a, b)) = splice::ask(&mut client, stream).await {
         hub.add_exit_bytes(&connected.exit, &base_user, a + b).await;
     }
     Ok(())
