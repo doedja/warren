@@ -3574,11 +3574,11 @@ async fn api_import_upstreams(
         })?;
     let parsed = upstream::parse_list(&req.text, scheme);
     let existing = ctx.hub.store.list_upstreams().map_err(ise)?;
-    let mut reserved_names: std::collections::HashSet<String> = existing
-        .iter()
-        .map(|row| row.name.to_ascii_lowercase())
-        .collect();
-    let mut seen_specs = Vec::<UpstreamSpec>::new();
+    let mut known = HashMap::new();
+    for row in &existing {
+        known.entry(row.spec.endpoint()).or_insert(Some(row));
+    }
+    let mut taken = ctx.hub.store.names().map_err(ise)?;
     let mut results = Vec::with_capacity(parsed.len());
     let mut batch = Vec::<(usize, String, UpstreamSpec, Option<String>)>::new();
     let mut imported = 0;
@@ -3602,44 +3602,25 @@ async fn api_import_upstreams(
                 continue;
             }
         };
-        let matches_spec = |candidate: &UpstreamSpec| {
-            candidate.scheme == spec.scheme
-                && candidate.host.eq_ignore_ascii_case(&spec.host)
-                && candidate.port == spec.port
-                && candidate.username == spec.username
-        };
-        if let Some(row) = existing.iter().find(|row| matches_spec(&row.spec)) {
+        // Known already, or from an earlier line.
+        if let Some(row) = known.get(&spec.endpoint()) {
             duplicates += 1;
             results.push(ImportResult {
                 line,
                 status: "duplicate".into(),
                 endpoint: Some(spec.to_url(true)),
-                id: Some(row.id),
-                name: Some(row.name.clone()),
+                id: row.map(|row| row.id),
+                name: row.map(|row| row.name.clone()),
                 error: None,
             });
             continue;
         }
-        if seen_specs.iter().any(matches_spec) {
-            duplicates += 1;
-            results.push(ImportResult {
-                line,
-                status: "duplicate".into(),
-                endpoint: Some(spec.to_url(true)),
-                id: None,
-                name: None,
-                error: None,
-            });
-            continue;
-        }
-        seen_specs.push(spec.clone());
+        known.insert(spec.endpoint(), None);
 
         let base_name = spec.default_name();
         let mut name = base_name.clone();
         let mut suffix = 2;
-        while reserved_names.contains(&name.to_ascii_lowercase())
-            || ctx.hub.store.name_taken(&name).map_err(ise)?
-        {
+        while taken.contains(&name.to_ascii_lowercase()) {
             let ending = format!("-{suffix}");
             name = format!(
                 "{}{}",
@@ -3648,7 +3629,7 @@ async fn api_import_upstreams(
             );
             suffix += 1;
         }
-        reserved_names.insert(name.to_ascii_lowercase());
+        taken.insert(name.to_ascii_lowercase());
         let endpoint = Some(spec.to_url(true));
         if dry_run {
             results.push(ImportResult {

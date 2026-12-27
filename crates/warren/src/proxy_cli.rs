@@ -1,8 +1,9 @@
 //! CLI commands for managing upstream proxies.
 
 use crate::store::{AddUpstream, Store};
-use crate::upstream::{parse_list, Scheme};
+use crate::upstream::{parse_list, ParseError, Scheme, UpstreamSpec};
 use anyhow::{Context, Result};
+use std::collections::{HashMap, HashSet};
 use std::io::{self, Read};
 
 /// Import proxies from a file or stdin.
@@ -26,59 +27,31 @@ pub fn import_proxies(
     if !store.auth_required()? {
         anyhow::bail!("{}", crate::store::NO_PROXY_USERS_ERR);
     }
+    if let Some(group) = &group {
+        Store::validate_group_name(group)?;
+    }
     let parsed = parse_list(&content, scheme);
 
     let mut imported = 0;
     let mut duplicates = 0;
     let mut errors = 0;
 
-    for (line_num, result) in parsed {
-        match result {
-            Ok(spec) => {
-                let name = spec.default_name();
-                // Try to generate unique name with suffix
-                let mut candidate = name.clone();
-                let mut suffix = 2;
-                while store.name_taken(&candidate)? {
-                    candidate = format!(
-                        "{}-{}",
-                        name.trim_end_matches(|c: char| c.is_ascii_digit() || c == '-'),
-                        suffix
-                    );
-                    if candidate.len() > 63 {
-                        // Truncate to make room
-                        let base = name.chars().take(60).collect::<String>();
-                        candidate = format!("{}-{}", base, suffix);
-                    }
-                    suffix += 1;
-                    if suffix > 100 {
-                        println!("line {}: error: too many name collisions", line_num);
-                        errors += 1;
-                        break;
-                    }
+    for lines in parsed.chunks(BATCH) {
+        let outcomes = import_batch(&store, lines, group.as_deref())?;
+        for ((line_num, _), outcome) in lines.iter().zip(outcomes) {
+            match outcome {
+                Outcome::Imported(name, id) => {
+                    println!("imported {name} (id={id})");
+                    imported += 1;
                 }
-                if suffix > 100 {
-                    continue;
+                Outcome::Duplicate(name, id) => {
+                    println!("line {line_num}: duplicate of {name} (id={id})");
+                    duplicates += 1;
                 }
-
-                match store.add_upstream(&candidate, &spec, group.as_deref())? {
-                    AddUpstream::Inserted(id) => {
-                        println!("imported {} (id={})", candidate, id);
-                        imported += 1;
-                    }
-                    AddUpstream::Duplicate(id) => {
-                        let existing = store.get_upstream(id)?.unwrap();
-                        println!(
-                            "line {}: duplicate of {} (id={})",
-                            line_num, existing.name, id
-                        );
-                        duplicates += 1;
-                    }
+                Outcome::Error(error) => {
+                    println!("line {line_num}: error: {error}");
+                    errors += 1;
                 }
-            }
-            Err(e) => {
-                println!("line {}: error: {}", line_num, e);
-                errors += 1;
             }
         }
     }
@@ -92,6 +65,85 @@ pub fn import_proxies(
     );
 
     Ok(())
+}
+
+/// How many proxies to add at a time. All of them are written to the disk once,
+/// and only for so long does everyone else wait for the database.
+const BATCH: usize = 1000;
+
+type Line = (usize, std::result::Result<UpstreamSpec, ParseError>);
+
+/// What became of a line: the proxy's name and id, or what is wrong with it.
+enum Outcome {
+    Imported(String, i64),
+    Duplicate(String, i64),
+    Error(String),
+}
+
+/// Add the proxies of these lines, or none of them if it fails.
+fn import_batch(store: &Store, lines: &[Line], group: Option<&str>) -> Result<Vec<Outcome>> {
+    let existing = store.list_upstreams()?;
+    let mut known: HashSet<_> = existing.iter().map(|row| row.spec.endpoint()).collect();
+    let mut names: HashMap<i64, String> =
+        existing.into_iter().map(|row| (row.id, row.name)).collect();
+    let mut taken = store.names()?;
+    let mut rows = Vec::new();
+    let mut errors = Vec::new();
+    for (_, line) in lines {
+        let name = match line {
+            // The store tells whose duplicate it is, so it gets no name.
+            Ok(spec) if !known.insert(spec.endpoint()) => Ok(String::new()),
+            Ok(spec) => unique_name(spec, &taken),
+            Err(error) => Err(error.to_string()),
+        };
+        if let (Ok(name), Ok(spec)) = (&name, line) {
+            taken.insert(name.to_ascii_lowercase());
+            rows.push((name.clone(), spec.clone(), group.map(str::to_string)));
+        }
+        errors.push(name.err());
+    }
+    let mut added = store.add_upstreams(&rows)?.into_iter().zip(rows);
+    let outcome = |error: Option<String>| match error {
+        Some(error) => Outcome::Error(error),
+        None => match added.next().expect("one answer for each row") {
+            (Ok(AddUpstream::Inserted(id)), (name, ..)) => {
+                names.insert(id, name.clone());
+                Outcome::Imported(name, id)
+            }
+            (Ok(AddUpstream::Duplicate(id)), _) => {
+                Outcome::Duplicate(names.get(&id).cloned().unwrap_or_default(), id)
+            }
+            (Err(error), _) => Outcome::Error(error),
+        },
+    };
+    Ok(errors.into_iter().map(outcome).collect())
+}
+
+/// The proxy's own name, or with a number if that is taken.
+fn unique_name(
+    spec: &UpstreamSpec,
+    taken: &HashSet<String>,
+) -> std::result::Result<String, String> {
+    let name = spec.default_name();
+    let mut candidate = name.clone();
+    let mut suffix = 2;
+    while taken.contains(&candidate.to_ascii_lowercase()) {
+        candidate = format!(
+            "{}-{}",
+            name.trim_end_matches(|c: char| c.is_ascii_digit() || c == '-'),
+            suffix
+        );
+        if candidate.len() > 63 {
+            // Truncate to make room
+            let base = name.chars().take(60).collect::<String>();
+            candidate = format!("{}-{}", base, suffix);
+        }
+        suffix += 1;
+        if suffix > 100 {
+            return Err("too many name collisions".into());
+        }
+    }
+    Ok(candidate)
 }
 
 /// List all upstream proxies.
@@ -172,6 +224,8 @@ pub async fn spawn_proxy_file_watch(
 
     let store = Store::open(&db_path)?;
 
+    // Before the import, so that a change during it isn't missed.
+    let mut last_mtime = get_mtime(&proxy_file).ok();
     // Initial import
     match import_from_file(&store, &proxy_file, default_scheme).await {
         Ok((imported, duplicates, errors)) => {
@@ -188,11 +242,14 @@ pub async fn spawn_proxy_file_watch(
         }
         Err(e) => {
             tracing::warn!(path = %proxy_file, error = %e, "failed to import proxy file");
+            // Try again, unless someone has to do something first.
+            if !e.to_string().contains(crate::store::NO_PROXY_USERS_ERR) {
+                last_mtime = None;
+            }
         }
     }
 
     // Poll for changes every 30s
-    let mut last_mtime = get_mtime(&proxy_file).ok();
     let mut ticker = interval(Duration::from_secs(30));
 
     loop {
@@ -244,46 +301,16 @@ async fn import_from_file(
     let mut duplicates = 0;
     let mut errors = 0;
 
-    for (_line_num, result) in parsed {
-        match result {
-            Ok(spec) => {
-                let name = spec.default_name();
-                let mut candidate = name.clone();
-                let mut suffix = 2;
-
-                // Generate unique name
-                while store.name_taken(&candidate).unwrap_or(false) {
-                    candidate = format!(
-                        "{}-{}",
-                        name.trim_end_matches(|c: char| c.is_ascii_digit() || c == '-'),
-                        suffix
-                    );
-                    if candidate.len() > 63 {
-                        let base = name.chars().take(60).collect::<String>();
-                        candidate = format!("{}-{}", base, suffix);
-                    }
-                    suffix += 1;
-                    if suffix > 100 {
-                        errors += 1;
-                        break;
-                    }
-                }
-
-                if suffix <= 100 {
-                    match store.add_upstream(&candidate, &spec, None) {
-                        Ok(AddUpstream::Inserted(_)) => imported += 1,
-                        Ok(AddUpstream::Duplicate(_)) => duplicates += 1,
-                        Err(e) if e.to_string().contains(crate::store::NO_PROXY_USERS_ERR) => {
-                            return Err(io::Error::other(crate::store::NO_PROXY_USERS_ERR));
-                        }
-                        Err(_) => errors += 1,
-                    }
-                }
-            }
-            Err(_) => {
-                errors += 1;
+    for lines in parsed.chunks(BATCH) {
+        for outcome in import_batch(store, lines, None).map_err(io::Error::other)? {
+            match outcome {
+                Outcome::Imported(..) => imported += 1,
+                Outcome::Duplicate(..) => duplicates += 1,
+                Outcome::Error(_) => errors += 1,
             }
         }
+        // Let the hub do other things on this thread too.
+        tokio::task::yield_now().await;
     }
 
     Ok((imported, duplicates, errors))
@@ -399,6 +426,78 @@ mod tests {
         assert_eq!(upstreams.len(), 0);
 
         // Cleanup
+        let _ = std::fs::remove_file(&db_path);
+        let _ = std::fs::remove_file(&file_path);
+        Ok(())
+    }
+
+    fn outcomes(store: &Store, text: &str) -> Vec<String> {
+        let parsed = parse_list(text, Scheme::Http);
+        let outcomes = import_batch(store, &parsed, None).unwrap();
+        let told = outcomes.into_iter().map(|outcome| match outcome {
+            Outcome::Imported(name, id) => format!("{name} is {id}"),
+            Outcome::Duplicate(name, id) => format!("again {name}, {id}"),
+            Outcome::Error(error) => error,
+        });
+        told.collect()
+    }
+
+    #[test]
+    fn a_batch_names_its_proxies_and_tells_duplicates() -> Result<()> {
+        let store = Store::open(":memory:")?;
+        store.add_user("u", "p")?;
+        store.approve_node("key", "HTTP-two-1", true)?;
+        let list = "one:1\nONE:1\na:x@one:1\nb:x@one:1\ntwo:1\nb:other@One:1\none:port\n";
+        assert_eq!(
+            outcomes(&store, list),
+            [
+                "http-one-1 is 1",
+                "again http-one-1, 1",
+                "http-one-2 is 2",
+                "http-one-3 is 3",
+                "http-two-2 is 4",
+                "again http-one-3, 3",
+                &parse_list("one:port", Scheme::Http)[0]
+                    .1
+                    .as_ref()
+                    .unwrap_err()
+                    .to_string(),
+            ]
+        );
+        // The numbers go up to 99.
+        let list: String = (0..100).map(|n| format!("u{n}:x@one:1\n")).collect();
+        let told = outcomes(&store, &list);
+        assert_eq!(told[95], "http-one-99 is 100");
+        assert_eq!(told[96], "too many name collisions");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn an_import_that_was_cut_off_is_finished_the_next_time() -> Result<()> {
+        let temp_dir = std::env::temp_dir();
+        let db_path = temp_dir.join(format!("test-{}.db", rand::random::<u64>()));
+        let file_path = temp_dir.join(format!("test-{}.txt", rand::random::<u64>()));
+        let (db, file) = (db_path.to_str().unwrap(), file_path.to_str().unwrap());
+        let store = Store::open(db)?;
+        store.add_user("u", "p")?;
+        let list: String = (0..2500).map(|n| format!("p{n}.example:80\n")).collect();
+        std::fs::write(&file_path, list)?;
+
+        let other = rusqlite::Connection::open(&db_path)?;
+        other.execute_batch(
+            "CREATE TRIGGER full BEFORE INSERT ON upstreams WHEN NEW.host = 'p1700.example'
+             BEGIN SELECT RAISE(ABORT, 'disk full'); END;",
+        )?;
+        let error = import_from_file(&store, file, Scheme::Http).await;
+        assert!(error.unwrap_err().to_string().contains("disk full"));
+        // The first thousand, and nothing of the second.
+        assert_eq!(store.list_upstreams()?.len(), 1000);
+        assert!(import_proxies(file, None, Scheme::Http, db).is_err());
+        assert_eq!(store.list_upstreams()?.len(), 1000);
+
+        other.execute_batch("DROP TRIGGER full;")?;
+        let done = import_from_file(&store, file, Scheme::Http).await?;
+        assert_eq!(done, (1500, 1000, 0));
         let _ = std::fs::remove_file(&db_path);
         let _ = std::fs::remove_file(&file_path);
         Ok(())

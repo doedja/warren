@@ -2,7 +2,7 @@ use crate::peers::{self, DeviceRef};
 use crate::upstream::UpstreamSpec;
 use anyhow::Result;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
@@ -159,6 +159,26 @@ fn upstream_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<StoredUpstream
         enabled: row.get(8)?,
         created: row.get(9)?,
     })
+}
+
+fn read_upstreams(conn: &Connection) -> Result<Vec<StoredUpstream>> {
+    let mut stmt = conn.prepare(
+        "SELECT id, name, scheme, host, port, username, password, group_name, enabled, created
+         FROM upstreams ORDER BY id",
+    )?;
+    let rows = stmt.query_map([], upstream_from_row)?;
+    rows.collect::<rusqlite::Result<Vec<_>>>()
+        .map_err(Into::into)
+}
+
+/// The names of both exit kinds in lowercase, for many questions at once. See
+/// [`name_taken`].
+fn names(conn: &Connection) -> Result<HashSet<String>> {
+    let mut stmt =
+        conn.prepare("SELECT name FROM upstreams UNION ALL SELECT name FROM node_keys")?;
+    let names = stmt.query_map([], |row| row.get::<_, String>(0))?;
+    let names = names.map(|name| Ok(name?.to_ascii_lowercase()));
+    names.collect()
 }
 
 fn upstream_id(conn: &Connection, spec: &UpstreamSpec) -> Result<Option<i64>> {
@@ -701,14 +721,7 @@ impl Store {
     }
 
     pub fn list_upstreams(&self) -> Result<Vec<StoredUpstream>> {
-        let conn = self.conn.lock().unwrap();
-        let mut stmt = conn.prepare(
-            "SELECT id, name, scheme, host, port, username, password, group_name, enabled, created
-             FROM upstreams ORDER BY id",
-        )?;
-        let rows = stmt.query_map([], upstream_from_row)?;
-        rows.collect::<rusqlite::Result<Vec<_>>>()
-            .map_err(Into::into)
+        read_upstreams(&self.conn.lock().unwrap())
     }
 
     pub fn get_upstream(&self, id: i64) -> Result<Option<StoredUpstream>> {
@@ -787,6 +800,8 @@ impl Store {
     }
 
     /// Import valid proxy rows atomically after the API has checked parser-level errors.
+    /// What is there already is read once, not for each row: everyone who needs the
+    /// database waits for this.
     pub fn add_upstreams(
         &self,
         rows: &[(String, UpstreamSpec, Option<String>)],
@@ -797,10 +812,20 @@ impl Store {
         if users == 0 {
             anyhow::bail!("{NO_PROXY_USERS_ERR}");
         }
+        let mut known = HashMap::new();
+        for row in read_upstreams(&tx)? {
+            known.entry(row.spec.endpoint()).or_insert(row.id);
+        }
+        let mut names = names(&tx)?;
+        let mut insert = tx.prepare(
+            "INSERT INTO upstreams
+             (name, scheme, host, port, username, password, group_name, enabled, created)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 1, ?8)",
+        )?;
         let mut outcomes = Vec::with_capacity(rows.len());
         for (name, spec, group) in rows {
-            if let Some(id) = upstream_id(&tx, spec)? {
-                outcomes.push(Ok(AddUpstream::Duplicate(id)));
+            if let Some(id) = known.get(&spec.endpoint()) {
+                outcomes.push(Ok(AddUpstream::Duplicate(*id)));
                 continue;
             }
             if let Err(error) = validate_upstream_name(name) {
@@ -813,27 +838,25 @@ impl Store {
                     continue;
                 }
             }
-            if name_taken(&tx, name, None, None)? {
+            if names.contains(&name.to_ascii_lowercase()) {
                 outcomes.push(Err("exit name is already in use".to_string()));
                 continue;
             }
-            tx.execute(
-                "INSERT INTO upstreams
-                 (name, scheme, host, port, username, password, group_name, enabled, created)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 1, ?8)",
-                rusqlite::params![
-                    name,
-                    spec.scheme.as_str(),
-                    spec.host,
-                    spec.port,
-                    spec.username,
-                    spec.password,
-                    group,
-                    Self::now()
-                ],
-            )?;
-            outcomes.push(Ok(AddUpstream::Inserted(tx.last_insert_rowid())));
+            let id = insert.insert(rusqlite::params![
+                name,
+                spec.scheme.as_str(),
+                spec.host,
+                spec.port,
+                spec.username,
+                spec.password,
+                group,
+                Self::now()
+            ])?;
+            known.insert(spec.endpoint(), id);
+            names.insert(name.to_ascii_lowercase());
+            outcomes.push(Ok(AddUpstream::Inserted(id)));
         }
+        drop(insert);
         tx.commit()?;
         Ok(outcomes)
     }
@@ -847,6 +870,11 @@ impl Store {
     pub fn name_taken(&self, name: &str) -> Result<bool> {
         let conn = self.conn.lock().unwrap();
         name_taken(&conn, name, None, None)
+    }
+
+    /// The names [`Store::name_taken`] is true for, in lowercase.
+    pub fn names(&self) -> Result<HashSet<String>> {
+        names(&self.conn.lock().unwrap())
     }
 
     pub fn auth_required(&self) -> Result<bool> {
@@ -1243,6 +1271,67 @@ mod tests {
             store.list_upstreams()?.is_empty(),
             "the first row must roll back when the batch fails"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn many_upstreams_at_once_are_added_like_one_by_one() -> Result<()> {
+        use rand::{seq::SliceRandom, Rng, SeedableRng};
+        for seed in 0..100 {
+            let mut rng = rand::rngs::StdRng::seed_from_u64(seed);
+            let mut rows = Vec::new();
+            for _ in 0..30 {
+                // Few of each, so that they meet in all ways.
+                let mut any = |of: &[&str]| of.choose(&mut rng).unwrap().to_string();
+                let name = any(&[
+                    "a",
+                    "A",
+                    "b",
+                    "c",
+                    "d",
+                    "e",
+                    "Phone",
+                    "not valid",
+                    "x-type-y",
+                ]);
+                let group = any(&["", "", "g", "no good"]);
+                let url = format!(
+                    "{}://{}{}:{}",
+                    any(&["http", "socks5"]),
+                    any(&["", "u:1@", "u:2@", "U:1@"]),
+                    any(&["host", "Host", "other"]),
+                    any(&["1", "2"]),
+                );
+                let spec = crate::upstream::parse_line(&url, crate::upstream::Scheme::Http);
+                rows.push((name, spec.unwrap(), Some(group).filter(|g| !g.is_empty())));
+            }
+            let new = || -> Result<Store> {
+                let store = Store::open(":memory:")?;
+                store.add_user("u", "p")?;
+                store.approve_node("key", "phone", true)?;
+                store.add_upstream("b", &rows[0].1, None)?;
+                Ok(store)
+            };
+            let (one_by_one, at_once) = (new()?, new()?);
+            let expected: Vec<_> = rows
+                .iter()
+                .map(|(name, spec, group)| {
+                    let added = one_by_one.add_upstream(name, spec, group.as_deref());
+                    added.map_err(|error| error.to_string())
+                })
+                .collect();
+            let (first, second) = rows.split_at(rng.gen_range(0..30));
+            let mut outcomes = at_once.add_upstreams(first)?;
+            outcomes.extend(at_once.add_upstreams(second)?);
+            assert_eq!(outcomes, expected);
+            let list = |store: &Store| -> Result<Vec<_>> {
+                let rows = store.list_upstreams()?.into_iter();
+                Ok(rows
+                    .map(|row| (row.id, row.name, row.spec, row.group))
+                    .collect())
+            };
+            assert_eq!(list(&at_once)?, list(&one_by_one)?);
+        }
         Ok(())
     }
 

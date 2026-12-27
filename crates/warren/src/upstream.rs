@@ -136,6 +136,13 @@ impl UpstreamSpec {
         format!("{}://{}{}:{}", self.scheme, auth, host, self.port)
     }
 
+    /// What makes two proxies the same one, whatever their passwords. The host's
+    /// case doesn't matter.
+    pub fn endpoint(&self) -> (Scheme, String, u16, Option<String>) {
+        let host = self.host.to_ascii_lowercase();
+        (self.scheme, host, self.port, self.username.clone())
+    }
+
     /// Return a selector-safe base name. Callers importing multiple rows should
     /// append `-2`, `-3`, etc. when this name is already taken (we reserve 2 chars).
     pub fn default_name(&self) -> String {
