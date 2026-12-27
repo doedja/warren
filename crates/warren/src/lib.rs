@@ -31,5 +31,6 @@ pub mod socks5;
 pub mod store;
 pub mod tls;
 pub mod tray;
+mod udp_names;
 pub mod upstream;
 pub mod wire;

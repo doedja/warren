@@ -39,6 +39,7 @@ use crate::peers::dashboard;
 #[cfg(windows)]
 use crate::service::ps_single_quote;
 use crate::tls;
+use crate::udp_names::{Heard, Names};
 use crate::wire::{read_msg, write_msg};
 
 /// On SIGTERM/SIGINT the node stops taking new dials and waits up to this long
@@ -1160,24 +1161,39 @@ async fn handle_udp(
             }
         }
     });
-    let r4 = spawn_udp_recv(udp4.clone(), reply_tx.clone());
-    let optional = [udp6.clone(), own.clone()];
-    let others = optional.map(|s| s.map(|s| spawn_udp_recv(s, reply_tx.clone())));
+    let lookup = |host: String| async move { egress::resolve(&host, 0).await };
+    let mut names = Names::new(policy, lookup);
+    let receive = |socket| spawn_udp_recv(socket, reply_tx.clone(), names.heard());
+    let r4 = receive(udp4.clone());
+    let others = [udp6.clone(), own.clone()].map(|socket| socket.map(receive));
     drop(reply_tx); // writer ends once the recv tasks (the only senders) stop.
 
     // Client datagrams from the hub -> the target, out the family-matched socket.
-    while let Ok(dg) = read_msg::<_, UdpDatagram>(&mut srd).await {
-        if let Ok(addrs) = egress::resolve(&dg.host, dg.port).await {
-            let allowed = addrs.into_iter().find(|a| policy.check(a.ip()).is_ok());
-            let Some(to) = allowed else { continue };
-            let socket = match to.ip() {
-                IpAddr::V4(ip) if ip.is_loopback() => own.as_ref(),
-                IpAddr::V4(_) => Some(&udp4),
-                IpAddr::V6(_) => udp6.as_ref(),
-            };
-            if let Some(socket) = socket {
-                let _ = socket.send_to(&dg.data, to).await;
+    // A slow lookup holds up only the datagrams for that name.
+    let send = async |(to, datagram): (SocketAddr, UdpDatagram)| {
+        let socket = match to.ip() {
+            IpAddr::V4(ip) if ip.is_loopback() => own.as_ref(),
+            IpAddr::V4(_) => Some(&udp4),
+            IpAddr::V6(_) => udp6.as_ref(),
+        };
+        if let Some(socket) = socket {
+            let _ = socket.send_to(&datagram.data, to).await;
+        }
+    };
+    loop {
+        let next = read_msg::<_, UdpDatagram>(&mut srd);
+        tokio::pin!(next);
+        let datagram = loop {
+            tokio::select! {
+                datagram = &mut next => break datagram,
+                waited = names.found() => for datagram in waited {
+                    send(datagram).await;
+                },
             }
+        };
+        let Ok(datagram) = datagram else { break };
+        if let Some(datagram) = names.send(datagram) {
+            send(datagram).await;
         }
     }
     r4.abort();
@@ -1192,10 +1208,12 @@ async fn handle_udp(
 fn spawn_udp_recv(
     sock: Arc<UdpSocket>,
     tx: mpsc::UnboundedSender<UdpDatagram>,
+    heard: Heard,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut buf = vec![0u8; 65535];
         while let Ok((n, src)) = sock.recv_from(&mut buf).await {
+            heard.from(src.ip());
             let dg = UdpDatagram {
                 host: src.ip().to_string(),
                 port: src.port(),

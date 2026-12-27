@@ -103,18 +103,25 @@ async fn udp_goes_through_a_device() {
     let laptop = hub.device("laptop").await;
     let _home = hub.device("home").await;
     let mut relay = laptop.link.udp(Exit::Device("home".into())).await.unwrap();
-    let sent = UdpDatagram {
-        host: "127.0.0.1".into(),
-        port,
-        data: b"hello".to_vec(),
-    };
-    write_msg(&mut relay.stream, &sent).await.unwrap();
-    let back: UdpDatagram =
-        tokio::time::timeout(Duration::from_secs(5), read_msg(&mut relay.stream))
-            .await
-            .unwrap()
-            .unwrap();
-    assert_eq!(back.data, b"hello");
+    // By name too, which takes a lookup first. Nothing overtakes anything.
+    for host in ["127.0.0.1", "localhost"] {
+        for n in 0..20 {
+            let sent = UdpDatagram {
+                host: host.into(),
+                port,
+                data: vec![n],
+            };
+            write_msg(&mut relay.stream, &sent).await.unwrap();
+        }
+        for n in 0..20 {
+            let back = read_msg(&mut relay.stream);
+            let back = tokio::time::timeout(Duration::from_secs(5), back).await;
+            let back: UdpDatagram = back.expect("an answer").unwrap();
+            assert_eq!(back.data, [n]);
+            // Answers carry the address they came from.
+            assert_eq!((back.host.as_str(), back.port), ("127.0.0.1", port));
+        }
+    }
 }
 
 #[tokio::test]
