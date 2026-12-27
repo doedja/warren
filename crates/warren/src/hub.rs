@@ -92,7 +92,7 @@ fn effective_fails(raw: u32, last_fail: i64, now: i64) -> u32 {
 /// none has, they get up to half of what it carries for devices.
 const MAX_FOR_CLIENTS: u32 = 64;
 /// Connections one exit carries for devices that picked it: whole computers, so
-/// more. Below what its link can carry, 2048 streams, or 512 before 0.6.
+/// more. Below what its link can carry, see `mux`, which was 512 before 0.6.
 const MAX_FOR_DEVICES: u32 = 1500;
 const MAX_FOR_DEVICES_OLD: u32 = 400;
 
@@ -7457,6 +7457,29 @@ mod tests {
         waiting.push(ask().await);
         let dial = tokio::time::timeout(soon, dials.recv()).await.unwrap();
         assert!(matches!(dial, Some(HubToNode::Dial { .. })));
+    }
+
+    /// A device can be a busy exit and use the network itself as much as it may, and
+    /// some of what it gave up is still under way at the hub.
+    #[tokio::test]
+    async fn a_link_carries_all_that_may_be_on_it_at_once() {
+        use super::mux;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let own = mux::MAX_CLIENT_STREAMS + super::mesh::MAX_DIALS;
+        let all = own + (super::MAX_FOR_DEVICES + super::MAX_FOR_CLIENTS) as usize;
+        let (opener, mut streams, _link) = mux::tests::link().await;
+        let mut open = Vec::new();
+        while open.len() < all {
+            let Ok(mut near) = mux::open(&opener).await else {
+                panic!("the link broke with {} of {all}", open.len());
+            };
+            near.write_all(b"?").await.unwrap();
+            open.push((near, streams.recv().await.unwrap()));
+        }
+        let (near, far) = &mut open[0];
+        far.write_all(b"!").await.unwrap();
+        assert_eq!(near.read_u8().await.unwrap(), b'!');
     }
 
     #[test]

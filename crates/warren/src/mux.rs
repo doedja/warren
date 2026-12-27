@@ -45,10 +45,15 @@ const STREAM_CHANNEL_CAP: usize = 32;
 pub const LINK_READ_TIMEOUT: Duration = Duration::from_secs(75);
 
 /// Streams one link may carry at once. yamux closes the whole connection when
-/// either side goes over its own limit, so both callers that open streams keep
-/// well under it: the hub caps dials per device, and a device caps its own
-/// requests with [`MAX_CLIENT_STREAMS`]. (Before 0.6 this was yamux's 512.)
-const MAX_STREAMS: usize = 2048;
+/// either side goes over its own limit, so this is more than all that may come
+/// together: what the hub asks of a device, what a device asks for itself
+/// ([`MAX_CLIENT_STREAMS`]), and what it gave up while the hub is still busy with it.
+/// (0.6 and 0.7 allow 2048, and those before yamux's 512.)
+const MAX_STREAMS: usize = 4096;
+
+/// Each stream may have 256 KB on the way. Together they may have this much more,
+/// for those that are fast.
+const ROOM_TO_GROW: usize = 512 << 20;
 
 /// Requests of its own a device keeps open on the link at once.
 pub const MAX_CLIENT_STREAMS: usize = 1024;
@@ -57,6 +62,8 @@ fn config() -> Config {
     // Otherwise the defaults, sized for proxy splices; per-stream flow control is
     // what keeps one slow target from stalling the others on the connection.
     let mut config = Config::default();
+    let window = MAX_STREAMS * yamux::DEFAULT_CREDIT as usize + ROOM_TO_GROW;
+    config.set_max_connection_receive_window(Some(window));
     config.set_max_num_streams(MAX_STREAMS);
     config
 }
