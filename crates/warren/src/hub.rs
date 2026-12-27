@@ -10,6 +10,7 @@
 //! startup; `--no-tls` drops to plaintext for localhost). The client-facing
 //! proxy auto-detects HTTP CONNECT, SOCKS5, and plain-HTTP on one port.
 
+mod address;
 mod gzip;
 mod mesh;
 mod pool;
@@ -37,7 +38,7 @@ use clap::Args;
 use serde::{Deserialize, Serialize};
 use tokio::io::{copy_bidirectional, split, AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
-use tokio::sync::{mpsc, oneshot, Mutex, Notify};
+use tokio::sync::{mpsc, oneshot, watch, Mutex, Notify};
 use tokio::time::{timeout, Duration};
 use tokio_rustls::TlsAcceptor;
 
@@ -46,6 +47,7 @@ use warren_proto::{
     CLIENT_MIN_VERSION, DEVICE_DOMAIN, SELF_HOST,
 };
 
+use self::address::PublicIp;
 use self::pool::Live;
 use crate::conn::Conn;
 use crate::identity;
@@ -395,8 +397,11 @@ impl AssocMeter {
 struct Hub {
     store: Arc<Store>,
     tls: Option<TlsAcceptor>,
+    /// Where others reach the hub and its proxy, if that was given. Else see
+    /// `public_ip`.
     public_node_addr: Option<String>,
     public_proxy_addr: Option<String>,
+    public_ip: watch::Receiver<PublicIp>,
     /// Where to send people to approve a device: a configured URL, else the
     /// dashboard's port when it listens beyond localhost.
     dashboard: (Option<String>, Option<u16>),
@@ -685,6 +690,20 @@ fn insert_geo_cache(
 impl Hub {
     fn next_conn_id(&self) -> u64 {
         self.conn_seq.fetch_add(1, Ordering::Relaxed)
+    }
+
+    /// Where devices reach this hub, as far as that's known.
+    fn node_addr(&self) -> Option<String> {
+        self.public_addr(&self.public_node_addr, self.node_port)
+    }
+
+    /// Where others reach its proxy, as far as that's known.
+    fn proxy_addr(&self) -> Option<String> {
+        self.public_addr(&self.public_proxy_addr, self.proxy_port)
+    }
+
+    fn public_addr(&self, given: &Option<String>, port: u16) -> Option<String> {
+        public_addr(given, self.public_ip.borrow().get(), port)
     }
 
     async fn enrich_probe(&self, info: &mut ProbeOk, deadline: tokio::time::Instant) {
@@ -1359,58 +1378,6 @@ fn db_parent_dir(db: &str) -> String {
         .unwrap_or_else(|| ".".to_string())
 }
 
-/// Attempt to detect the hub's public IP address via HTTP. Times out after 3s
-/// and returns None on any error. Never panics or blocks startup.
-async fn detect_public_ip() -> Option<String> {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
-    // Use a 3-second timeout to avoid blocking startup
-    let result = tokio::time::timeout(Duration::from_secs(3), async {
-        // Connect to icanhazip.com (supports plain HTTP)
-        let mut stream = tokio::net::TcpStream::connect("icanhazip.com:80")
-            .await
-            .ok()?;
-
-        // Send HTTP GET request
-        stream
-            .write_all(b"GET / HTTP/1.1\r\nHost: icanhazip.com\r\nConnection: close\r\n\r\n")
-            .await
-            .ok()?;
-
-        // Read response with a 4 KiB cap
-        let mut buf = vec![0u8; 4096];
-        let n = stream.read(&mut buf).await.ok()?;
-        let response = String::from_utf8_lossy(&buf[..n]);
-
-        // Extract IP from response body (after \r\n\r\n)
-        let body = response.split("\r\n\r\n").nth(1)?;
-        let ip = body.trim();
-
-        // Validate it's an IP address
-        if ip.parse::<std::net::IpAddr>().is_ok() {
-            Some(ip.to_string())
-        } else {
-            None
-        }
-    })
-    .await;
-
-    match result {
-        Ok(Some(ip)) => {
-            tracing::debug!(ip = %ip, "detected public IP");
-            Some(ip)
-        }
-        Ok(None) => {
-            tracing::debug!("failed to parse public IP from response");
-            None
-        }
-        Err(_) => {
-            tracing::debug!("public IP detection timed out");
-            None
-        }
-    }
-}
-
 /// Where the installer lives. Also what the dashboard and the device commands use.
 pub const INSTALL_SH: &str = "https://raw.githubusercontent.com/doedja/warren/main/install.sh";
 pub const INSTALL_PS1: &str = "https://raw.githubusercontent.com/doedja/warren/main/install.ps1";
@@ -1427,6 +1394,8 @@ struct Banner<'a> {
     admin_token: Option<&'a str>,
     dashboard_url: Option<&'a str>,
     addr_inferred: bool,
+    /// The address isn't known, but it's still being asked for.
+    asking: bool,
     db_path: &'a str,
     /// `--info`: also show the parts only needed for manual setups.
     details: bool,
@@ -1473,6 +1442,10 @@ impl Banner<'_> {
                 println!("  add device   curl -fsSL {INSTALL_SH} | sh -s -- up {code}");
                 println!("               (Windows or a phone: open the dashboard)");
             }
+            None if self.asking => println!(
+                "  add device   the command follows as soon as this hub knows its public address,\n               \
+                 or set --public-node-addr HOST:PORT"
+            ),
             None => println!("  add device   set --public-node-addr HOST:PORT to get a command"),
         }
         match (self.proxy_addr, self.proxy_login) {
@@ -1624,6 +1597,7 @@ pub async fn run(mut args: HubArgs) -> Result<()> {
             admin_token: admin_token.as_deref(),
             dashboard_url: args.public_dashboard_url.as_deref(),
             addr_inferred,
+            asking: false,
             db_path: &db_path,
             details: true,
         }
@@ -1689,44 +1663,13 @@ pub async fn run(mut args: HubArgs) -> Result<()> {
     let node_port = node_listener.local_addr()?.port();
     let proxy_port = proxy_listener.local_addr()?.port();
 
-    // Auto-detect public IP if addresses not provided
-    let mut addr_inferred = false;
-    let (public_node_addr, public_proxy_addr) =
-        match (&args.public_node_addr, &args.public_proxy_addr) {
-            (Some(n), Some(p)) => (Some(n.clone()), Some(p.clone())),
-            _ => {
-                // Try to detect public IP
-                if let Some(ip) = detect_public_ip().await {
-                    tracing::info!(ip = %ip, "detected public IP");
-                    addr_inferred = true;
-                    let node_addr = args
-                        .public_node_addr
-                        .clone()
-                        .unwrap_or_else(|| format!("{}:{}", ip, node_port));
-                    let proxy_addr = args
-                        .public_proxy_addr
-                        .clone()
-                        .unwrap_or_else(|| format!("{}:{}", ip, proxy_port));
-                    (Some(node_addr), Some(proxy_addr))
-                } else {
-                    tracing::debug!("could not detect public IP, addresses will be unset");
-                    (
-                        args.public_node_addr.clone(),
-                        args.public_proxy_addr.clone(),
-                    )
-                }
-            }
-        };
-
-    // Store addr_inferred flag and addresses for --info to use
-    if addr_inferred {
-        store.set_setting("addr_inferred", "true")?;
-    }
-    if let Some(ref addr) = public_node_addr {
-        store.set_setting("public_node_addr", addr)?;
-    }
-    if let Some(ref addr) = public_proxy_addr {
-        store.set_setting("public_proxy_addr", addr)?;
+    // Where others reach the hub. What wasn't given is looked up meanwhile.
+    let (public_node_addr, public_proxy_addr) = (args.public_node_addr, args.public_proxy_addr);
+    let given = public_node_addr.is_some() && public_proxy_addr.is_some();
+    let asked = [PublicIp::Asked, PublicIp::Unknown][given as usize];
+    let (told, public_ip) = watch::channel(asked);
+    if !given {
+        tokio::spawn(address::find(told, address::ask));
     }
 
     // The token printed at startup: the one supplied, else one already stored.
@@ -1806,30 +1749,20 @@ pub async fn run(mut args: HubArgs) -> Result<()> {
     // Reject unsupported probe endpoints before opening listeners.
     let probe_target = ProbeTarget::parse(&args.probe_url)?;
 
-    // Print startup banner with all the info
-    let (admin_addr, admin_token_for_banner) = admin
-        .as_ref()
-        .map(|(addr, token)| (Some(addr.as_str()), Some(token.as_str())))
-        .unwrap_or((None, None));
-    // The proxy password is shown in full only when it was just generated; after
-    // that, `--info` and the dashboard have it.
-    Banner {
-        proxy_addr: public_proxy_addr.as_deref(),
-        proxy_login: printed_login
-            .as_ref()
-            .map(|(u, p)| (u.as_str(), p.as_str())),
-        node_addr: public_node_addr.as_deref(),
-        token: &enroll_token,
-        tls_on,
-        fingerprint: fingerprint.as_deref(),
-        admin_addr,
-        admin_token: admin_token_for_banner,
-        dashboard_url: args.public_dashboard_url.as_deref(),
-        addr_inferred,
-        db_path: &db_path,
-        details: false,
-    }
-    .print();
+    // The startup banner needs the address, the rest of the hub doesn't wait for it.
+    let announcement = Announcement {
+        store: store.clone(),
+        node_addr: (public_node_addr.clone(), node_port),
+        proxy_addr: (public_proxy_addr.clone(), proxy_port),
+        printed_login,
+        enroll_token,
+        fingerprint: fingerprint.clone(),
+        admin: admin.clone(),
+        dashboard_url: args.public_dashboard_url.clone(),
+        db_path: db_path.clone(),
+    };
+    let (shown, announced) = oneshot::channel();
+    tokio::spawn(announcement.make(public_ip.clone(), shown));
 
     // UDP relay shares the proxy address (UDP namespace), so clients send UDP
     // datagrams to the same host:port they use for the proxy. Best-effort: if the
@@ -1856,13 +1789,118 @@ pub async fn run(mut args: HubArgs) -> Result<()> {
         geo_lookup: None,
         probe_target,
     };
-    run_with_listeners(node_listener, proxy_listener, cfg).await
+    serve(node_listener, proxy_listener, cfg, public_ip, announced).await
+}
+
+/// What the hub prints when it starts.
+struct Announcement {
+    store: Arc<Store>,
+    /// As far as they were given, with the ports.
+    node_addr: (Option<String>, u16),
+    proxy_addr: (Option<String>, u16),
+    /// The proxy password is shown in full only when it was just generated; after
+    /// that, `--info` and the dashboard have it.
+    printed_login: Option<(String, String)>,
+    enroll_token: String,
+    fingerprint: Option<String>,
+    admin: Option<(String, String)>,
+    dashboard_url: Option<String>,
+    db_path: String,
+}
+
+impl Announcement {
+    /// Print the banner once the public address is known, or without it if that
+    /// takes long. Then it's printed again when the address has arrived.
+    async fn make(self, mut public_ip: watch::Receiver<PublicIp>, shown: oneshot::Sender<()>) {
+        let ip = address::known(&public_ip).await;
+        self.show(ip);
+        let _ = shown.send(());
+        if ip.is_some() {
+            return;
+        }
+        // This fails if nobody asks because all was given.
+        let arrives = public_ip.wait_for(|ip| ip.get().is_some());
+        if arrives.await.is_ok() {
+            self.show(address::known(&public_ip).await);
+        }
+    }
+
+    fn show(&self, ip: Option<IpAddr>) {
+        let node_addr = public_addr(&self.node_addr.0, ip, self.node_addr.1);
+        let proxy_addr = public_addr(&self.proxy_addr.0, ip, self.proxy_addr.1);
+        if let Some(ip) = ip {
+            tracing::info!(%ip, "detected public IP");
+        }
+        // For `--info` and `warren enroll`.
+        if let Err(error) = self.keep(ip.is_some(), &node_addr, &proxy_addr) {
+            tracing::warn!(%error, "could not store the public address");
+        }
+        Banner {
+            proxy_addr: proxy_addr.as_deref(),
+            proxy_login: self
+                .printed_login
+                .as_ref()
+                .map(|(u, p)| (u.as_str(), p.as_str())),
+            node_addr: node_addr.as_deref(),
+            token: &self.enroll_token,
+            tls_on: self.fingerprint.is_some(),
+            fingerprint: self.fingerprint.as_deref(),
+            admin_addr: self.admin.as_ref().map(|(addr, _)| addr.as_str()),
+            admin_token: self.admin.as_ref().map(|(_, token)| token.as_str()),
+            dashboard_url: self.dashboard_url.as_deref(),
+            addr_inferred: ip.is_some(),
+            asking: ip.is_none(),
+            db_path: &self.db_path,
+            details: false,
+        }
+        .print();
+    }
+
+    fn keep(
+        &self,
+        inferred: bool,
+        node_addr: &Option<String>,
+        proxy_addr: &Option<String>,
+    ) -> Result<()> {
+        if inferred {
+            self.store.set_setting("addr_inferred", "true")?;
+        }
+        for (name, addr) in [
+            ("public_node_addr", node_addr),
+            ("public_proxy_addr", proxy_addr),
+        ] {
+            if let Some(addr) = addr {
+                self.store.set_setting(name, addr)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The address others use for `port`: the one that was `given`, else at the public
+/// address.
+fn public_addr(given: &Option<String>, ip: Option<IpAddr>, port: u16) -> Option<String> {
+    let found = || ip.map(|ip| SocketAddr::new(ip, port).to_string());
+    given.clone().or_else(found)
 }
 
 pub async fn run_with_listeners(
     node_listener: TcpListener,
     proxy_listener: TcpListener,
     cfg: HubConfig,
+) -> Result<()> {
+    let (_, public_ip) = watch::channel(PublicIp::Unknown);
+    let (_, announced) = oneshot::channel();
+    serve(node_listener, proxy_listener, cfg, public_ip, announced).await
+}
+
+/// `announced` when the banner is printed and what it says is kept.
+async fn serve(
+    node_listener: TcpListener,
+    proxy_listener: TcpListener,
+    cfg: HubConfig,
+    public_ip: watch::Receiver<PublicIp>,
+    announced: oneshot::Receiver<()>,
 ) -> Result<()> {
     // Derive actual bound ports from the listeners
     let node_port = node_listener.local_addr()?.port();
@@ -1894,6 +1932,7 @@ pub async fn run_with_listeners(
         tls,
         public_node_addr,
         public_proxy_addr,
+        public_ip,
         dashboard: (public_dashboard_url, dashboard_port),
         fingerprint,
         node_port,
@@ -2010,14 +2049,24 @@ pub async fn run_with_listeners(
         });
     }
 
-    tracing::info!(
-        node_listen = ?node_listener.local_addr().ok(),
-        proxy_listen = ?proxy_listener.local_addr().ok(),
-        auth = hub.store.auth_required().unwrap_or(false),
-        tls = hub.tls.is_some(),
-        admin = admin.is_some(),
-        "warren hub up"
+    let listen = [&node_listener, &proxy_listener].map(|socket| socket.local_addr().ok());
+    let (auth, tls, admin_on) = (
+        hub.store.auth_required().unwrap_or(false),
+        hub.tls.is_some(),
+        admin.is_some(),
     );
+    tokio::spawn(async move {
+        // The installer waits for this line, and then shows what the banner said.
+        let _ = announced.await;
+        tracing::info!(
+            node_listen = ?listen[0],
+            proxy_listen = ?listen[1],
+            auth,
+            tls,
+            admin = admin_on,
+            "warren hub up"
+        );
+    });
 
     if let Some((listen, token)) = admin {
         let h = hub.clone();
@@ -2863,6 +2912,7 @@ async fn handle_udp_associate(
     // so a failed reply write cannot leak a map entry (the client only sends
     // datagrams after this reply, a full round trip away).
     let client_ip = client.peer_addr()?.ip();
+    address::known(&hub.public_ip).await;
     let bnd = udp_bnd_addr(&hub, &relay, &client);
     socks5::write_reply_addr(&mut client, socks5::REP_SUCCESS, bnd).await?;
 
@@ -2939,7 +2989,7 @@ async fn handle_udp_associate(
 /// proxy address if it parses (the relay is reachable there), else the local
 /// address the client connected to with the relay socket's port.
 fn udp_bnd_addr(hub: &Hub, relay: &UdpSocket, client: &TcpStream) -> SocketAddr {
-    if let Some(pa) = &hub.public_proxy_addr {
+    if let Some(pa) = hub.proxy_addr() {
         if let Ok(sa) = pa.parse::<SocketAddr>() {
             return sa;
         }
@@ -3355,6 +3405,19 @@ async fn no_store(request: axum::http::Request<axum::body::Body>, next: Next) ->
     response
 }
 
+/// Join codes, commands and proxy URLs carry the hub's address, so nothing is said
+/// while it may be known any moment. That lasts a few seconds after the start at most.
+async fn address_first(
+    State(ctx): State<AdminCtx>,
+    request: axum::http::Request<axum::body::Body>,
+    next: Next,
+) -> Response {
+    if request.uri().path().starts_with("/api/") {
+        address::known(&ctx.hub.public_ip).await;
+    }
+    next.run(request).await
+}
+
 async fn run_admin(listen: String, hub: Arc<Hub>, token: String) -> Result<()> {
     let listener = tokio::net::TcpListener::bind(&listen)
         .await
@@ -3420,6 +3483,7 @@ fn admin_router(ctx: AdminCtx) -> Router {
         )
         .route("/metrics", get(api_metrics))
         .route("/api/logs", get(api_logs))
+        .layer(middleware::from_fn_with_state(ctx.clone(), address_first))
         .layer(middleware::from_fn(gzip::answers))
         .layer(middleware::from_fn(no_store))
         .with_state(ctx)
@@ -3454,7 +3518,7 @@ struct InfoJson {
 }
 
 fn proxy_address(hub: &Hub) -> Option<String> {
-    Some(hub.public_proxy_addr.clone().unwrap_or_else(|| {
+    Some(hub.proxy_addr().unwrap_or_else(|| {
         let bind = hub.proxy_bind_addr;
         let address = if bind.ip().is_unspecified() {
             SocketAddr::new(IpAddr::from([127, 0, 0, 1]), bind.port())
@@ -4126,17 +4190,15 @@ async fn api_info(
     };
     let auth_required = ctx.hub.store.auth_required().unwrap_or(false);
     let pending_count = ctx.hub.store.list_pending().unwrap_or_default().len();
-    let addr_inferred = ctx
-        .hub
-        .store
-        .get_setting("addr_inferred")
-        .unwrap_or(None)
-        .map(|s| s == "true")
-        .unwrap_or(false);
+    let node_addr = ctx.hub.node_addr();
+    let join_code = node_addr.as_deref().map(|addr| {
+        let tls = ctx.hub.tls.is_some();
+        crate::joincode::encode(addr, tls, ctx.hub.fingerprint.as_deref(), None)
+    });
 
     Ok(Json(InfoJson {
-        node_addr: ctx.hub.public_node_addr.clone(),
-        proxy_addr: ctx.hub.public_proxy_addr.clone(),
+        node_addr,
+        proxy_addr: ctx.hub.proxy_addr(),
         fingerprint: ctx.hub.fingerprint.clone(),
         tls: ctx.hub.tls.is_some(),
         proxy_user,
@@ -4148,11 +4210,8 @@ async fn api_info(
         admin_port: ctx.admin_port,
         auth_required,
         pending_count,
-        addr_inferred,
-        join_code: ctx.hub.public_node_addr.as_deref().map(|addr| {
-            let tls = ctx.hub.tls.is_some();
-            crate::joincode::encode(addr, tls, ctx.hub.fingerprint.as_deref(), None)
-        }),
+        addr_inferred: ctx.hub.public_ip.borrow().get().is_some(),
+        join_code,
     }))
 }
 
@@ -4335,7 +4394,7 @@ async fn api_list_tokens(
         return Err(StatusCode::UNAUTHORIZED.into());
     }
     let rows = ctx.hub.store.list_tokens().map_err(ise)?;
-    let node_addr = ctx.hub.public_node_addr.clone();
+    let node_addr = ctx.hub.node_addr();
     let tls = ctx.hub.tls.is_some();
     let fp = ctx.hub.fingerprint.clone();
     Ok(Json(
@@ -4709,9 +4768,9 @@ fn remove_conn<N: Borrow<NodeEntry>>(nodes: &mut Vec<N>, id: &NodeId, conn_seq: 
 mod tests {
     use super::{
         admin_mutate_ok, admin_router, ct_eq, displace_and_push, effective_fails, parse_route,
-        proxy_pin_url, remove_conn, route_rank, success_pct, unix_now, AdminCtx, Hub, Load,
-        NodeEntry, NodeId, NodeReport, ProbeFn, ProbeOk, ProbeTarget, Route, HEALTH_WINDOW_SECS,
-        UNHEALTHY_AT,
+        proxy_pin_url, remove_conn, route_rank, success_pct, unix_now, watch, AdminCtx, Hub, Load,
+        NodeEntry, NodeId, NodeReport, ProbeFn, ProbeOk, ProbeTarget, PublicIp, Route,
+        HEALTH_WINDOW_SECS, UNHEALTHY_AT,
     };
     use axum::http::{HeaderMap, HeaderValue, StatusCode};
     use base64::Engine as _;
@@ -4738,6 +4797,7 @@ mod tests {
             tls: None,
             public_node_addr: None,
             public_proxy_addr: None,
+            public_ip: watch::channel(PublicIp::Unknown).1,
             dashboard: (None, None),
             fingerprint: None,
             node_port: 0,
@@ -5929,6 +5989,64 @@ mod tests {
             "http://user:pass@example.test/",
         ] {
             assert!(ProbeTarget::parse(invalid).is_err(), "{invalid}");
+        }
+    }
+
+    #[tokio::test]
+    async fn no_code_or_command_is_shown_while_the_address_may_still_come() {
+        let store = Arc::new(crate::store::Store::open(":memory:").unwrap());
+        store.add_user("u", "p").unwrap();
+        store.add_token("tok", "laptop").unwrap();
+        let mut hub = test_hub(
+            store,
+            Arc::new(|_| Box::pin(async { Err("unused".into()) })),
+        );
+        let (told, public_ip) = watch::channel(PublicIp::Asked);
+        let inner = Arc::get_mut(&mut hub).unwrap();
+        (inner.public_ip, inner.node_port) = (public_ip, 7000);
+        let address = start_admin(hub.clone()).await;
+        let ask = |path: &'static str| async move {
+            let (status, _, body) = admin_request(address, "GET", path, "", true, false).await;
+            assert_eq!(status, 200);
+            serde_json::from_str::<serde_json::Value>(&body).unwrap()
+        };
+
+        // The page itself is there at once. What it asks for waits.
+        let (status, _, _) = admin_request(address, "GET", "/", "", true, false).await;
+        assert_eq!(status, 200);
+        let mut info = tokio::spawn(ask("/api/info"));
+        let mut tokens = tokio::spawn(ask("/api/tokens"));
+        for _ in 0..20 {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            assert!(!info.is_finished() && !tokens.is_finished());
+        }
+
+        // It takes too long: no code, and no address.
+        told.send_replace(PublicIp::Unknown);
+        let info = (&mut info).await.unwrap();
+        assert!(info["node_addr"].is_null() && info["proxy_addr"].is_null());
+        assert!(info["join_code"].is_null() && info["addr_inferred"] == false);
+        assert!((&mut tokens).await.unwrap()[0]["join_code"].is_null());
+
+        // It arrives later, and is right from then on.
+        for (ip, node, proxy) in [
+            ("198.51.100.7", "198.51.100.7:7000", "198.51.100.7:18080"),
+            ("2001:db8::7", "[2001:db8::7]:7000", "[2001:db8::7]:18080"),
+        ] {
+            told.send_replace(PublicIp::Is(ip.parse().unwrap()));
+            let info = ask("/api/info").await;
+            assert_eq!(info["node_addr"], node);
+            assert_eq!(info["proxy_addr"], proxy);
+            assert_eq!(info["addr_inferred"], true);
+            let tokens = ask("/api/tokens").await;
+            for (code, token) in [
+                (&info["join_code"], None),
+                (&tokens[0]["join_code"], Some("tok")),
+            ] {
+                let join = crate::joincode::decode(code.as_str().unwrap()).unwrap();
+                assert_eq!(join.hub, node);
+                assert_eq!(join.token.as_deref(), token);
+            }
         }
     }
 
