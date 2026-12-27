@@ -616,10 +616,44 @@ mod tests {
         assert!(!slept_through(secs(75), &mut slept, secs(2200)));
         // The two clocks are read one after the other.
         assert!(!slept_through(secs(75), &mut slept, secs(2199)));
-        // This computer isn't asleep while it runs this.
-        let mut before = time_asleep();
-        std::thread::sleep(Duration::from_millis(20));
-        assert!(!slept_through(secs(1), &mut before, time_asleep()));
+    }
+
+    /// For real, on every system this is tested on: the clock and the sockets are
+    /// those of this computer, only the waiting in between is skipped.
+    #[tokio::test(start_paused = true)]
+    async fn a_link_at_rest_is_not_given_up() {
+        let hour = Duration::from_secs(3600);
+        for local in ["127.0.0.1:4000", "[::1]:4000"] {
+            let local: SocketAddr = local.parse().unwrap();
+            if std::net::UdpSocket::bind((local.ip(), 0)).is_err() {
+                continue; // no IPv6 here
+            }
+            let lost = lost(local, local, Duration::from_secs(75));
+            assert!(tokio::time::timeout(hour, lost).await.is_err());
+            let new = new_way(Some(local), Duration::from_secs(2));
+            assert!(tokio::time::timeout(hour, new).await.is_err());
+        }
+    }
+
+    #[test]
+    fn the_clocks_of_this_computer_agree_that_it_is_awake() {
+        let start = std::time::Instant::now();
+        let (first, mut last) = (time_asleep(), time_asleep());
+        while start.elapsed() < Duration::from_millis(200) {
+            // Far less than the 75 s that count, and never a step.
+            assert!(!slept_through(
+                Duration::from_secs(1),
+                &mut last,
+                time_asleep()
+            ));
+        }
+        assert!(last.saturating_sub(first) < Duration::from_secs(1));
+        assert!(first.saturating_sub(last) < Duration::from_secs(1));
+        #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
+        assert!(
+            clock(libc::CLOCK_MONOTONIC) > Duration::ZERO,
+            "it can be read"
+        );
     }
 
     #[tokio::test]

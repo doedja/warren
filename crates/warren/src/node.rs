@@ -629,12 +629,15 @@ impl Backoff {
         wait + wait.mul_f64(rand::thread_rng().gen_range(0.0..0.25))
     }
 
-    /// How often to look for a new network. Most come back within minutes. After
-    /// that, a phone in a drawer has better uses for its battery.
-    fn look_every(&self) -> Duration {
-        match self.0 {
-            Some(since) if since.elapsed() > Duration::from_secs(180) => Duration::from_secs(15),
-            _ => Duration::from_secs(2),
+    /// How often to look for a new network between attempts. Most come back within
+    /// minutes. After that, a phone in a drawer has better uses for its battery, and
+    /// the next attempt is never far away.
+    fn look_every(&self) -> Option<Duration> {
+        let minutes = self.0.map_or(0, |since| since.elapsed().as_secs() / 60);
+        match minutes {
+            0..3 => Some(Duration::from_secs(2)),
+            3..10 => Some(Duration::from_secs(15)),
+            _ => None,
         }
     }
 }
@@ -745,9 +748,12 @@ impl Agent {
     /// get a network, or another one. Then what went wrong before says nothing.
     pub async fn pause(&self, wait: Duration, backoff: &mut Backoff) {
         let hub = *self.hub.lock().unwrap();
+        let Some(every) = backoff.look_every() else {
+            return tokio::time::sleep(wait).await;
+        };
         tokio::select! {
             () = tokio::time::sleep(wait) => {}
-            () = egress::new_way(hub, backoff.look_every()) => {
+            () = egress::new_way(hub, every) => {
                 tracing::info!("this computer has a network again");
                 *backoff = Backoff::default();
             }
@@ -1505,11 +1511,27 @@ mod tests {
             let ms = backoff.next_delay().as_millis() as u64;
             assert!((base..=base + base / 4).contains(&ms), "{ms} at {at} s");
         }
-        assert_eq!(backoff.look_every(), Duration::from_secs(15));
         // A new trouble starts from the beginning.
         backoff = Backoff::default();
-        assert_eq!(backoff.look_every(), Duration::from_secs(2));
         assert_eq!(backoff.next_delay(), Duration::ZERO);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn looking_for_a_network_ends_when_an_outage_gets_long() {
+        let mut backoff = Backoff::default();
+        assert_eq!(backoff.look_every(), Some(Duration::from_secs(2)));
+        backoff.next_delay();
+        let mut looks = Vec::new();
+        for _ in 0..12 {
+            looks.push(backoff.look_every().map_or(0, |every| every.as_secs()));
+            tokio::time::advance(Duration::from_secs(60)).await;
+        }
+        assert_eq!(looks, [2, 2, 2, 15, 15, 15, 15, 15, 15, 15, 0, 0]);
+        // From then on a pause is a pause.
+        let agent = super::Agent::new(super::Identity::generate(), super::Link::default());
+        let start = tokio::time::Instant::now();
+        agent.pause(Duration::from_secs(37), &mut backoff).await;
+        assert_eq!(start.elapsed(), Duration::from_secs(37));
     }
 
     #[test]
