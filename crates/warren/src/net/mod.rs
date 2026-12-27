@@ -262,7 +262,7 @@ async fn serve(
             }
             bypass(exit);
             system.0.direct(exit)?;
-            state.send_replace(Interface::On { name: name.clone() });
+            report_on(state, &name);
             tokio::select! {
                 changed = settings.changed() => if changed.is_err() { return Ok(()) },
                 _ = link.changed() => {}
@@ -276,6 +276,15 @@ async fn serve(
         result = steer => result,
         () = engine.expire_udp() => Ok(()),
     }
+}
+
+/// Say that the interface works. Not again when it was said already: everyone who
+/// watches, like the menu, asks the hub for all devices when something changes.
+fn report_on(state: &watch::Sender<Interface>, name: &str) {
+    state.send_if_modified(|current| {
+        let on = Interface::On { name: name.into() };
+        std::mem::replace(current, on.clone()) != on
+    });
 }
 
 /// Send the packets TCP has ready.
@@ -559,5 +568,31 @@ impl Engine {
         if let Some(packet) = packet {
             let _ = self.outgoing.try_send(packet);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_interface_that_stays_on_is_no_news() {
+        let state = watch::Sender::new(Interface::Off);
+        let mut watching = state.subscribe();
+        report_on(&state, "warren0");
+        assert!(watching.has_changed().unwrap());
+        let on = Interface::On {
+            name: "warren0".into(),
+        };
+        assert_eq!(*watching.borrow_and_update(), on);
+        report_on(&state, "warren0");
+        assert!(!watching.has_changed().unwrap());
+        // On macOS a new one may have another name.
+        report_on(&state, "utun5");
+        assert!(watching.has_changed().unwrap());
+        watching.borrow_and_update();
+        state.send_replace(Interface::Off);
+        report_on(&state, "utun5");
+        assert!(watching.has_changed().unwrap());
     }
 }
