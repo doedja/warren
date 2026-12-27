@@ -112,6 +112,11 @@ const GEO_PATIENCE: Duration = Duration::from_secs(2);
 /// An external proxy that passed a check at most this long (in seconds) before
 /// the hub started is used at once. It's checked again right away all the same.
 const RECENT_CHECK: i64 = 3600;
+/// How long an external proxy may take to connect.
+const UPSTREAM_DIAL_TIMEOUT: Duration = Duration::from_secs(10);
+/// The same for one of which nobody has seen yet that it still works. It's more if
+/// the last check took long.
+const RECALLED_DIAL_TIMEOUT: Duration = Duration::from_secs(3);
 /// How often it's noted for the next start which proxies have begun to work, and
 /// (every so many times) what else has changed about them.
 const SAVE_CHECKS_EVERY: Duration = Duration::from_secs(60);
@@ -528,7 +533,8 @@ struct UpstreamRuntime {
     last_checked: AtomicI64,
     last_error: StdMutex<Option<String>>,
     probe_fails: AtomicU32,
-    /// In use because of a check before the hub started, none since.
+    /// In use because of a check before the hub started; neither checked nor used
+    /// since.
     recalled: AtomicBool,
     next_probe_at: AtomicI64,
     probe_lock: Arc<Mutex<()>>,
@@ -590,7 +596,11 @@ enum ExitDialer {
         tx: mpsc::UnboundedSender<HubToNode>,
         protocol_version: u16,
     },
-    Upstream(UpstreamSpec),
+    Upstream {
+        spec: UpstreamSpec,
+        /// How long it may take to connect.
+        patience: Duration,
+    },
 }
 
 /// One lock-free routing snapshot of either kind of exit.
@@ -676,12 +686,21 @@ fn upstream_snap(
     stored: crate::store::StoredUpstream,
     country: Option<String>,
 ) -> ExitSnap {
+    let patience = if runtime.recalled.load(Ordering::Relaxed) {
+        let before = runtime.exit.lock().unwrap().latency_ms.unwrap_or(0);
+        Duration::from_millis(before as u64 * 2).clamp(RECALLED_DIAL_TIMEOUT, UPSTREAM_DIAL_TIMEOUT)
+    } else {
+        UPSTREAM_DIAL_TIMEOUT
+    };
     ExitSnap {
         id: ExitId::Upstream(stored.id),
         name: stored.name,
         group: stored.group,
         country: country.or_else(|| runtime.exit.lock().unwrap().country.clone()),
-        dialer: ExitDialer::Upstream(stored.spec),
+        dialer: ExitDialer::Upstream {
+            spec: stored.spec,
+            patience,
+        },
         fails: runtime.fails.clone(),
         last_fail: runtime.last_fail.clone(),
         host_fails: runtime.host_fails.clone(),
@@ -1168,6 +1187,7 @@ impl Hub {
             ExitId::Upstream(id) => {
                 if let Some(runtime) = self.upstreams.lock().await.get(&id) {
                     runtime.dial_total.fetch_add(1, Ordering::Relaxed);
+                    let recalled = runtime.recalled.swap(false, Ordering::Relaxed);
                     if ok {
                         runtime.dial_ok.fetch_add(1, Ordering::Relaxed);
                         // Hold a single status guard across check-and-write so a
@@ -1181,7 +1201,10 @@ impl Hub {
                     } else {
                         *runtime.last_error.lock().unwrap() = reason.map(str::to_string);
                         let mut status = runtime.status.lock().unwrap();
-                        if matches!(status.as_str(), "healthy" | "degraded")
+                        if recalled && matches!(status.as_str(), "healthy" | "degraded") {
+                            // It has to pass a check first, like any other.
+                            *status = "pending".to_string();
+                        } else if matches!(status.as_str(), "healthy" | "degraded")
                             && effective_fails(
                                 runtime.fails.load(Ordering::Relaxed),
                                 runtime.last_fail.load(Ordering::Relaxed),
@@ -1260,8 +1283,8 @@ impl Hub {
                     .await
                     .map(|stream| Box::new(stream) as BoxExitIo)
             }
-            ExitDialer::Upstream(spec) => {
-                upstream::dial(spec, host, port, node_timeout.min(Duration::from_secs(10)))
+            ExitDialer::Upstream { spec, patience } => {
+                upstream::dial(spec, host, port, node_timeout.min(*patience))
                     .await
                     .map(|stream| Box::new(stream) as BoxExitIo)
                     .map_err(|error| error.to_string())
@@ -6032,6 +6055,45 @@ mod tests {
         assert_eq!(hub.snapshot().await.len(), 1);
         hub.record_probe(id, Err("refused".into())).await;
         assert!(hub.snapshot().await.is_empty());
+    }
+
+    /// Try to connect through the only exit there is.
+    async fn dial_the_exit(hub: &Hub) -> bool {
+        let exit = hub.snapshot().await.remove(0);
+        let wait = std::time::Duration::from_secs(15);
+        let connected = hub.dial_exit(&exit, "shop.test", 443, wait).await.is_ok();
+        let reason = (!connected).then_some("no answer");
+        hub.record_exit_dial(&exit, connected, reason).await;
+        connected
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_proxy_that_died_during_the_restart_costs_one_short_wait() {
+        let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = silent.local_addr().unwrap().port();
+        let store = Arc::new(crate::store::Store::open(":memory:").unwrap());
+        store.add_user("u", "p").unwrap();
+        let id = add_test_upstream(&store, "exit", port);
+        let hub = restarted_hub(&store, "Land").await;
+        for (latency, wait) in [(200, 3), (2500, 5), (9000, 10)] {
+            hub.record_probe(id, passed()).await;
+            let runtime = hub.upstreams.lock().await[&id].clone();
+            runtime.exit.lock().unwrap().latency_ms = Some(latency);
+            hub.save_checks(&mut HashMap::new(), false).await.unwrap();
+            let hub = restarted_hub(&store, "Land").await;
+            hub.recall_checks().await.unwrap();
+            let started = tokio::time::Instant::now();
+            assert!(!dial_the_exit(&hub).await);
+            assert_eq!(started.elapsed().as_secs(), wait);
+            // Nobody else has to find out.
+            assert!(hub.snapshot().await.is_empty());
+            // Once it has passed a check it's one like the others.
+            hub.record_probe(id, passed()).await;
+            let started = tokio::time::Instant::now();
+            assert!(!dial_the_exit(&hub).await);
+            assert_eq!(started.elapsed().as_secs(), 10);
+            assert_eq!(hub.snapshot().await.len(), 1);
+        }
     }
 
     #[tokio::test]
