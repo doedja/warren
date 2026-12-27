@@ -9,7 +9,7 @@ use std::sync::Arc;
 use anyhow::{Context, Result};
 use ksni::menu::{CheckmarkItem, StandardItem, Submenu};
 use ksni::{MenuItem, TrayMethods};
-use zbus::zvariant::Value;
+use zbus::Variant;
 
 use super::menu::{Action, Item};
 use super::{icon, Shared};
@@ -156,7 +156,7 @@ pub fn tell(text: &str) {
     tokio::spawn(async move {
         let shown = async {
             let bus = zbus::Connection::session().await?;
-            let nothing: (&[&str], HashMap<&str, Value>) = (&[], HashMap::new());
+            let nothing: (&[&str], HashMap<&str, Variant>) = (&[], HashMap::new());
             bus.call_method(
                 Some("org.freedesktop.Notifications"),
                 "/org/freedesktop/Notifications",
