@@ -120,23 +120,88 @@ fn is_mine(ip: IpAddr) -> bool {
     from.is_ok_and(|from| from.ip() == ip)
 }
 
-/// Wait until the connection from `local` to `remote` is dead because this
-/// computer moved to another network: its address is gone, and there is a way to
-/// `remote` from another. The connection itself would take minutes to notice.
-pub async fn moved(local: SocketAddr, remote: SocketAddr) {
+/// Wait until the connection from `local` to `remote` is dead and can't know it,
+/// and say why. Either this computer slept through `silence`, after which the other
+/// side has given up on it, or it moved to another network. The connection itself
+/// would take half a minute or more to notice.
+pub async fn lost(local: SocketAddr, remote: SocketAddr, silence: Duration) -> &'static str {
+    let mut slept = time_asleep();
     loop {
         tokio::time::sleep(Duration::from_secs(5)).await;
-        let mut own = local;
-        own.set_port(0);
-        if std::net::UdpSocket::bind(own).is_ok() {
-            continue;
+        if slept_through(silence, &mut slept, time_asleep()) {
+            return "this computer was asleep";
         }
-        if let Ok(socket) = udp(remote.ip()).await {
-            if socket.connect(remote).await.is_ok() {
-                return;
-            }
+        if has_moved(local, remote).await {
+            return "this computer moved to another network";
         }
     }
+}
+
+/// Is the address of this end gone, while there is a way to `remote` from another?
+async fn has_moved(local: SocketAddr, remote: SocketAddr) -> bool {
+    let mut own = local;
+    own.set_port(0);
+    std::net::UdpSocket::bind(own).is_err() && way(remote).await.is_some()
+}
+
+/// Wait until this computer gets a way to `remote`, or another one than it has
+/// now, looking `every` so often. Asking the system for the way sends nothing.
+pub async fn new_way(remote: Option<SocketAddr>, every: Duration) {
+    // Without a hub that ever answered, any address out there will do.
+    let remote = remote.unwrap_or(SocketAddr::from(([1, 1, 1, 1], 443)));
+    let mut known = way(remote).await;
+    loop {
+        tokio::time::sleep(every).await;
+        if is_new(&mut known, way(remote).await) {
+            return;
+        }
+    }
+}
+
+/// Is there a way `now`, and another than there was? One that was gone for a
+/// while is new too.
+fn is_new(known: &mut Option<IpAddr>, now: Option<IpAddr>) -> bool {
+    std::mem::replace(known, now) != now && now.is_some()
+}
+
+/// The address this computer would use to talk to `remote`, if it could now.
+async fn way(remote: SocketAddr) -> Option<IpAddr> {
+    let socket = udp(remote.ip()).await.ok()?;
+    socket.connect(remote).await.ok()?;
+    socket.local_addr().ok().map(|addr| addr.ip())
+}
+
+/// Did this computer sleep for `silence` or longer at a stretch, given the time it
+/// had slept `before` and has slept `now`? Several short naps don't count: the other
+/// side heard from us in between.
+fn slept_through(silence: Duration, before: &mut Duration, now: Duration) -> bool {
+    now.saturating_sub(std::mem::replace(before, now)) >= silence
+}
+
+/// How long this computer has been asleep since it started. The clock behind every
+/// timer here stands still meanwhile, so none of them notices. On Windows that
+/// clock goes on, so there is nothing to find out there.
+fn time_asleep() -> Duration {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    return clock(libc::CLOCK_BOOTTIME).saturating_sub(clock(libc::CLOCK_MONOTONIC));
+    #[cfg(target_os = "macos")]
+    // The plain one follows the date there, and setting that is no sleep.
+    return clock(libc::CLOCK_MONOTONIC_RAW).saturating_sub(clock(libc::CLOCK_UPTIME_RAW));
+    #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos")))]
+    Duration::ZERO
+}
+
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
+fn clock(id: libc::clockid_t) -> Duration {
+    let mut time = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: the pointer is to a timespec of ours.
+    if unsafe { libc::clock_gettime(id, &mut time) } != 0 {
+        return Duration::ZERO;
+    }
+    Duration::new(time.tv_sec as u64, time.tv_nsec as u32)
 }
 
 /// Addresses that mean something only on the network this computer is on.
@@ -244,7 +309,8 @@ fn allowed(mut addrs: Vec<SocketAddr>, policy: Policy) -> io::Result<Vec<SocketA
     }
 }
 
-async fn connect_any(addrs: &[SocketAddr]) -> io::Result<TcpStream> {
+/// Connect on the real network to one of these.
+pub async fn connect_any(addrs: &[SocketAddr]) -> io::Result<TcpStream> {
     first_to_answer(addrs, connect_addr).await
 }
 
@@ -522,6 +588,38 @@ mod tests {
         assert_eq!(left, addrs(&["1.1.1.1:80", "8.8.8.8:80"]));
         let error = super::allowed(addrs(&["10.0.0.1:80"]), shields).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+    }
+
+    #[test]
+    fn a_way_is_new_when_it_comes_back_or_changes() {
+        let (home, cafe) = (Some([192, 168, 1, 2].into()), Some([10, 0, 0, 7].into()));
+        let mut known = home;
+        assert!(!is_new(&mut known, home));
+        assert!(!is_new(&mut known, None), "no network is no reason to try");
+        assert!(!is_new(&mut known, None));
+        assert!(is_new(&mut known, home), "the same one, back again");
+        assert!(is_new(&mut known, cafe));
+        assert!(!is_new(&mut known, cafe));
+    }
+
+    #[test]
+    fn only_a_long_sleep_counts() {
+        let secs = Duration::from_secs;
+        let mut slept = secs(1000);
+        // Naps of a minute, over and over, and none at all.
+        for nap in 1..=10 {
+            assert!(!slept_through(secs(75), &mut slept, secs(1000 + nap * 60)));
+            assert!(!slept_through(secs(75), &mut slept, secs(1000 + nap * 60)));
+        }
+        // Ten minutes in one go, which are over then.
+        assert!(slept_through(secs(75), &mut slept, secs(2200)));
+        assert!(!slept_through(secs(75), &mut slept, secs(2200)));
+        // The two clocks are read one after the other.
+        assert!(!slept_through(secs(75), &mut slept, secs(2199)));
+        // This computer isn't asleep while it runs this.
+        let mut before = time_asleep();
+        std::thread::sleep(Duration::from_millis(20));
+        assert!(!slept_through(secs(1), &mut before, time_asleep()));
     }
 
     #[tokio::test]

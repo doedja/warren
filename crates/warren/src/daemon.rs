@@ -199,7 +199,7 @@ impl Daemon {
             };
             let wait = self.after(end, &config, &mut backoff);
             tokio::select! {
-                () = sleep(wait) => {}
+                () = agent.pause(wait, &mut backoff) => {}
                 _ = restart.changed() => {}
                 _ = shutdown.changed() => {}
             }

@@ -12,7 +12,7 @@
 use std::net::SocketAddr;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{anyhow, Context, Result};
@@ -22,6 +22,7 @@ use tokio::io::{copy_bidirectional, split};
 use tokio::net::TcpStream;
 use tokio::net::UdpSocket;
 use tokio::sync::{mpsc, watch};
+use tokio::time::Instant;
 use tokio_rustls::rustls::pki_types::ServerName;
 use tokio_rustls::TlsConnector;
 
@@ -65,6 +66,10 @@ const UPDATE_REARM: Duration = Duration::from_secs(600);
 /// connect_once forever and the reconnect loop never runs. On timeout we return
 /// an error and fall into the existing backoff/retry, like the steady-state read.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long to wait for the hub's machine to answer at all. The system repeats an
+/// unanswered request ever less often, so once a hub is back, asking anew gets
+/// through sooner than waiting on.
+const ANSWER_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Args, Debug)]
 pub struct NodeArgs {
@@ -264,7 +269,7 @@ pub async fn run_agent(args: RunArgs) -> Result<()> {
                     _ => "pending admin approval; approve it in the hub dashboard".into(),
                 };
                 tracing::warn!(%error, backoff_ms = sleep.as_millis() as u64, "control connection error; reconnecting");
-                tokio::time::sleep(sleep).await;
+                agent.pause(sleep, &mut backoff).await;
             }
         }
     }
@@ -296,6 +301,8 @@ pub struct Agent {
     /// stagger does not schedule a second one.
     update_pending: Arc<AtomicBool>,
     last_sign_in: AtomicU64,
+    /// Where the hub was when it last answered.
+    hub: Mutex<Option<SocketAddr>>,
 }
 
 /// Acquire (or release) a Termux CPU wake lock so Android Doze does not suspend
@@ -604,22 +611,31 @@ fn spawn_signal_handler(tx: watch::Sender<bool>) {
     });
 }
 
-/// Reconnect delays: none, then 1 s doubling to 30 s, with some jitter.
+/// How long to wait before trying the hub again: not at all, then a second, and in
+/// a long outage a twentieth of the time it has lasted, up to half a minute, with
+/// some jitter. A hub that is back has its devices back soon, however long it was
+/// gone, and one that is gone for good is hardly asked.
 #[derive(Default)]
-pub struct Backoff(u64);
+pub struct Backoff(Option<Instant>);
 
 impl Backoff {
     pub fn next_delay(&mut self) -> Duration {
-        const BASE: u64 = 1_000;
-        const CAP: u64 = 30_000;
-        if self.0 == 0 {
-            self.0 = BASE;
+        let Some(since) = self.0 else {
+            self.0 = Some(Instant::now());
             return Duration::ZERO;
+        };
+        let wait = since.elapsed() / 20;
+        let wait = wait.clamp(Duration::from_secs(1), Duration::from_secs(30));
+        wait + wait.mul_f64(rand::thread_rng().gen_range(0.0..0.25))
+    }
+
+    /// How often to look for a new network. Most come back within minutes. After
+    /// that, a phone in a drawer has better uses for its battery.
+    fn look_every(&self) -> Duration {
+        match self.0 {
+            Some(since) if since.elapsed() > Duration::from_secs(180) => Duration::from_secs(15),
+            _ => Duration::from_secs(2),
         }
-        let wait = self.0.min(CAP);
-        let j = rand::thread_rng().gen_range(0..=(wait / 4));
-        self.0 = (self.0 * 2).min(CAP);
-        Duration::from_millis(wait + j)
     }
 }
 
@@ -637,9 +653,14 @@ async fn dial_conn(
     connector: &Option<TlsConnector>,
 ) -> Result<(Conn, Option<String>, Way)> {
     let (host, port) = split_host_port(addr)?;
-    let tcp = egress::connect(host, port)
-        .await
-        .with_context(|| format!("connect {addr}"))?;
+    let tcp = async {
+        // Looking up the name may take longer: a resolver or two can be dead.
+        let addrs = egress::resolve(host, port).await?;
+        tokio::time::timeout(ANSWER_TIMEOUT, egress::connect_any(&addrs))
+            .await
+            .unwrap_or_else(|_| Err(std::io::ErrorKind::TimedOut.into()))
+    };
+    let tcp = tcp.await.with_context(|| format!("connect {addr}"))?;
     notice_silence(&tcp);
     let way = Way {
         from: tcp.local_addr()?,
@@ -716,6 +737,20 @@ impl Agent {
             in_flight: Arc::new(AtomicU32::new(0)),
             update_pending: Arc::new(AtomicBool::new(false)),
             last_sign_in: AtomicU64::new(0),
+            hub: Mutex::new(None),
+        }
+    }
+
+    /// Wait before the next attempt, but no longer than it takes this computer to
+    /// get a network, or another one. Then what went wrong before says nothing.
+    pub async fn pause(&self, wait: Duration, backoff: &mut Backoff) {
+        let hub = *self.hub.lock().unwrap();
+        tokio::select! {
+            () = tokio::time::sleep(wait) => {}
+            () = egress::new_way(hub, backoff.look_every()) => {
+                tracing::info!("this computer has a network again");
+                *backoff = Backoff::default();
+            }
         }
     }
 
@@ -796,6 +831,7 @@ impl Agent {
             tokio::time::timeout(CONNECT_TIMEOUT, dial_conn(&config.hub, &connector))
                 .await
                 .map_err(|_| anyhow!("connect to hub timed out"))??;
+        *self.hub.lock().unwrap() = Some(way.to);
         if let Some(seen) = fingerprint.as_deref().filter(|_| config.first_contact()) {
             events.pinned(seen);
         }
@@ -919,8 +955,9 @@ impl Agent {
             }
         });
 
-        let moved = egress::moved(way.from, way.to);
-        tokio::pin!(moved);
+        // The hub gives up on a device it hasn't heard from for so long.
+        let lost = egress::lost(way.from, way.to, mux::LINK_READ_TIMEOUT);
+        tokio::pin!(lost);
         let res: Result<()> = (async {
         'read: loop {
             // Already draining: stop taking new dials, let the loop exit cleanly.
@@ -929,9 +966,7 @@ impl Agent {
             }
             tokio::select! {
                 _ = shutdown_rx.changed() => break 'read Ok(()),
-                () = &mut moved => {
-                    break 'read Err(anyhow!("this computer moved to another network"));
-                }
+                why = &mut lost => break 'read Err(anyhow!(why)),
                 read = tokio::time::timeout(mux::LINK_READ_TIMEOUT, read_msg(&mut rd)) => match read {
                     Ok(Ok(msg)) => match msg {
                         HubToNode::Ping { nonce } => {
@@ -1451,14 +1486,30 @@ mod tests {
         assert!(!version_gt("0.2.0", "0.3.0"));
     }
 
-    #[test]
-    fn backoff_starts_at_once_then_doubles_to_a_cap() {
+    #[tokio::test(start_paused = true)]
+    async fn backoff_starts_at_once_then_grows_with_the_outage_to_a_cap() {
         let mut backoff = Backoff::default();
         assert_eq!(backoff.next_delay(), Duration::ZERO);
-        for base in [1000, 2000, 4000, 8000, 16000, 30000, 30000] {
+        let start = tokio::time::Instant::now();
+        // Seconds into the outage, and the shortest wait then in milliseconds.
+        for (at, base) in [
+            (0, 1000),
+            (10, 1000),
+            (20, 1000),
+            (60, 3000),
+            (200, 10_000),
+            (600, 30_000),
+            (86_400, 30_000),
+        ] {
+            tokio::time::advance(Duration::from_secs(at) - start.elapsed()).await;
             let ms = backoff.next_delay().as_millis() as u64;
-            assert!((base..=base + base / 4).contains(&ms), "{ms} for {base}");
+            assert!((base..=base + base / 4).contains(&ms), "{ms} at {at} s");
         }
+        assert_eq!(backoff.look_every(), Duration::from_secs(15));
+        // A new trouble starts from the beginning.
+        backoff = Backoff::default();
+        assert_eq!(backoff.look_every(), Duration::from_secs(2));
+        assert_eq!(backoff.next_delay(), Duration::ZERO);
     }
 
     #[test]
