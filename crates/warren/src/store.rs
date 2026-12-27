@@ -129,12 +129,14 @@ fn name_taken(
     except_upstream: Option<i64>,
     except_node: Option<&str>,
 ) -> Result<bool> {
-    Ok(conn.query_row(
+    let mut stmt = conn.prepare_cached(
         "SELECT EXISTS (
             SELECT 1 FROM upstreams WHERE name = ?1 COLLATE NOCASE AND (?2 IS NULL OR id != ?2)
             UNION ALL
             SELECT 1 FROM node_keys WHERE name = ?1 COLLATE NOCASE AND (?3 IS NULL OR pubkey != ?3)
         )",
+    )?;
+    Ok(stmt.query_row(
         rusqlite::params![name, except_upstream, except_node],
         |row| row.get(0),
     )?)
@@ -147,16 +149,40 @@ fn device_name_taken(conn: &Connection, name: &str, pubkey: &str) -> Result<bool
     if name_taken(conn, name, None, Some(pubkey))? {
         return Ok(true);
     }
+    // Nearly every question is about a device that is back under the name it has,
+    // so don't read all the others for those.
     let label = peers::label(name);
-    let mut stmt = conn.prepare("SELECT pubkey, name FROM node_keys")?;
-    let devices = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
-    let devices: Vec<(String, String)> = devices.collect::<rusqlite::Result<_>>()?;
-    let its_own = devices.iter().any(|(pk, n)| pk == pubkey && n == name);
-    Ok(!its_own
-        && !label.is_empty()
-        && devices
-            .iter()
-            .any(|(pk, n)| pk != pubkey && peers::label(n) == label))
+    if label.is_empty() || is_called(conn, pubkey, name)? {
+        return Ok(false);
+    }
+    let mut stmt = conn.prepare_cached("SELECT name FROM node_keys WHERE pubkey != ?1")?;
+    let mut others = stmt.query([pubkey])?;
+    while let Some(other) = others.next()? {
+        if peers::label(&other.get::<_, String>(0)?) == label {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Is this device approved under exactly this name?
+fn is_called(conn: &Connection, pubkey: &str, name: &str) -> Result<bool> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT EXISTS (SELECT 1 FROM node_keys WHERE pubkey = ?1 AND name = ?2)",
+    )?;
+    Ok(stmt.query_row([pubkey, name], |row| row.get(0))?)
+}
+
+/// What is settled about a device's address: the one it has, or that it gets none
+/// because it isn't approved. None if it is still to be given one.
+fn settled_addr(conn: &Connection, pubkey: &str) -> Result<Option<Option<u16>>> {
+    let mut stmt = conn.prepare_cached("SELECT addr FROM node_keys WHERE pubkey = ?1")?;
+    let device: Option<Option<u16>> = stmt.query_row([pubkey], |row| row.get(0)).optional()?;
+    Ok(match device {
+        None => Some(None),
+        Some(None) => None,
+        Some(addr) => Some(addr),
+    })
 }
 
 fn validate_upstream_name(name: &str) -> Result<()> {
@@ -195,6 +221,7 @@ impl Store {
                 name TEXT NOT NULL,
                 approved_at INTEGER NOT NULL
             );
+            CREATE INDEX IF NOT EXISTS node_keys_name ON node_keys (name COLLATE NOCASE);
             CREATE TABLE IF NOT EXISTS pending_nodes (
                 pubkey TEXT PRIMARY KEY,
                 name TEXT NOT NULL,
@@ -910,12 +937,15 @@ impl Store {
     /// again. Returns false (and changes nothing) if another exit has the name.
     pub fn rename_node(&self, pubkey: &str, name: &str) -> Result<bool> {
         let mut conn = self.conn.lock().unwrap();
+        if is_called(&conn, pubkey, name)? {
+            return Ok(true);
+        }
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         if device_name_taken(&tx, name, pubkey)? {
             return Ok(false);
         }
         tx.execute(
-            "UPDATE node_keys SET name = ?2 WHERE pubkey = ?1 AND name != ?2",
+            "UPDATE node_keys SET name = ?2 WHERE pubkey = ?1",
             rusqlite::params![pubkey, name],
         )?;
         tx.commit()?;
@@ -929,18 +959,13 @@ impl Store {
     /// every address is taken.
     pub fn node_addr(&self, pubkey: &str) -> Result<Option<u16>> {
         let mut conn = self.conn.lock().unwrap();
+        // It never changes once it is there, so most need no transaction.
+        if let Some(settled) = settled_addr(&conn, pubkey)? {
+            return Ok(settled);
+        }
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let current: Option<Option<u16>> = tx
-            .query_row(
-                "SELECT addr FROM node_keys WHERE pubkey = ?1",
-                rusqlite::params![pubkey],
-                |row| row.get(0),
-            )
-            .optional()?;
-        match current {
-            None => return Ok(None),
-            Some(Some(addr)) => return Ok(Some(addr)),
-            Some(None) => {}
+        if let Some(settled) = settled_addr(&tx, pubkey)? {
+            return Ok(settled);
         }
         let taken: std::collections::HashSet<u16> = {
             let mut stmt = tx.prepare("SELECT addr FROM node_keys WHERE addr IS NOT NULL")?;
@@ -1288,6 +1313,48 @@ mod tests {
         // Names without a usable letter have no NAME.warren to share.
         assert!(store.approve_node_if_name_free("d", "电视", true)?);
         assert!(store.approve_node_if_name_free("e", "手机", true)?);
+        Ok(())
+    }
+
+    #[test]
+    fn a_device_that_comes_back_writes_nothing() -> Result<()> {
+        let store = Store::open(":memory:")?;
+        assert!(store.approve_node_if_name_free("a", "laptop", true)?);
+        let addr = store.node_addr("a")?;
+        let writes = || store.conn.lock().unwrap().total_changes();
+        let before = writes();
+        assert!(!store.node_name_taken_by_other("laptop", "a")?);
+        assert!(store.rename_node("a", "laptop")?);
+        assert_eq!(store.node_addr("a")?, addr);
+        assert_eq!(writes(), before);
+        // A new name is still written down, if only the case differs.
+        assert!(store.rename_node("a", "Laptop")?);
+        assert_eq!(store.list_nodes()?[0].name, "Laptop");
+        Ok(())
+    }
+
+    #[test]
+    fn devices_that_arrive_together_share_no_name_or_address() -> Result<()> {
+        use std::collections::HashSet;
+        let store = Store::open(":memory:")?;
+        std::thread::scope(|threads| {
+            for thread in 0..4 {
+                let store = &store;
+                threads.spawn(move || {
+                    for n in 0..100 {
+                        // Each name is wanted by all four, spelled in two ways.
+                        let name = format!("{}{n}", ["dev-", "Dev_"][thread % 2]);
+                        let key = format!("{thread}/{n}");
+                        let got = store.approve_node_if_name_free(&key, &name, true).unwrap();
+                        assert_eq!(store.node_addr(&key).unwrap().is_some(), got);
+                    }
+                });
+            }
+        });
+        let nodes = store.list_nodes()?;
+        let labels: HashSet<_> = nodes.iter().map(|n| peers::label(&n.name)).collect();
+        let addrs: HashSet<_> = nodes.iter().map(|n| n.addr.unwrap()).collect();
+        assert_eq!((nodes.len(), labels.len(), addrs.len()), (100, 100, 100));
         Ok(())
     }
 
