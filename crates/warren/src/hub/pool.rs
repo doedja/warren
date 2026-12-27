@@ -11,7 +11,7 @@ use warren_proto::NodeId;
 
 use super::{
     effective_fails, host_fail_count, mesh, route_rank, unix_now, upstream_snap, ExitId, ExitSnap,
-    Hub, Load, NodeEntry, Route, UpstreamRuntime, UNHEALTHY_AT,
+    For, Hub, Load, NodeEntry, Route, UpstreamRuntime, UNHEALTHY_AT,
 };
 
 /// The exits a request may use.
@@ -97,7 +97,7 @@ pub(super) enum Live<'a> {
 }
 
 /// Lower goes first, see [`route_rank`].
-type Rank = (bool, bool, u32, u32, u32);
+pub(super) type Rank = (bool, bool, (bool, u32), u32, u32);
 
 impl Live<'_> {
     pub fn snap(&self) -> ExitSnap {
@@ -148,16 +148,16 @@ impl Live<'_> {
     }
 
     /// The best rank it can have, which leaves out what failed for this host.
-    fn rank_at_best(&self, now: i64) -> Rank {
-        route_rank(self.fails(now), 0, self.health().3.total())
+    fn rank_at_best(&self, whom: For, now: i64) -> Rank {
+        route_rank(self.fails(now), 0, self.health().3.rank(whom))
     }
 
-    fn rank(&self, host: &str, now: i64) -> Rank {
+    fn rank(&self, host: &str, whom: For, now: i64) -> Rank {
         let (.., host_fails, load) = self.health();
         route_rank(
             self.fails(now),
             host_fail_count(host_fails, host),
-            load.total(),
+            load.rank(whom),
         )
     }
 }
@@ -166,15 +166,16 @@ impl Live<'_> {
 fn best<'a>(
     exits: impl Iterator<Item = &'a Live<'a>>,
     host: &str,
+    whom: For,
     now: i64,
 ) -> Option<&'a Live<'a>> {
     let mut best: Option<(Rank, &Live)> = None;
     for exit in exits {
         // Seeing what failed for this host takes a lock, so only where it matters.
-        if best.is_some_and(|(rank, _)| rank <= exit.rank_at_best(now)) {
+        if best.is_some_and(|(rank, _)| rank <= exit.rank_at_best(whom, now)) {
             continue;
         }
-        let rank = exit.rank(host, now);
+        let rank = exit.rank(host, whom, now);
         if best.is_none_or(|(lowest, _)| rank < lowest) {
             best = Some((rank, exit));
         }
@@ -192,6 +193,7 @@ pub(super) struct Candidates<'a> {
     hub: &'a Hub,
     wanted: Option<Wanted>,
     host: &'a str,
+    whom: For,
     turn: usize,
     /// How many to look for next time.
     batch: usize,
@@ -200,7 +202,7 @@ pub(super) struct Candidates<'a> {
 }
 
 impl<'a> Candidates<'a> {
-    pub fn new(hub: &'a Hub, from: Through, host: &'a str) -> Self {
+    pub fn new(hub: &'a Hub, from: Through, host: &'a str, whom: For) -> Self {
         let (wanted, ready) = match from {
             Through::Best(wanted) => (Some(wanted), Vec::new()),
             Through::This(exit) => (None, vec![exit]),
@@ -213,6 +215,7 @@ impl<'a> Candidates<'a> {
             },
             wanted,
             host,
+            whom,
             batch: 1,
             tried: HashSet::new(),
             ready: ready.into_iter(),
@@ -242,12 +245,12 @@ impl<'a> Candidates<'a> {
         let now = unix_now();
         if self.batch == 1 {
             let in_turn = exits[start..].iter().chain(&exits[..start]);
-            let best = best(in_turn, self.host, now);
+            let best = best(in_turn, self.host, self.whom, now);
             return best.map(Live::snap).into_iter().collect();
         }
         exits.rotate_left(start);
         exits.retain(|exit| !self.tried.contains(&exit.id()));
-        exits.sort_by_cached_key(|exit| exit.rank(self.host, now));
+        exits.sort_by_cached_key(|exit| exit.rank(self.host, self.whom, now));
         exits.iter().take(self.batch).map(Live::snap).collect()
     }
 }
@@ -382,7 +385,7 @@ mod tests {
     use warren_proto::HubToNode;
 
     use super::super::tests::{add_test_upstream, entry, test_hub};
-    use super::super::{upstream_routing_status, For, ProbeOk};
+    use super::super::{upstream_routing_status, ProbeOk};
     use super::*;
     use crate::store::{Store, StoredUpstream, UpstreamUpdate};
     use crate::upstream::{parse_line, Scheme};
@@ -563,7 +566,7 @@ mod tests {
             hub.rr.store(turn, Ordering::Relaxed);
             let (wanted, _) = hub.wanted(route.clone(), external).await;
             let from = Through::Best(wanted.clone());
-            let order = drained(Candidates::new(hub, from, HOST)).await;
+            let order = drained(Candidates::new(hub, from, HOST, For::Client)).await;
             assert_eq!(order, expected, "{route:?}, external {external}");
 
             let udp = hub.udp_exit(Through::Best(wanted)).await;
@@ -620,7 +623,7 @@ mod tests {
                 not: Some(itself),
                 ..Wanted::all(Which::Any)
             };
-            let exits = Candidates::new(&hub, Through::Best(wanted), HOST);
+            let exits = Candidates::new(&hub, Through::Best(wanted), HOST, For::Client);
             assert_eq!(drained(exits).await, expected);
         }
     }
@@ -666,6 +669,45 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn clients_use_a_busy_exit_when_no_other_has_room() {
+        let store = Arc::new(Store::open(":memory:").unwrap());
+        let hub = test_hub(
+            store,
+            Arc::new(|_| Box::pin(async { Err("unused".into()) })),
+        );
+        let limit = super::super::MAX_FOR_CLIENTS;
+        // Clients and devices that use it, and how often it failed.
+        for (i, (name, clients, devices, fails)) in [
+            ("broken", 0, 0, UNHEALTHY_AT),
+            ("busier", limit + 9, 0, 0),
+            ("busy", limit, 0, 0),
+            ("room", limit - 1, 500, 0),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let node = entry(name, i as u64);
+            node.load.clients.store(clients, Ordering::Relaxed);
+            node.load.devices.store(devices, Ordering::Relaxed);
+            node.fails.store(fails, Ordering::Relaxed);
+            node.last_fail.store(unix_now(), Ordering::Relaxed);
+            hub.add_node(node).await;
+        }
+        for (whom, expected) in [
+            (For::Client, ["room", "busy", "busier", "broken"]),
+            // Devices have places of their own.
+            (For::Device, ["busy", "busier", "room", "broken"]),
+        ] {
+            let from = Through::Best(Wanted::all(Which::Any));
+            let mut exits = Candidates::new(&hub, from, HOST, whom);
+            for name in expected {
+                let id = ExitId::Node(NodeId(name.into()));
+                assert!(exits.next().await.unwrap().id == id, "{name}");
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn the_next_request_knows_what_changed() {
         let store = Arc::new(Store::open(":memory:").unwrap());
         store.add_user("u", "p").unwrap();
@@ -680,7 +722,10 @@ mod tests {
             for turn in 0..names.len() {
                 hub.rr.store(turn, Ordering::Relaxed);
                 let from = Through::Best(Wanted::all(Which::Any));
-                let exit = Candidates::new(&hub, from, HOST).next().await.unwrap();
+                let exit = Candidates::new(&hub, from, HOST, For::Client)
+                    .next()
+                    .await
+                    .unwrap();
                 assert!(names.contains(&exit.name));
             }
             names.join(" ")

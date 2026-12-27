@@ -87,7 +87,8 @@ fn effective_fails(raw: u32, last_fail: i64, now: i64) -> u32 {
     }
 }
 
-/// Connections one exit carries for proxy clients.
+/// Connections one exit carries for proxy clients while another one has room. When
+/// none has, they get up to half of what it carries for devices.
 const MAX_FOR_CLIENTS: u32 = 64;
 /// Connections one exit carries for devices that picked it: whole computers, so
 /// more. Below what its link can carry, 2048 streams, or 512 before 0.6.
@@ -645,20 +646,36 @@ impl Load {
     fn total(&self) -> u32 {
         self.clients.load(Ordering::Relaxed) + self.devices.load(Ordering::Relaxed)
     }
+
+    /// What decides between exits that work: the one with the fewest connections,
+    /// but for clients those with [`MAX_FOR_CLIENTS`] come after all others.
+    fn rank(&self, whom: For) -> (bool, u32) {
+        let clients = self.clients.load(Ordering::Relaxed);
+        let full = matches!(whom, For::Client) && clients >= MAX_FOR_CLIENTS;
+        (full, self.total())
+    }
 }
 
 impl ExitSnap {
     /// Reserve a place for one more connection. None if the exit is busy.
     fn slot(&self, whom: For) -> Option<mux::InFlightGuard> {
-        let (count, limit) = match (whom, &self.dialer) {
-            (For::Client, _) => (&self.load.clients, MAX_FOR_CLIENTS),
-            (
-                For::Device,
-                ExitDialer::Node {
-                    protocol_version, ..
-                },
-            ) if *protocol_version >= CLIENT_MIN_VERSION => (&self.load.devices, MAX_FOR_DEVICES),
-            (For::Device, _) => (&self.load.devices, MAX_FOR_DEVICES_OLD),
+        let most = match &self.dialer {
+            ExitDialer::Node {
+                protocol_version, ..
+            } if *protocol_version >= CLIENT_MIN_VERSION => MAX_FOR_DEVICES,
+            _ => MAX_FOR_DEVICES_OLD,
+        };
+        let Load { clients, devices } = &self.load;
+        let (count, limit) = match whom {
+            For::Client => {
+                let left = (most / 2).saturating_sub(devices.load(Ordering::Relaxed));
+                (clients, left.max(MAX_FOR_CLIENTS))
+            }
+            // What clients took beyond their share isn't there any more.
+            For::Device => {
+                let left = (most + MAX_FOR_CLIENTS).saturating_sub(clients.load(Ordering::Relaxed));
+                (devices, left.min(most))
+            }
         };
         mux::InFlightGuard::try_new(count.clone(), limit)
     }
@@ -1299,7 +1316,7 @@ impl Hub {
                     now,
                 ),
                 host_fail_count(&exit.host_fails, host),
-                exit.load.total(),
+                exit.load.rank(For::Client),
             )
         });
     }
@@ -1381,7 +1398,7 @@ impl Hub {
             pool::Through::Best(wanted) => wanted.nobody.clone(),
             pool::Through::This(_) => BUSY.to_string(),
         };
-        let mut exits = pool::Candidates::new(self, from, host);
+        let mut exits = pool::Candidates::new(self, from, host, whom);
         let deadline = tokio::time::Instant::now() + ROUTE_DIAL_BUDGET;
         let mut dialed = false;
         while let Some(exit) = exits.next().await {
@@ -2882,11 +2899,11 @@ fn host_fail_count(m: &StdMutex<HashMap<String, u32>>, host: &str) -> u32 {
 /// least in-flight, then fewest host failures, then fewest global failures. So a
 /// recovered/healthy idle node is preferred and an unhealthy one is tried only as
 /// a last resort. Pure (the booleans gate the tiers) so the ordering is testable.
-fn route_rank(eff_fails: u32, host_fails: u32, in_flight: u32) -> (bool, bool, u32, u32, u32) {
+fn route_rank(eff_fails: u32, host_fails: u32, load: (bool, u32)) -> pool::Rank {
     (
         eff_fails >= UNHEALTHY_AT,
         host_fails >= UNHEALTHY_AT,
-        in_flight,
+        load,
         host_fails,
         eff_fails,
     )
@@ -7453,6 +7470,30 @@ mod tests {
         assert_eq!(exit.load.total(), super::MAX_FOR_CLIENTS);
     }
 
+    #[test]
+    fn proxy_clients_get_more_of_an_exit_but_leave_room_for_devices() {
+        for (version, most) in [
+            (super::CLIENT_MIN_VERSION, super::MAX_FOR_DEVICES),
+            (super::CLIENT_MIN_VERSION - 1, super::MAX_FOR_DEVICES_OLD),
+        ] {
+            let mut exit = entry("home", 1);
+            exit.protocol_version = version;
+            let exit = exit.snap();
+            let all = |whom| std::iter::from_fn(|| exit.slot(whom)).collect::<Vec<_>>();
+            let clients = all(super::For::Client);
+            assert_eq!(clients.len() as u32, most / 2);
+            // Together no more than the link carried before: beyond that it breaks.
+            let laptop = all(super::For::Device);
+            assert_eq!(exit.load.total(), most + super::MAX_FOR_CLIENTS);
+            assert!(laptop.len() as u32 > most / 2);
+
+            // Clients take from the free places only, except for their own ones.
+            drop(clients);
+            let clients = all(super::For::Client);
+            assert_eq!(clients.len() as u32, super::MAX_FOR_CLIENTS);
+        }
+    }
+
     #[tokio::test]
     async fn admin_api_errors_return_json_error_bodies() {
         let store = Arc::new(crate::store::Store::open(":memory:").unwrap());
@@ -7782,10 +7823,10 @@ mod tests {
     #[test]
     fn route_rank_orders_healthy_least_loaded_first() {
         // (eff_fails, host_fails, in_flight)
-        let healthy_idle = route_rank(0, 0, 0);
-        let healthy_busy = route_rank(0, 0, 5);
-        let host_unhealthy = route_rank(0, UNHEALTHY_AT, 0);
-        let globally_unhealthy = route_rank(UNHEALTHY_AT, 0, 0);
+        let healthy_idle = route_rank(0, 0, (false, 0));
+        let healthy_busy = route_rank(0, 0, (false, 5));
+        let host_unhealthy = route_rank(0, UNHEALTHY_AT, (false, 0));
+        let globally_unhealthy = route_rank(UNHEALTHY_AT, 0, (false, 0));
         // Healthy idle beats healthy-but-busy (least in-flight wins within a tier).
         assert!(healthy_idle < healthy_busy);
         // Any healthy node beats one that is unhealthy on this host.
