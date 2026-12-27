@@ -27,14 +27,14 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddrV4};
 use std::sync::{Arc, Mutex};
 
 use anyhow::Result;
-use tokio::io::{copy_bidirectional, split};
+use tokio::io::{copy_bidirectional, split, AsyncRead, AsyncWrite};
 use tokio::sync::{mpsc, watch};
 use tokio::time::{sleep, timeout, Duration, Instant};
 use warren_proto::{Exit, UdpDatagram};
 
 use crate::egress::{self, Bypass};
 use crate::ipc::Interface;
-use crate::link::LinkState;
+use crate::link::{self, LinkState};
 use crate::peers::{ip_addr, RESOLVER};
 use crate::router::{Router, Stream};
 use crate::wire::{read_msg, write_msg};
@@ -490,34 +490,15 @@ impl Engine {
             Target::Resolver | Target::Nowhere => return Err("nothing there".into()),
         };
         let tunnel = self.router.link.udp(exit).await?;
-        let (mut from, mut to) = split(tunnel);
-        let send = async {
-            while let Some(data) = queue.recv().await {
-                let datagram = UdpDatagram {
-                    host: host.clone(),
-                    port: flow.dst.port(),
-                    data,
-                };
-                if write_msg(&mut to, &datagram).await.is_err() {
-                    return;
-                }
+        relay(tunnel, &host, flow.dst.port(), &mut queue, |data| {
+            if let Some(known) = self.udp.lock().unwrap().get_mut(&flow) {
+                known.used = Instant::now();
             }
-        };
-        let receive = async {
-            while let Ok(datagram) = read_msg::<_, UdpDatagram>(&mut from).await {
-                // From the address the program knows, whichever one it was.
-                let src = SocketAddrV4::new(*flow.dst.ip(), flow.dst.port());
-                if let Some(known) = self.udp.lock().unwrap().get_mut(&flow) {
-                    known.used = Instant::now();
-                }
-                self.reply(packet::udp(src, flow.src, &datagram.data));
-            }
-        };
-        // Expiry drops the queue's sender, which ends `send`.
-        tokio::select! {
-            () = send => {}
-            () = receive => {}
-        }
+            // From the address the program knows, whichever one it was.
+            let src = SocketAddrV4::new(*flow.dst.ip(), flow.dst.port());
+            self.reply(packet::udp(src, flow.src, &data));
+        })
+        .await?;
         self.udp.lock().unwrap().remove(&flow);
         Ok(())
     }
@@ -571,8 +552,51 @@ impl Engine {
     }
 }
 
+/// Carry the datagrams of one conversation over a relay that was asked for, until
+/// either end stops. An error is the hub's reason for refusing it.
+///
+/// Nothing waits for the hub's answer. If it refuses, what was sent is lost, as
+/// datagrams are.
+async fn relay(
+    tunnel: impl AsyncRead + AsyncWrite,
+    host: &str,
+    port: u16,
+    queue: &mut mpsc::Receiver<Vec<u8>>,
+    mut deliver: impl FnMut(Vec<u8>),
+) -> Result<(), String> {
+    let (mut from, mut to) = split(tunnel);
+    let send = async {
+        while let Some(data) = queue.recv().await {
+            let datagram = UdpDatagram {
+                host: host.to_string(),
+                port,
+                data,
+            };
+            if write_msg(&mut to, &datagram).await.is_err() {
+                // The other half knows why.
+                std::future::pending().await
+            }
+        }
+    };
+    let receive = async {
+        link::answer(&mut from).await?;
+        while let Ok(datagram) = read_msg::<_, UdpDatagram>(&mut from).await {
+            deliver(datagram.data);
+        }
+        Ok(())
+    };
+    // Expiry drops the queue's sender, which ends `send`.
+    tokio::select! {
+        () = send => Ok(()),
+        done = receive => done,
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use tokio::io::{duplex, AsyncWriteExt, DuplexStream};
+    use warren_proto::ClientReply;
+
     use super::*;
 
     #[test]
@@ -594,5 +618,89 @@ mod tests {
         state.send_replace(Interface::Off);
         report_on(&state, "utun5");
         assert!(watching.has_changed().unwrap());
+    }
+
+    /// A conversation that has already sent `sent`: the hub's end of its relay, and
+    /// what comes back.
+    #[allow(clippy::type_complexity)]
+    fn conversation(
+        sent: &[u8],
+    ) -> (
+        DuplexStream,
+        mpsc::Sender<Vec<u8>>,
+        mpsc::UnboundedReceiver<Vec<u8>>,
+        tokio::task::JoinHandle<Result<(), String>>,
+    ) {
+        let (tunnel, hub) = duplex(1 << 16);
+        let (program, mut queue) = mpsc::channel(256);
+        for n in sent {
+            program.try_send(vec![*n]).unwrap();
+        }
+        let (deliver, delivered) = mpsc::unbounded_channel();
+        let carried = tokio::spawn(async move {
+            relay(tunnel, "a.example", 443, &mut queue, |data| {
+                let _ = deliver.send(data);
+            })
+            .await
+        });
+        (hub, program, delivered, carried)
+    }
+
+    fn datagram(n: u8) -> UdpDatagram {
+        UdpDatagram {
+            host: "a.example".into(),
+            port: 443,
+            data: vec![n],
+        }
+    }
+
+    #[tokio::test]
+    async fn datagrams_dont_wait_for_the_hubs_answer() {
+        let (mut hub, program, mut delivered, carried) = conversation(&[1, 2]);
+        for n in [1, 2] {
+            assert_eq!(
+                read_msg::<_, UdpDatagram>(&mut hub).await.unwrap(),
+                datagram(n)
+            );
+        }
+        write_msg(&mut hub, &ClientReply::Ok).await.unwrap();
+        program.send(vec![3]).await.unwrap();
+        assert_eq!(
+            read_msg::<_, UdpDatagram>(&mut hub).await.unwrap(),
+            datagram(3)
+        );
+        write_msg(&mut hub, &datagram(9)).await.unwrap();
+        assert_eq!(delivered.recv().await, Some(vec![9]));
+        // Expired.
+        drop(program);
+        assert_eq!(carried.await.unwrap(), Ok(()));
+    }
+
+    #[tokio::test]
+    async fn a_refusal_is_heard_whatever_was_sent() {
+        // Also when the hub stops reading before it hangs up.
+        for sent in [&[][..], &[1], &[1; 200]] {
+            let (mut hub, program, _delivered, carried) = conversation(sent);
+            let reason = "nobody is online".to_string();
+            let refusal = ClientReply::Err {
+                reason: reason.clone(),
+            };
+            write_msg(&mut hub, &refusal).await.unwrap();
+            hub.shutdown().await.unwrap();
+            drop(hub);
+            let _ = program.try_send(vec![7]);
+            assert_eq!(carried.await.unwrap(), Err(reason));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_hub_that_goes_away_ends_the_conversation() {
+        let (hub, _program, _delivered, carried) = conversation(&[1]);
+        drop(hub);
+        assert!(carried.await.unwrap().is_err());
+        let (mut hub, _program, _delivered, carried) = conversation(&[1]);
+        write_msg(&mut hub, &ClientReply::Ok).await.unwrap();
+        drop(hub);
+        assert_eq!(carried.await.unwrap(), Ok(()));
     }
 }

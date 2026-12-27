@@ -11,7 +11,7 @@ use tokio::sync::watch;
 
 use common::{echo, hub, refused, round_trip, Quiet};
 use warren::identity::Identity;
-use warren::link::{Link, LinkState};
+use warren::link::{self, Link, LinkState};
 use warren::node::Agent;
 use warren::wire::{read_msg, write_msg};
 use warren_proto::{Exit, UdpDatagram};
@@ -103,6 +103,7 @@ async fn udp_goes_through_a_device() {
     let laptop = hub.device("laptop").await;
     let _home = hub.device("home").await;
     let mut relay = laptop.link.udp(Exit::Device("home".into())).await.unwrap();
+    link::answer(&mut relay).await.unwrap();
     // By name too, which takes a lookup first. Nothing overtakes anything.
     for host in ["127.0.0.1", "localhost"] {
         for n in 0..20 {
