@@ -489,6 +489,14 @@ pub async fn dial(spec: &UpstreamSpec, host: &str, port: u16, deadline: Duration
         .map_err(|_| anyhow!("upstream dial timed out"))?
 }
 
+async fn connect(spec: &UpstreamSpec) -> Result<TcpStream> {
+    let stream = TcpStream::connect((spec.host.as_str(), spec.port))
+        .await
+        .context("connect to upstream proxy")?;
+    let _ = stream.set_nodelay(true); // proxied bytes: no Nagle stalls
+    Ok(stream)
+}
+
 async fn dial_inner(spec: &UpstreamSpec, host: &str, port: u16) -> Result<Conn> {
     validate_target(host, port)?;
     if matches!(spec.scheme, Scheme::Socks4 | Scheme::Socks4a) {
@@ -498,9 +506,7 @@ async fn dial_inner(spec: &UpstreamSpec, host: &str, port: u16) -> Result<Conn> 
         return socks5_dial(spec, host, port).await;
     }
 
-    let stream = TcpStream::connect((spec.host.as_str(), spec.port))
-        .await
-        .context("connect to upstream proxy")?;
+    let stream = connect(spec).await?;
     if spec.scheme == Scheme::Https {
         let roots = RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
         crate::tls::init_crypto();
@@ -700,9 +706,7 @@ async fn socks4_dial(spec: &UpstreamSpec, host: &str, port: u16) -> Result<Conn>
         ([0, 0, 0, 1], Some(host.as_bytes()))
     };
 
-    let mut stream = TcpStream::connect((spec.host.as_str(), spec.port))
-        .await
-        .context("connect to upstream proxy")?;
+    let mut stream = connect(spec).await?;
     let mut request = vec![4, 1];
     request.extend_from_slice(&port.to_be_bytes());
     request.extend_from_slice(&address);
@@ -722,9 +726,7 @@ async fn socks4_dial(spec: &UpstreamSpec, host: &str, port: u16) -> Result<Conn>
 }
 
 async fn socks5_dial(spec: &UpstreamSpec, host: &str, port: u16) -> Result<Conn> {
-    let mut stream = TcpStream::connect((spec.host.as_str(), spec.port))
-        .await
-        .context("connect to upstream proxy")?;
+    let mut stream = connect(spec).await?;
 
     // RFC 1929 auth requires both username and a non-empty password
     let has_valid_credentials = spec
@@ -750,10 +752,13 @@ async fn socks5_dial(spec: &UpstreamSpec, host: &str, port: u16) -> Result<Conn>
             if username.len() > u8::MAX as usize || password.len() > u8::MAX as usize {
                 bail!("SOCKS5 credentials must be 1 to 255 bytes");
             }
-            stream.write_all(&[1, username.len() as u8]).await?;
-            stream.write_all(username).await?;
-            stream.write_all(&[password.len() as u8]).await?;
-            stream.write_all(password).await?;
+            // Each message goes out in one piece. A proxy answers only a whole
+            // one, so every extra packet can cost another round trip.
+            let mut login = vec![1, username.len() as u8];
+            login.extend_from_slice(username);
+            login.push(password.len() as u8);
+            login.extend_from_slice(password);
+            stream.write_all(&login).await?;
             let mut auth_reply = [0u8; 2];
             stream.read_exact(&mut auth_reply).await?;
             if auth_reply != [1, 0] {
@@ -764,43 +769,38 @@ async fn socks5_dial(spec: &UpstreamSpec, host: &str, port: u16) -> Result<Conn>
         _ => bail!("SOCKS5 proxy selected an unsupported authentication method"),
     }
 
-    stream.write_all(&[5, 1, 0]).await?;
-    match host.parse::<IpAddr>() {
-        Ok(IpAddr::V4(ip)) => {
-            stream.write_all(&[1]).await?;
-            stream.write_all(&ip.octets()).await?;
+    let ip = match host.parse::<IpAddr>() {
+        Ok(ip) => Some(ip),
+        Err(_) if spec.scheme == Scheme::Socks5h => None,
+        Err(_) => {
+            let mut addrs = tokio::net::lookup_host((host, port)).await?;
+            let addr = addrs
+                .next()
+                .ok_or_else(|| anyhow!("SOCKS5 could not resolve target host"))?;
+            Some(addr.ip())
         }
-        Ok(IpAddr::V6(ip)) => {
-            stream.write_all(&[4]).await?;
-            stream.write_all(&ip.octets()).await?;
+    };
+    let mut request = vec![5, 1, 0];
+    match ip {
+        Some(IpAddr::V4(ip)) => {
+            request.push(1);
+            request.extend_from_slice(&ip.octets());
         }
-        Err(_) if spec.scheme == Scheme::Socks5h => {
+        Some(IpAddr::V6(ip)) => {
+            request.push(4);
+            request.extend_from_slice(&ip.octets());
+        }
+        None => {
             let hostname = host.as_bytes();
             if hostname.is_empty() || hostname.len() > u8::MAX as usize {
                 bail!("SOCKS5 target hostname must be 1 to 255 bytes");
             }
-            stream.write_all(&[3, hostname.len() as u8]).await?;
-            stream.write_all(hostname).await?;
-        }
-        Err(_) => {
-            let mut addrs = tokio::net::lookup_host((host, port)).await?;
-            let ip = addrs
-                .next()
-                .ok_or_else(|| anyhow!("SOCKS5 could not resolve target host"))?
-                .ip();
-            match ip {
-                IpAddr::V4(ip) => {
-                    stream.write_all(&[1]).await?;
-                    stream.write_all(&ip.octets()).await?;
-                }
-                IpAddr::V6(ip) => {
-                    stream.write_all(&[4]).await?;
-                    stream.write_all(&ip.octets()).await?;
-                }
-            }
+            request.extend_from_slice(&[3, hostname.len() as u8]);
+            request.extend_from_slice(hostname);
         }
     }
-    stream.write_all(&port.to_be_bytes()).await?;
+    request.extend_from_slice(&port.to_be_bytes());
+    stream.write_all(&request).await?;
 
     let mut reply = [0u8; 4];
     stream.read_exact(&mut reply).await?;
@@ -1111,6 +1111,135 @@ mod tests {
             .await
             .unwrap();
         server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn each_socks5_message_arrives_in_one_piece() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut upstream = spec(Scheme::Socks5h, listener.local_addr().unwrap());
+        upstream.username = Some("user".into());
+        upstream.password = Some("secret".into());
+        assert!(connect(&upstream).await.unwrap().nodelay().unwrap());
+        drop(listener.accept().await.unwrap());
+
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buf = [0; 512];
+            for (message, answer) in [
+                (GREETING, &[5, 2][..]),
+                (LOGIN, &[1, 0]),
+                (REQUEST, CONNECTED),
+            ] {
+                let n = stream.read(&mut buf).await.unwrap();
+                assert_eq!(&buf[..n], message);
+                stream.write_all(answer).await.unwrap();
+            }
+        });
+        dial(&upstream, "target.example", 443, Duration::from_secs(2))
+            .await
+            .unwrap();
+        server.await.unwrap();
+    }
+
+    const GREETING: &[u8] = b"\x05\x02\x00\x02";
+    const LOGIN: &[u8] = b"\x01\x04user\x06secret";
+    const REQUEST: &[u8] = b"\x05\x01\x00\x03\x0etarget.example\x01\xbb";
+    const CONNECTED: &[u8] = &[5, 0, 0, 1, 0, 0, 0, 0, 0, 0];
+
+    /// Dial through a SOCKS5 proxy, with a login. It gives these answers, each
+    /// after a whole message from us, a byte at a time if `slowly`, and then
+    /// hangs up. Returns the outcome and all it was told.
+    async fn dial_socks5_with_login(
+        answers: &[&[u8]],
+        slowly: bool,
+    ) -> (Result<(), String>, Vec<u8>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut upstream = spec(Scheme::Socks5h, listener.local_addr().unwrap());
+        upstream.username = Some("user".into());
+        upstream.password = Some("secret".into());
+        let messages = match answers[0] {
+            [5, 0] => vec![GREETING, REQUEST],
+            _ => vec![GREETING, LOGIN, REQUEST],
+        };
+        let server = async {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            stream.set_nodelay(true).unwrap();
+            let mut told = Vec::new();
+            for (message, answer) in messages.iter().zip(answers) {
+                let start = told.len();
+                told.resize(start + message.len(), 0);
+                stream.read_exact(&mut told[start..]).await.unwrap();
+                for part in answer.chunks(if slowly { 1 } else { 64 }) {
+                    stream.write_all(part).await.unwrap();
+                    if slowly {
+                        tokio::time::sleep(Duration::from_millis(2)).await;
+                    }
+                }
+            }
+            stream.shutdown().await.unwrap();
+            stream.read_to_end(&mut told).await.unwrap();
+            told
+        };
+        let dial = async {
+            dial(&upstream, "target.example", 443, Duration::from_secs(2))
+                .await
+                .map(drop)
+                .map_err(|error| error.to_string())
+        };
+        tokio::join!(dial, server)
+    }
+
+    #[tokio::test]
+    async fn socks5_answers_may_arrive_a_byte_at_a_time() {
+        let (result, told) = dial_socks5_with_login(&[&[5, 2], &[1, 0], CONNECTED], true).await;
+        assert_eq!(result, Ok(()));
+        assert_eq!(told, [GREETING, LOGIN, REQUEST].concat());
+    }
+
+    #[tokio::test]
+    async fn the_password_is_only_for_a_proxy_that_asks() {
+        // It takes anyone, wants something we can't do, or answers nonsense.
+        let (result, told) = dial_socks5_with_login(&[&[5, 0], CONNECTED], false).await;
+        assert_eq!(result, Ok(()));
+        assert_eq!(told, [GREETING, REQUEST].concat());
+        for (answer, reason) in [
+            (
+                [5, 0xff],
+                "SOCKS5 proxy has no acceptable authentication method",
+            ),
+            (
+                [5, 1],
+                "SOCKS5 proxy selected an unsupported authentication method",
+            ),
+            ([4, 2], "invalid SOCKS5 method response"),
+        ] {
+            let (result, told) = dial_socks5_with_login(&[&answer], false).await;
+            assert_eq!(result, Err(reason.to_string()));
+            assert_eq!(told, GREETING);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_socks5_proxy_may_refuse_or_hang_up() {
+        let cases: [(&[&[u8]], &str, usize); 7] = [
+            (&[&[5, 2], &[1, 1]], "SOCKS5 authentication failed", 2),
+            (
+                &[&[5, 2], &[1, 0], &[5, 5, 0, 1]],
+                "SOCKS5 CONNECT rejected",
+                3,
+            ),
+            // Gone in the middle of each answer.
+            (&[&[]], "early eof", 1),
+            (&[&[5]], "early eof", 1),
+            (&[&[5, 2], &[1]], "early eof", 2),
+            (&[&[5, 2], &[1, 0], &[5, 0]], "early eof", 3),
+            (&[&[5, 2], &[1, 0], &[5, 0, 0, 1, 0]], "early eof", 3),
+        ];
+        for (answers, reason, messages) in cases {
+            let (result, told) = dial_socks5_with_login(answers, false).await;
+            assert_eq!(result, Err(reason.to_string()), "{answers:?}");
+            assert_eq!(told, [GREETING, LOGIN, REQUEST][..messages].concat());
+        }
     }
 
     #[tokio::test]
