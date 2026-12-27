@@ -3879,19 +3879,35 @@ async fn api_delete_upstream(
     Ok(StatusCode::NO_CONTENT)
 }
 
-async fn api_pool(
-    State(ctx): State<AdminCtx>,
-    headers: HeaderMap,
-) -> Result<Json<serde_json::Value>, ApiError> {
+async fn api_pool(State(ctx): State<AdminCtx>, headers: HeaderMap) -> Result<Response, ApiError> {
     if !authed(&headers, &ctx.token) {
         return Err(StatusCode::UNAUTHORIZED.into());
     }
+    // With thousands of exits the answer takes tens of milliseconds to build. A thread
+    // that carries traffic can hold up everyone for that long, since it may be the one
+    // that waits for the network, so this goes elsewhere. Nothing stays locked
+    // meanwhile either: every new connection needs these to choose its exit.
+    let nodes = ctx.hub.nodes.lock().await.clone();
+    let bytes = ctx.hub.node_bytes.lock().await.clone();
+    let stats = ctx.hub.node_stats.lock().await.clone();
+    let external = ctx.hub.upstreams.lock().await.values().cloned().collect();
+    let build = move || {
+        let exits = pool_exits(&ctx.hub, &nodes, &bytes, &stats, external);
+        axum::response::IntoResponse::into_response(Json(exits))
+    };
+    tokio::task::spawn_blocking(build).await.map_err(ise)
+}
+
+fn pool_exits(
+    hub: &Hub,
+    nodes: &[Arc<NodeEntry>],
+    bytes: &HashMap<String, u64>,
+    stats: &NodeStats,
+    external: Vec<Arc<UpstreamRuntime>>,
+) -> serde_json::Value {
     let mut exits = Vec::new();
-    let nodes = ctx.hub.nodes.lock().await;
-    let bytes = ctx.hub.node_bytes.lock().await;
-    let stats = ctx.hub.node_stats.lock().await;
-    let proxy_url = proxy_address(&ctx.hub);
-    let creds = ctx.hub.store.first_user().ok().flatten();
+    let proxy_url = proxy_address(hub);
+    let creds = hub.store.first_user().ok().flatten();
     for node in nodes.iter() {
         let report = node.info.lock().unwrap().clone();
         let (ok, total, error) = stats.get(&node.id.0).cloned().unwrap_or_default();
@@ -3946,11 +3962,8 @@ async fn api_pool(
             share: node.share.load(Ordering::Relaxed),
         });
     }
-    drop(stats);
-    drop(bytes);
-    drop(nodes);
     let mut upstream_exits: Vec<(i64, PoolExit)> = Vec::new();
-    for runtime in ctx.hub.upstreams.lock().await.values() {
+    for runtime in &external {
         let stored = runtime.stored.lock().unwrap().clone();
         let report = runtime.exit.lock().unwrap().clone();
         let mut endpoint = stored.spec.clone();
@@ -4015,7 +4028,7 @@ async fn api_pool(
     }
     upstream_exits.sort_by_key(|(id, _)| *id);
     exits.extend(upstream_exits.into_iter().map(|(_, exit)| exit));
-    Ok(Json(serde_json::json!({"exits": exits})))
+    serde_json::json!({"exits": exits})
 }
 
 async fn api_test_route(
@@ -6586,6 +6599,53 @@ mod tests {
         assert!(sign_in.0.starts_with("http/1.1 401"));
         assert_eq!(sign_in.1, crate::admin_ui::SIGN_IN.as_bytes());
         assert_eq!(raw_request(address, "GET /", &[gzip], "").await, sign_in);
+    }
+
+    /// On one thread, so an answer that is built on it stops everything else.
+    #[tokio::test]
+    async fn the_hub_goes_on_while_the_dashboard_is_answered() {
+        let store = Arc::new(crate::store::Store::open(":memory:").unwrap());
+        store.add_user("u", "p").unwrap();
+        let id = add_test_upstream(&store, "slow-row", 8300);
+        let hub = test_hub(
+            store,
+            Arc::new(|_| Box::pin(async { Err("unused".into()) })),
+        );
+        hub.reload_upstreams().await.unwrap();
+        let runtime = hub.upstreams.lock().await[&id].clone();
+        let address = start_admin(hub.clone()).await;
+
+        // The answer can't get past this row until everything else was done, or for 10 s.
+        let (let_go, done) = std::sync::mpsc::channel();
+        let (held, holding) = std::sync::mpsc::channel();
+        let row = runtime.clone();
+        let holder = std::thread::spawn(move || {
+            let _row = row.last_error.lock().unwrap();
+            held.send(()).unwrap();
+            done.recv_timeout(std::time::Duration::from_secs(10))
+        });
+        holding.recv().unwrap();
+        let answer = tokio::spawn(async move {
+            admin_request(address, "GET", "/api/pool", "", true, false).await
+        });
+        // The hub, this test and the holder know the row, and then the answer does.
+        while Arc::strong_count(&runtime) < 4 && !holder.is_finished() {
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
+        drop(hub.nodes.lock().await);
+        drop(hub.upstreams.lock().await);
+        let (status, _, _) = admin_request(address, "GET", "/api/info", "", true, false).await;
+        assert_eq!(status, 200);
+        let _ = let_go.send(());
+        assert_eq!(
+            holder.join().unwrap(),
+            Ok(()),
+            "everything waited for the answer"
+        );
+
+        let (status, _, body) = answer.await.unwrap();
+        assert_eq!(status, 200);
+        assert!(body.contains("slow-row"));
     }
 
     #[tokio::test]
