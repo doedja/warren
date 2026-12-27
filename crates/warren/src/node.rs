@@ -942,7 +942,7 @@ impl Agent {
         &self,
         config: &LinkConfig,
         version: u16,
-        (opener, ctrl, _driver): (mux::Opener, mux::MuxStream, mux::DriverHandle),
+        (opener, ctrl, driver): (mux::Opener, mux::MuxStream, mux::DriverHandle),
         way: Way,
         mut shutdown_rx: watch::Receiver<bool>,
     ) -> Result<()> {
@@ -1046,6 +1046,12 @@ impl Agent {
         // yamux driver, so let them finish (up to the budget) BEFORE aborting it.
         // New ones are turned down at once, so the hub can try another device.
         if *shutdown_rx.borrow() {
+            let deadline = tokio::time::Instant::now() + DRAIN_BUDGET;
+            let finish = async {
+                drain_in_flight(&in_flight).await;
+                // The end of what they carried may still wait for a slow line.
+                let _ = tokio::time::timeout_at(deadline, driver.finish()).await;
+            };
             let turn_down = async {
                 while let Ok(msg) = read_msg::<_, HubToNode>(&mut rd).await {
                     let (HubToNode::Dial { conn_id, .. } | HubToNode::UdpOpen { conn_id, .. }) =
@@ -1059,15 +1065,15 @@ impl Agent {
                 std::future::pending::<()>().await;
             };
             tokio::select! {
-                () = drain_in_flight(&in_flight) => {}
+                () = finish => {}
                 () = turn_down => {}
             }
         }
 
         writer.abort();
         reporter.abort();
-        // _driver's DriverHandle aborts the yamux driver when it drops here (after
-        // the drain above, so in-flight splices were not cut short on shutdown).
+        // If it hasn't finished above, the DriverHandle aborts the yamux driver when
+        // it drops here.
         res
     }
 }

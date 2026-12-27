@@ -29,6 +29,8 @@ struct Out<C> {
     waiting: Vec<u8>,
     /// How much of it the connection has taken.
     taken: usize,
+    /// How much it has taken ever.
+    sent: u64,
     /// The connection had no room for all of it. Until it has, nothing is added:
     /// what waits here would only be late, and each stream should notice.
     full: bool,
@@ -48,6 +50,7 @@ impl<C: AsyncRead + AsyncWrite + Unpin> Outbox<C> {
             conn,
             waiting: Vec::new(),
             taken: 0,
+            sent: 0,
             full: false,
             busy: Instant::now(),
         })))
@@ -76,6 +79,11 @@ impl<C: AsyncRead + AsyncWrite + Unpin> Outbox<C> {
         end
     }
 
+    /// Grows as long as something gets through.
+    pub fn sent(&self) -> u64 {
+        self.out().sent
+    }
+
     /// Only one task ever has it, so this doesn't wait.
     fn out(&self) -> MutexGuard<'_, Out<C>> {
         self.0.lock().unwrap()
@@ -89,7 +97,7 @@ impl<C: AsyncRead + AsyncWrite + Unpin> Out<C> {
             let rest = &self.waiting[self.taken..];
             match ready!(Pin::new(&mut self.conn).poll_write(cx, rest))? {
                 0 => return Poll::Ready(Err(io::ErrorKind::WriteZero.into())),
-                n => self.taken += n,
+                n => (self.taken, self.sent) = (self.taken + n, self.sent + n as u64),
             }
         }
         // TLS may have taken it without passing it all on.

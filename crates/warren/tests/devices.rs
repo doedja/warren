@@ -3,10 +3,11 @@
 
 mod common;
 
+use std::net::SocketAddr;
 use std::time::Duration;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpStream, UdpSocket};
+use tokio::net::{TcpListener, TcpSocket, TcpStream, UdpSocket};
 use tokio::sync::watch;
 
 use common::{echo, hub, refused, round_trip, Quiet};
@@ -249,4 +250,82 @@ async fn the_shared_proxy_reaches_devices_by_name() {
     round_trip(&mut stream).await;
     let (_, head) = connect("nas.warren").await;
     assert!(head.contains(" 502 "), "{head}");
+}
+
+/// Passes on to `to` what comes in, at most 400 KB a second on the way there.
+async fn slow_line(to: SocketAddr) -> SocketAddr {
+    let line = TcpSocket::new_v4().unwrap();
+    line.set_recv_buffer_size(8 * 1024).unwrap();
+    line.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let line = line.listen(1).unwrap();
+    let address = line.local_addr().unwrap();
+    tokio::spawn(async move {
+        let near = line.accept().await.unwrap().0;
+        let far = TcpStream::connect(to).await.unwrap();
+        let ((mut from, mut back), (mut answers, mut there)) =
+            (near.into_split(), far.into_split());
+        tokio::spawn(async move { tokio::io::copy(&mut answers, &mut back).await });
+        let mut some = [0; 8 * 1024];
+        while let Ok(n @ 1..) = from.read(&mut some).await {
+            there.write_all(&some[..n]).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    });
+    address
+}
+
+/// Downloads that begin together, through a device that stops as soon as the first
+/// of them has begun. The program may have finished sending before.
+async fn downloads_while_a_device_stops(count: usize, size: usize, finished: bool) {
+    let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = server.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        while let Ok((mut program, _)) = server.accept().await {
+            tokio::spawn(async move {
+                program.read_u8().await.unwrap();
+                program.write_all(&vec![7; size]).await.unwrap();
+                // Kept open, for the next request.
+                let _ = program.read_u8().await;
+            });
+        }
+    });
+    let hub = hub().await;
+    let laptop = hub.device("laptop").await;
+    let mut config = hub.config("home");
+    config.hub = slow_line(hub.node_addr).await.to_string();
+    let home = hub.device_with(config).await;
+
+    let mut downloads = Vec::new();
+    for _ in 0..count {
+        let exit = Exit::Device("home".into());
+        let mut download = laptop.link.tcp("127.0.0.1", port, exit).await.unwrap();
+        download.write_u8(1).await.unwrap();
+        if finished {
+            download.shutdown().await.unwrap();
+        }
+        downloads.push(download.take(size as u64));
+    }
+    let mut heard = vec![Vec::new(); count];
+    heard[0].push(downloads[0].read_u8().await.unwrap());
+    home.stop.send_replace(true);
+    let all = downloads.iter_mut().zip(&mut heard);
+    let all = all.map(|(download, heard)| download.read_to_end(heard));
+    let all = futures::future::join_all(all);
+    let all = tokio::time::timeout(Duration::from_secs(30), all).await;
+    all.expect("neither the rest nor an end");
+    let heard: Vec<_> = heard.iter().map(Vec::len).collect();
+    assert_eq!(heard, vec![size; count], "some of it is missing");
+}
+
+/// The server has sent everything and the program has finished too, so nobody but
+/// the device knows that the end is still on its way.
+#[tokio::test]
+async fn a_device_that_stops_sends_the_end_of_a_download() {
+    downloads_while_a_device_stops(1, 300_000, true).await;
+}
+
+/// All of them wait in the device for longer than an unused connection is kept.
+#[tokio::test]
+async fn a_device_that_stops_sends_the_end_of_many_downloads() {
+    downloads_while_a_device_stops(20, 150_000, false).await;
 }
