@@ -387,10 +387,12 @@ mod tests {
             let waiting = names.known.values().map(|name| size(&name.waiting));
             assert_eq!(names.waiting, waiting.sum::<usize>());
         }
-        // Once they are gone, there is room again.
-        while names.waiting > 0 {
+        // Once they are gone, there is room again. Names whose datagrams didn't fit are
+        // being looked up too, with nothing waiting for the answer.
+        while !names.lookups.is_empty() {
             names.found().await;
         }
+        assert_eq!(names.waiting, 0);
         names.send(large("a.example".into()));
         assert_eq!(names.found().await.len(), 1);
         assert_eq!(names.waiting, 0);
