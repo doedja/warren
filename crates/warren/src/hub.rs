@@ -12,8 +12,10 @@
 
 mod gzip;
 mod mesh;
+mod pool;
 mod session;
 
+use std::borrow::Borrow;
 use std::collections::{hash_map::Entry, HashMap};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, AtomicUsize, Ordering};
@@ -42,6 +44,7 @@ use warren_proto::{
     CLIENT_MIN_VERSION, DEVICE_DOMAIN, SELF_HOST,
 };
 
+use self::pool::Live;
 use crate::conn::Conn;
 use crate::identity;
 use crate::mux::{self, MuxStream};
@@ -404,7 +407,8 @@ struct Hub {
     /// by client IP. The relay is reachable at the proxy address on UDP.
     udp_relay: Option<Arc<UdpSocket>>,
     udp_assoc: Mutex<HashMap<IpAddr, UdpAssoc>>,
-    nodes: Mutex<Vec<NodeEntry>>,
+    /// Shared, so that choosing among many doesn't keep others from connecting.
+    nodes: Mutex<Arc<Vec<Arc<NodeEntry>>>>,
     /// Runtime metadata for imported exits; refreshes preserve counters by id.
     upstreams: Mutex<HashMap<i64, Arc<UpstreamRuntime>>>,
     probe: ProbeFn,
@@ -524,7 +528,7 @@ impl UpstreamRuntime {
 }
 
 /// A typed identity shared by devices and external proxies.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 enum ExitId {
     Node(NodeId),
     Upstream(i64),
@@ -1013,145 +1017,6 @@ impl Hub {
         }
         n
     }
-    /// Snapshot every routable exit. Upstreams are admitted to the ordinary pool
-    /// only after a successful probe; devices keep their historical online pool.
-    async fn snapshot(&self) -> Vec<ExitSnap> {
-        let mut exits: Vec<_> = self
-            .nodes
-            .lock()
-            .await
-            .iter()
-            .filter(|n| n.share.load(Ordering::Relaxed))
-            .map(NodeEntry::snap)
-            .collect();
-        for runtime in self.upstreams.lock().await.values() {
-            let stored = runtime.stored.lock().unwrap().clone();
-            let status = upstream_routing_status(runtime);
-            if stored.enabled && matches!(status.as_str(), "healthy" | "degraded") {
-                exits.push(upstream_snap(runtime, stored, None));
-            }
-        }
-        exits
-    }
-
-    /// Resolve an explicit name, allowing an enabled upstream even before it has
-    /// passed its first probe. Disabled exits are never routable.
-    async fn snapshot_named(&self, name: &str) -> Vec<ExitSnap> {
-        let mut exits: Vec<_> = self
-            .nodes
-            .lock()
-            .await
-            .iter()
-            .filter(|node| node.name.eq_ignore_ascii_case(name))
-            .filter(|node| node.share.load(Ordering::Relaxed))
-            .map(NodeEntry::snap)
-            .collect();
-        for runtime in self.upstreams.lock().await.values() {
-            let stored = runtime.stored.lock().unwrap().clone();
-            if stored.enabled && stored.name.eq_ignore_ascii_case(name) {
-                exits.push(upstream_snap(runtime, stored, None));
-            }
-        }
-        exits
-    }
-
-    /// Apply a country selector to the healthy pool.
-    async fn snapshot_region(&self, country: &str) -> Vec<ExitSnap> {
-        self.snapshot()
-            .await
-            .into_iter()
-            .filter(|exit| {
-                exit.country
-                    .as_deref()
-                    .is_some_and(|value| value.eq_ignore_ascii_case(country))
-            })
-            .collect()
-    }
-
-    /// Apply a group selector to the healthy pool.
-    async fn snapshot_group(&self, group: &str) -> Vec<ExitSnap> {
-        let mut exits: Vec<_> = self
-            .nodes
-            .lock()
-            .await
-            .iter()
-            .filter(|node| {
-                node.share.load(Ordering::Relaxed)
-                    && node
-                        .group
-                        .as_deref()
-                        .is_some_and(|value| value.eq_ignore_ascii_case(group))
-            })
-            .map(NodeEntry::snap)
-            .collect();
-        for runtime in self.upstreams.lock().await.values() {
-            let stored = runtime.stored.lock().unwrap().clone();
-            let status = upstream_routing_status(runtime);
-            if stored.enabled
-                && matches!(status.as_str(), "healthy" | "degraded")
-                && stored
-                    .group
-                    .as_deref()
-                    .is_some_and(|value| value.eq_ignore_ascii_case(group))
-            {
-                exits.push(upstream_snap(runtime, stored, None));
-            }
-        }
-        exits
-    }
-
-    /// Resolve eligible exits for a client route.
-    ///
-    /// Source-of-truth open-relay guard: external proxies are never returned
-    /// when proxy authentication is off (no proxy users in the store, or a
-    /// store read error), including explicit `+name` pins.
-    async fn route_exits(&self, route: Route) -> (Vec<ExitSnap>, Option<String>) {
-        let allow_upstreams = self.store.auth_required().unwrap_or(false);
-        self.route_exits_with_policy(route, allow_upstreams).await
-    }
-
-    async fn route_exits_with_policy(
-        &self,
-        route: Route,
-        allow_upstreams: bool,
-    ) -> (Vec<ExitSnap>, Option<String>) {
-        let filter = |mut exits: Vec<ExitSnap>| {
-            if !allow_upstreams {
-                exits.retain(|exit| !matches!(exit.id, ExitId::Upstream(_)));
-            }
-            exits
-        };
-        match route {
-            Route::Device(name) => (filter(self.snapshot_named(&name).await), None),
-            Route::Region(country) => (filter(self.snapshot_region(&country).await), None),
-            Route::Group(group) => (filter(self.snapshot_group(&group).await), None),
-            Route::Session(key) => {
-                let pool = filter(self.snapshot().await);
-                let sticky = self.session_node(&key).await;
-                let exits = match sticky {
-                    Some(name)
-                        if pool
-                            .iter()
-                            .any(|exit| exit.name.eq_ignore_ascii_case(&name)) =>
-                    {
-                        pool.into_iter()
-                            .filter(|exit| exit.name.eq_ignore_ascii_case(&name))
-                            .collect()
-                    }
-                    _ => pool,
-                };
-                (exits, Some(key))
-            }
-            Route::Pool => (filter(self.snapshot().await), None),
-            Route::ExitType(external) => (
-                filter(self.snapshot().await)
-                    .into_iter()
-                    .filter(|exit| matches!(exit.id, ExitId::Upstream(_)) == external)
-                    .collect(),
-                None,
-            ),
-        }
-    }
 
     fn rank_exits(&self, exits: &mut [ExitSnap], host: &str) {
         if !exits.is_empty() {
@@ -1235,27 +1100,35 @@ impl Hub {
         Err(outcome.to_string())
     }
 
-    /// Dial `host:port` through the best of `exits`, failing over to the next
-    /// until one connects or the budget runs out. The error is the last exit's
-    /// reason.
+    /// Dial `host:port` through the best exit, failing over to the next until one
+    /// connects or the budget runs out. The error is the last exit's reason.
     async fn connect_via(
         &self,
-        mut exits: Vec<ExitSnap>,
+        from: pool::Through,
         host: &str,
         port: u16,
         whom: For,
     ) -> Result<Connected, String> {
-        self.rank_exits(&mut exits, host);
+        const BUSY: &str = "every exit is busy";
+        let mut last = match &from {
+            pool::Through::Best(wanted) => wanted.nobody.clone(),
+            pool::Through::This(_) => BUSY.to_string(),
+        };
+        let mut exits = pool::Candidates::new(self, from, host);
         let deadline = tokio::time::Instant::now() + ROUTE_DIAL_BUDGET;
-        let mut last = "every exit is busy".to_string();
-        for exit in exits {
+        let mut dialed = false;
+        while let Some(exit) = exits.next().await {
             let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
             if remaining.is_zero() {
                 break;
             }
             let Some(slot) = exit.slot(whom) else {
+                if !dialed {
+                    last = BUSY.to_string();
+                }
                 continue;
             };
+            dialed = true;
             match self
                 .dial_exit(&exit, host, port, remaining.min(Duration::from_secs(15)))
                 .await
@@ -1290,32 +1163,14 @@ impl Hub {
         Err(last)
     }
 
-    /// Open a UDP relay stream on the best of `exits` that can carry UDP. UDP has
-    /// no per-datagram failover; one device carries the whole association.
+    /// Open a UDP relay stream on the best exit that can carry UDP. UDP has no
+    /// per-datagram failover; one device carries the whole association.
     async fn open_udp(
         &self,
-        exits: &[ExitSnap],
+        from: pool::Through,
         whom: For,
     ) -> Result<Connected<MuxStream>, String> {
-        let udp: Vec<&ExitSnap> = exits.iter().filter(|e| mesh::carries_udp(e)).collect();
-        // Match TCP health semantics: failures older than the health window stop
-        // counting (effective_fails), so a recovered node is not wrongly excluded.
-        let now = unix_now();
-        let load = |e: &&&ExitSnap| e.load.total();
-        let healthy = |e: &&&ExitSnap| {
-            effective_fails(
-                e.fails.load(Ordering::Relaxed),
-                e.last_fail.load(Ordering::Relaxed),
-                now,
-            ) < UNHEALTHY_AT
-        };
-        let exit = udp
-            .iter()
-            .filter(healthy)
-            .min_by_key(load)
-            .or_else(|| udp.iter().min_by_key(load))
-            .ok_or("this exit cannot carry UDP")?;
-        let exit: ExitSnap = (*exit).clone();
+        let exit = self.udp_exit(from).await?;
         let ExitDialer::Node { tx, .. } = &exit.dialer else {
             return Err("this exit cannot carry UDP".into());
         };
@@ -1393,7 +1248,7 @@ impl Hub {
     }
     async fn add_node(&self, e: NodeEntry) {
         let mut nodes = self.nodes.lock().await;
-        displace_and_push(&mut nodes, e);
+        displace_and_push(Arc::make_mut(&mut nodes), Arc::new(e));
     }
     async fn remove_node(&self, id: &NodeId, conn_seq: u64) {
         // Only purge the per-id byte/stat counters once the node is fully gone.
@@ -1401,7 +1256,7 @@ impl Hub {
         // reconnected connection's counters (they share the id).
         let id_still_present = {
             let mut nodes = self.nodes.lock().await;
-            remove_conn(&mut nodes, id, conn_seq)
+            remove_conn(Arc::make_mut(&mut nodes), id, conn_seq)
         };
         if !id_still_present {
             self.node_bytes.lock().await.remove(&id.0);
@@ -2043,7 +1898,7 @@ pub async fn run_with_listeners(
         proxy_bind_addr,
         udp_relay: udp_relay.map(Arc::new),
         udp_assoc: Mutex::new(HashMap::new()),
-        nodes: Mutex::new(Vec::new()),
+        nodes: Mutex::default(),
         upstreams: Mutex::new(HashMap::new()),
         probe: probe.unwrap_or_else(|| {
             let target = probe_target.clone();
@@ -2900,17 +2755,17 @@ async fn handle_client(mut client: TcpStream, hub: Arc<Hub>) -> Result<()> {
     // `NAME.warren` reaches that device itself, whatever the username says. Like
     // external proxies, only for clients that logged in.
     let device = peers::device_ref(&host).filter(|_| allow_upstreams);
-    let (exits, session_key, host) = match device {
+    let (from, session_key, host) = match device {
         Some(device) => match mesh::find_device(&hub, &device).await {
-            Ok(device) => (vec![device], None, SELF_HOST.to_string()),
-            Err(_) => (Vec::new(), None, host),
+            Ok(device) => (pool::Through::This(device), None, SELF_HOST.to_string()),
+            Err(_) => return Ok(reject(&mut client, &mode).await?),
         },
         None => {
-            let (exits, key) = hub.route_exits_with_policy(route, allow_upstreams).await;
-            (exits, key, host)
+            let (wanted, key) = hub.wanted(route, allow_upstreams).await;
+            (pool::Through::Best(wanted), key, host)
         }
     };
-    let Ok(mut connected) = hub.connect_via(exits, &host, port, For::Client).await else {
+    let Ok(mut connected) = hub.connect_via(from, &host, port, For::Client).await else {
         reject(&mut client, &mode).await?;
         return Ok(());
     };
@@ -2970,52 +2825,17 @@ async fn handle_udp_associate(
     // Sticky sessions over UDP pin to the device that served the session, same as
     // TCP, falling back to the full pool if that device is gone. Without this,
     // `user-session-KEY` would silently spread datagrams across the pool.
-    let session_key = if let Route::Session(k) = &route {
-        Some(k.clone())
-    } else {
-        None
-    };
-    let exits = match &route {
-        Route::Device(name) => hub.snapshot_named(name).await,
-        Route::Region(country) => hub.snapshot_region(country).await,
-        Route::Group(group) => hub.snapshot_group(group).await,
-        Route::Session(key) => {
-            let pool = hub.snapshot().await;
-            match hub.session_node(key).await {
-                Some(name)
-                    if pool
-                        .iter()
-                        .any(|exit| exit.name.eq_ignore_ascii_case(&name)) =>
-                {
-                    pool.into_iter()
-                        .filter(|exit| exit.name.eq_ignore_ascii_case(&name))
-                        .collect()
-                }
-                _ => pool,
-            }
+    let (mut wanted, session_key) = hub.wanted(route, true).await;
+    if session_key.is_some() {
+        let external = |exits: Vec<Live>| exits.iter().any(|e| matches!(e, Live::External(_)));
+        if hub.live(&wanted, external).await {
+            socks5::write_reply(&mut client, socks5::REP_CMD_NOT_SUPPORTED).await?;
+            return Ok(());
         }
-        Route::Pool => hub.snapshot().await,
-        Route::ExitType(false) => hub
-            .snapshot()
-            .await
-            .into_iter()
-            .filter(|exit| matches!(exit.id, ExitId::Node(_)))
-            .collect(),
-        Route::ExitType(true) => Vec::new(),
-    };
-    if matches!(route, Route::Session(_))
-        && exits
-            .iter()
-            .any(|exit| matches!(exit.id, ExitId::Upstream(_)))
-    {
-        socks5::write_reply(&mut client, socks5::REP_CMD_NOT_SUPPORTED).await?;
-        return Ok(());
     }
-    let exits: Vec<_> = exits
-        .into_iter()
-        .filter(|exit| matches!(exit.id, ExitId::Node(_)))
-        .collect();
-    let opened = match hub.open_udp(&exits, For::Client).await {
+    wanted.external = false;
+    let from = pool::Through::Best(wanted);
+    let opened = match hub.open_udp(from, For::Client).await {
         Ok(opened) => opened,
         Err(reason) => {
             tracing::debug!(%reason, "udp associate failed");
@@ -4874,8 +4694,8 @@ async fn api_delete_node_key(
 /// A node holds exactly one live link; when it reconnects (same id, fresh
 /// conn_seq) the new connection supersedes the old, so a half-open duplicate
 /// never lingers in the routable set waiting to be reaped alongside the live one.
-fn displace_and_push(nodes: &mut Vec<NodeEntry>, e: NodeEntry) {
-    nodes.retain(|n| n.id != e.id);
+fn displace_and_push<N: Borrow<NodeEntry>>(nodes: &mut Vec<N>, e: N) {
+    nodes.retain(|n| n.borrow().id != e.borrow().id);
     nodes.push(e);
 }
 
@@ -4883,9 +4703,9 @@ fn displace_and_push(nodes: &mut Vec<NodeEntry>, e: NodeEntry) {
 /// entry for the same id is still present, so the caller keeps that node's per-id
 /// counters. Matching on conn_seq (not id alone) is what stops a stale connection
 /// reap from evicting a live reconnected connection that shares the id.
-fn remove_conn(nodes: &mut Vec<NodeEntry>, id: &NodeId, conn_seq: u64) -> bool {
-    nodes.retain(|n| !(n.id == *id && n.conn_seq == conn_seq));
-    nodes.iter().any(|n| n.id == *id)
+fn remove_conn<N: Borrow<NodeEntry>>(nodes: &mut Vec<N>, id: &NodeId, conn_seq: u64) -> bool {
+    nodes.retain(|n| !(n.borrow().id == *id && n.borrow().conn_seq == conn_seq));
+    nodes.iter().any(|n| n.borrow().id == *id)
 }
 
 #[cfg(test)]
@@ -4915,7 +4735,7 @@ mod tests {
         address
     }
 
-    fn test_hub(store: Arc<crate::store::Store>, probe: ProbeFn) -> Arc<Hub> {
+    pub(super) fn test_hub(store: Arc<crate::store::Store>, probe: ProbeFn) -> Arc<Hub> {
         Arc::new(Hub {
             store,
             tls: None,
@@ -4928,7 +4748,7 @@ mod tests {
             proxy_bind_addr: "127.0.0.1:18080".parse().unwrap(),
             udp_relay: None,
             udp_assoc: tokio::sync::Mutex::new(HashMap::new()),
-            nodes: tokio::sync::Mutex::new(Vec::new()),
+            nodes: tokio::sync::Mutex::default(),
             upstreams: tokio::sync::Mutex::new(HashMap::new()),
             probe,
             probe_target: super::ProbeTarget::parse(super::DEFAULT_PROBE_URL).unwrap(),
@@ -5546,7 +5366,7 @@ mod tests {
         assert_eq!(runtime.bytes.load(Ordering::Relaxed), 0);
     }
 
-    fn add_test_upstream(store: &crate::store::Store, name: &str, port: u16) -> i64 {
+    pub(super) fn add_test_upstream(store: &crate::store::Store, name: &str, port: u16) -> i64 {
         let spec = crate::upstream::parse_line(
             &format!("127.0.0.1:{port}"),
             crate::upstream::Scheme::Http,
@@ -7143,7 +6963,7 @@ mod tests {
         );
     }
 
-    fn entry(id: &str, conn_seq: u64) -> NodeEntry {
+    pub(super) fn entry(id: &str, conn_seq: u64) -> NodeEntry {
         let (tx, _rx) = mpsc::unbounded_channel();
         NodeEntry {
             id: NodeId(id.to_string()),

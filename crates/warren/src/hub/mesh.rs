@@ -14,9 +14,9 @@ use tokio::io::{copy_bidirectional, AsyncReadExt};
 use tokio::time::{timeout, Duration};
 use warren_proto::{ClientReply, ClientReq, Exit, NodeId, SELF_HOST};
 
+use super::pool::{Through, Wanted, Which};
 use super::{
-    upstream_routing_status, ExitDialer, ExitId, ExitSnap, For, Hub, NodeEntry, Route,
-    UDP_MIN_VERSION,
+    upstream_routing_status, ExitDialer, ExitId, ExitSnap, For, Hub, NodeEntry, UDP_MIN_VERSION,
 };
 use crate::mux::MuxStream;
 use crate::peers::{self, addr_ip, device_ref, DeviceRef, Me, Network, Peer};
@@ -88,16 +88,14 @@ async fn tcp(
         // Named by the address itself, whatever exit is selected.
         (_, Some(device)) => find_device(hub, &device)
             .await
-            .map(|d| (vec![d], SELF_HOST)),
+            .map(|d| (Through::This(d), SELF_HOST)),
         (Exit::Device(name), None) => find_device(hub, &named(name))
             .await
-            .map(|d| (vec![d], SELF_HOST)),
-        _ => exits(hub, &exit, caller)
-            .await
-            .map(|exits| (exits, host.as_str())),
+            .map(|d| (Through::This(d), SELF_HOST)),
+        _ => exits(&exit, caller).map(|exits| (Through::Best(exits), host.as_str())),
     };
     let connected = match target {
-        Ok((exits, host)) => hub.connect_via(exits, host, port, For::Device).await,
+        Ok((from, host)) => hub.connect_via(from, host, port, For::Device).await,
         Err(reason) => Err(reason),
     };
     let mut connected = match connected {
@@ -113,11 +111,11 @@ async fn tcp(
 
 async fn udp(exit: Exit, mut stream: MuxStream, caller: &Caller, hub: &Arc<Hub>) -> Result<()> {
     let candidates = match &exit {
-        Exit::Device(name) => find_device(hub, &named(name)).await.map(|d| vec![d]),
-        _ => exits(hub, &exit, caller).await,
+        Exit::Device(name) => find_device(hub, &named(name)).await.map(Through::This),
+        _ => exits(&exit, caller).map(Through::Best),
     };
     let opened = match candidates {
-        Ok(exits) => hub.open_udp(&exits, For::Device).await,
+        Ok(from) => hub.open_udp(from, For::Device).await,
         Err(reason) => Err(reason),
     };
     match opened {
@@ -133,28 +131,27 @@ async fn udp(exit: Exit, mut stream: MuxStream, caller: &Caller, hub: &Arc<Hub>)
     }
 }
 
-/// The exits a request may use, never the device that asked.
-async fn exits(hub: &Hub, exit: &Exit, caller: &Caller) -> Result<Vec<ExitSnap>, String> {
-    let (route, none) = match exit {
-        Exit::Any => (Route::Pool, "no other device is online".to_string()),
-        Exit::Name(name) => (Route::Device(name.clone()), format!("{name} is offline")),
+/// The exits a request may use, never the device that asked. Devices are
+/// authenticated by their key, so external proxies are allowed.
+fn exits(exit: &Exit, caller: &Caller) -> Result<Wanted, String> {
+    let (which, nobody) = match exit {
+        Exit::Any => (Which::Any, "no other device is online".to_string()),
+        Exit::Name(name) => (Which::Named(name.clone()), format!("{name} is offline")),
         Exit::Region(c) => (
-            Route::Region(c.clone()),
+            Which::Region(c.clone()),
             format!("no device in {c} is online"),
         ),
         Exit::Group(g) => (
-            Route::Group(g.clone()),
+            Which::Group(g.clone()),
             format!("no device in group {g} is online"),
         ),
         Exit::Device(name) => return Err(format!("{name} is a device, not an exit")),
     };
-    // Devices are authenticated by their key, so external proxies are allowed.
-    let (mut exits, _) = hub.route_exits_with_policy(route, true).await;
-    exits.retain(|e| e.id != ExitId::Node(caller.id.clone()));
-    if exits.is_empty() {
-        return Err(none);
-    }
-    Ok(exits)
+    Ok(Wanted {
+        not: Some(caller.id.clone()),
+        nobody,
+        ..Wanted::all(which)
+    })
 }
 
 impl NodeEntry {
