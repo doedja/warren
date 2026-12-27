@@ -207,11 +207,7 @@ impl World {
             while let Some(stream) = streams.recv().await {
                 let hub = hub.clone();
                 tokio::spawn(async move {
-                    let caller = Caller {
-                        pubkey: key(itself),
-                        id: NodeId(key(itself)),
-                        name: key(itself),
-                    };
+                    let caller = Caller::new(key(itself), NodeId(key(itself)), key(itself));
                     let _ = handle_data_stream(stream, &caller, hub).await;
                 });
             }

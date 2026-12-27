@@ -2198,11 +2198,11 @@ async fn handle_node_conn(stream: TcpStream, peer_ip: IpAddr, hub: Arc<Hub>) -> 
     });
     // Newer devices say so themselves in a moment (`Prefs`).
     let share = Arc::new(AtomicBool::new(hello.protocol_version < CLIENT_MIN_VERSION));
-    let caller = Arc::new(mesh::Caller {
-        pubkey: pubkey.clone(),
-        id: node_id.clone(),
-        name: hello.node_name.clone(),
-    });
+    let caller = Arc::new(mesh::Caller::new(
+        pubkey.clone(),
+        node_id.clone(),
+        hello.node_name.clone(),
+    ));
     // Unique per-connection sequence so a reconnect (same id) and the dead-peer
     // reap of its stale predecessor cannot evict each other.
     let conn_seq = hub.next_conn_id();
@@ -6690,6 +6690,76 @@ mod tests {
         hub.dial_failed(&other, conn_id, "meddling".into()).await;
         hub.dial_failed(&asked, conn_id, "no route".into()).await;
         assert_eq!(asking.await.unwrap().as_deref(), Some("no route"));
+    }
+
+    /// A device can wait for many answers, but not for so many that its exit has
+    /// no room left for others. One more is refused, and never waits.
+    #[tokio::test]
+    async fn a_device_may_wait_for_many_answers_but_not_for_any_number() {
+        use crate::{conn::Conn, mux, wire};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use warren_proto::{ClientReply, ClientReq, Exit, HubToNode, NodeId};
+        let store = Arc::new(crate::store::Store::open(":memory:").unwrap());
+        assert!(store.approve_node_if_name_free("pk", "me", true).unwrap());
+        let hub = test_hub(
+            store,
+            Arc::new(|_| Box::pin(async { Err("unused".into()) })),
+        );
+        let (exit, mut dials) = mpsc::unbounded_channel();
+        let mut node = entry("exit", 1);
+        node.tx = exit.clone();
+        node.protocol_version = super::CLIENT_MIN_VERSION;
+        hub.add_node(node).await;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let near = tokio::net::TcpStream::connect(listener.local_addr().unwrap());
+        let (near, far) = tokio::join!(near, listener.accept());
+        let (near, far) = (near.unwrap(), far.unwrap().0);
+        near.set_nodelay(true).unwrap();
+        far.set_nodelay(true).unwrap();
+        let (opener, _near) = mux::client(Conn::Plain(near));
+        let (mut streams, _far) = mux::server(Conn::Plain(far));
+        let me = super::mesh::Caller::new("pk".into(), NodeId("me".into()), "me".into());
+        let me = Arc::new(me);
+        // Ask for a connection, as the device does.
+        let mut ask = async || {
+            let mut near = mux::open(&opener).await.unwrap();
+            near.write_all(b"?").await.unwrap();
+            let mut far = streams.recv().await.unwrap();
+            far.read_u8().await.unwrap();
+            let request = ClientReq::Tcp {
+                host: "198.51.100.1".into(),
+                port: 80,
+                exit: Exit::Any,
+            };
+            let (hub, me) = (hub.clone(), me.clone());
+            tokio::spawn(async move { super::mesh::serve(request, far, &me, &hub).await });
+            near
+        };
+        let mut waiting = Vec::new();
+        let mut conn = 0;
+        for _ in 0..super::mesh::MAX_DIALS {
+            waiting.push(ask().await);
+            let Some(HubToNode::Dial { conn_id, .. }) = dials.recv().await else {
+                panic!("not tried");
+            };
+            conn = conn_id;
+        }
+        let soon = std::time::Duration::from_secs(5);
+        let mut more = ask().await;
+        let answer = wire::read_msg::<_, ClientReply>(&mut more);
+        let answer = tokio::time::timeout(soon, answer).await.unwrap().unwrap();
+        assert!(matches!(answer, ClientReply::Err { .. }), "{answer:?}");
+        assert!(dials.try_recv().is_err(), "the exit was asked all the same");
+
+        // With one answer less to wait for, there is room again.
+        hub.dial_failed(&exit, conn, "no route".into()).await;
+        let mut last = waiting.pop().unwrap();
+        let answer = wire::read_msg::<_, ClientReply>(&mut last).await.unwrap();
+        assert!(matches!(answer, ClientReply::Err { .. }), "{answer:?}");
+        waiting.push(ask().await);
+        let dial = tokio::time::timeout(soon, dials.recv()).await.unwrap();
+        assert!(matches!(dial, Some(HubToNode::Dial { .. })));
     }
 
     #[test]

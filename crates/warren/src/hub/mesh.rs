@@ -13,6 +13,7 @@ use std::sync::Arc;
 use anyhow::Result;
 use serde::ser::{Serialize, SerializeMap, Serializer};
 use tokio::io::{copy_bidirectional, AsyncReadExt};
+use tokio::sync::Semaphore;
 use tokio::time::{timeout, Duration};
 use warren_proto::{ClientReply, ClientReq, Exit, NodeId, SELF_HOST};
 
@@ -32,11 +33,30 @@ const REPLY_TIMEOUT: Duration = Duration::from_secs(15);
 /// take a few bytes.
 const MAX_LIST: usize = MAX_FRAME - 64;
 
+/// Connections one device may be waiting for at once. A program that tries many
+/// addresses where nobody answers, such as a port scanner, must leave its exit
+/// room for others: that one tries each for 10 s, and most systems let it open
+/// 1,024 files. One over the limit is refused: if it waited, all those after it
+/// would too.
+pub(super) const MAX_DIALS: usize = 768;
+
 /// The device a stream came from.
 pub(super) struct Caller {
     pub pubkey: String,
     pub id: NodeId,
     pub name: String,
+    dials: Semaphore,
+}
+
+impl Caller {
+    pub fn new(pubkey: String, id: NodeId, name: String) -> Self {
+        Caller {
+            pubkey,
+            id,
+            name,
+            dials: Semaphore::new(MAX_DIALS),
+        }
+    }
 }
 
 pub(super) async fn serve(
@@ -100,7 +120,10 @@ async fn tcp(
         _ => exits(&exit, caller).map(|exits| (Through::Best(exits), host.as_str())),
     };
     let connected = match target {
-        Ok((from, host)) => hub.connect_via(from, host, port, For::Device).await,
+        Ok((from, host)) => match caller.dials.try_acquire() {
+            Ok(_dial) => hub.connect_via(from, host, port, For::Device).await,
+            Err(_) => Err("this device is waiting for too many connections already".into()),
+        },
         Err(reason) => Err(reason),
     };
     let mut connected = match connected {

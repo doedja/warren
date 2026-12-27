@@ -11,6 +11,7 @@
 //! owns the `Connection`: the hub forwards inbound streams over a channel, the
 //! node serves outbound-open requests over a channel.
 
+use std::pin::Pin;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 use std::task::Poll;
@@ -18,6 +19,7 @@ use std::time::Duration;
 
 use anyhow::{anyhow, Result};
 use futures::future::poll_fn;
+use futures::AsyncWrite as _;
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::compat::{Compat, FuturesAsyncReadCompatExt, TokioAsyncReadCompatExt};
 use yamux::{Config, Connection, Mode};
@@ -111,13 +113,21 @@ pub async fn open(opener: &Opener) -> Result<MuxStream> {
 /// driver that forwards each inbound stream over the returned channel. The
 /// driver MUST keep running for the connection to make progress; the returned
 /// [`DriverHandle`] aborts it when dropped.
+///
+/// Every stream is acknowledged at once. yamux does so only with the first bytes
+/// that go back, and stops opening streams while 256 wait for that. A dial that
+/// gets no answer, or a client that hasn't spoken yet, can take long, and 256 of
+/// those would hold up everything else on the device.
 pub fn server(conn: Conn) -> (mpsc::Receiver<MuxStream>, DriverHandle) {
     let mut yconn: Connection<Compat<Conn>> =
         Connection::new(conn.compat(), config(), Mode::Server);
     let (tx, rx) = mpsc::channel::<MuxStream>(STREAM_CHANNEL_CAP);
     let handle = tokio::spawn(async move {
         // Ends on Some(Err)/None (connection closed) or when the receiver drops.
-        while let Some(Ok(s)) = poll_fn(|cx| yconn.poll_next_inbound(cx)).await {
+        while let Some(Ok(mut s)) = poll_fn(|cx| yconn.poll_next_inbound(cx)).await {
+            // Writing nothing sends the acknowledgement alone, and a new stream
+            // always has room for it. An error is for whoever uses the stream.
+            let _ = poll_fn(|cx| Pin::new(&mut s).poll_write(cx, &[])).await;
             if tx.send(s.compat()).await.is_err() {
                 break;
             }
@@ -188,7 +198,6 @@ pub fn client(conn: Conn) -> (Opener, DriverHandle) {
 
 #[cfg(test)]
 mod tests {
-    use std::pin::Pin;
     use std::sync::atomic::AtomicUsize;
     use std::task::{Context, Wake, Waker};
 
@@ -220,19 +229,30 @@ mod tests {
         }
     }
 
-    /// A stream and its other end. Tasks of this test's only thread drive the
-    /// connection beneath, so nothing moves until the test waits.
-    async fn pair() -> (MuxStream, MuxStream, impl Sized) {
+    /// Where a device opens streams, where the hub gets them, and what keeps the
+    /// connection between them going.
+    async fn link() -> (Opener, mpsc::Receiver<MuxStream>, impl Sized) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let near = TcpStream::connect(listener.local_addr().unwrap());
         let (near, far) = tokio::join!(near, listener.accept());
-        let (opener, one) = client(Conn::Plain(near.unwrap()));
-        let (mut streams, two) = server(Conn::Plain(far.unwrap().0));
+        let (near, far) = (near.unwrap(), far.unwrap().0);
+        // As on both ends of a real link.
+        near.set_nodelay(true).unwrap();
+        far.set_nodelay(true).unwrap();
+        let (opener, one) = client(Conn::Plain(near));
+        let (streams, two) = server(Conn::Plain(far));
+        (opener, streams, (one, two))
+    }
+
+    /// A stream and its other end. Tasks of this test's only thread drive the
+    /// connection beneath, so nothing moves until the test waits.
+    async fn pair() -> (MuxStream, MuxStream, impl Sized) {
+        let (opener, mut streams, link) = link().await;
         let mut near = open(&opener).await.unwrap();
         near.write_all(b"!").await.unwrap();
         let mut far = streams.recv().await.unwrap();
         assert_eq!(far.read_u8().await.unwrap(), b'!');
-        (near, far, (opener, streams, one, two))
+        (near, far, (opener, streams, link))
     }
 
     /// Let the connection work until this is so. False if that never happens.
@@ -344,5 +364,56 @@ mod tests {
         }
         let done = timeout(Duration::from_secs(20), tasks.join_all()).await;
         assert!(done.is_ok(), "it stopped halfway");
+    }
+
+    /// A request waits for its answer without holding up the ones after it.
+    #[tokio::test]
+    async fn streams_that_wait_for_an_answer_do_not_stop_the_next_one() {
+        let (opener, mut streams, _link) = link().await;
+        let mut waiting = Vec::new();
+        while waiting.len() < 1000 {
+            let near = timeout(Duration::from_secs(5), open(&opener)).await;
+            let Ok(near) = near else {
+                panic!("{} streams without an answer, and no more", waiting.len());
+            };
+            let mut near = near.unwrap();
+            near.write_all(b"?").await.unwrap();
+            let mut far = streams.recv().await.unwrap();
+            assert_eq!(far.read_u8().await.unwrap(), b'?');
+            waiting.push((near, far));
+        }
+        // None of them takes the acknowledgement for data, or for the end.
+        for (near, _) in &mut waiting {
+            let quiet = poll_fn(|cx| {
+                let read = Pin::new(&mut *near).poll_read(cx, &mut ReadBuf::new(&mut [0]));
+                Poll::Ready(read.is_pending())
+            });
+            assert!(quiet.await);
+        }
+        for (near, far) in &mut waiting {
+            far.write_all(b"!").await.unwrap();
+            assert_eq!(near.read_u8().await.unwrap(), b'!');
+        }
+    }
+
+    /// The other end may be gone before a stream is acknowledged.
+    #[tokio::test]
+    async fn streams_given_up_at_once_do_no_harm() {
+        let (opener, mut streams, _link) = link().await;
+        for n in 0..1000 {
+            let mut gone = open(&opener).await.unwrap();
+            gone.write_all(b"?").await.unwrap();
+            if n % 2 == 0 {
+                gone.shutdown().await.unwrap();
+            }
+            drop(gone);
+            let mut other = streams.recv().await.unwrap();
+            assert_eq!(other.read_u8().await.unwrap(), b'?');
+            assert_eq!(other.read(&mut [0]).await.unwrap(), 0, "its end is seen");
+        }
+        let mut near = open(&opener).await.unwrap();
+        near.write_all(b"!").await.unwrap();
+        let mut far = streams.recv().await.unwrap();
+        assert_eq!(far.read_u8().await.unwrap(), b'!');
     }
 }
