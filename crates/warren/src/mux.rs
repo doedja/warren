@@ -20,7 +20,7 @@ use std::time::Duration;
 use anyhow::{anyhow, Result};
 use futures::future::poll_fn;
 use futures::AsyncWrite as _;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, OwnedSemaphorePermit, Semaphore};
 use tokio_util::compat::{Compat, FuturesAsyncReadCompatExt, TokioAsyncReadCompatExt};
 use yamux::{Config, Connection, Mode};
 
@@ -86,6 +86,31 @@ impl InFlightGuard {
 impl Drop for InFlightGuard {
     fn drop(&mut self) {
         self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// Places for requests. The last [`KEPT_PLACES`] are for ports below 1024, where
+/// web pages, mail and names are. Programs that try hundreds of other computers
+/// at once, as peer-to-peer ones do, use higher ports and can't take those.
+pub struct Places {
+    any: Arc<Semaphore>,
+    kept: Arc<Semaphore>,
+}
+
+const KEPT_PLACES: usize = 64;
+
+impl Places {
+    pub fn new(all: usize) -> Self {
+        Places {
+            any: Arc::new(Semaphore::new(all - KEPT_PLACES)),
+            kept: Arc::new(Semaphore::new(KEPT_PLACES)),
+        }
+    }
+
+    /// A place for a request to `port`, until it is dropped.
+    pub fn take(&self, port: u16) -> Option<OwnedSemaphorePermit> {
+        let free = |places: &Arc<Semaphore>| places.clone().try_acquire_owned().ok();
+        free(&self.any).or_else(|| if port < 1024 { free(&self.kept) } else { None })
     }
 }
 
@@ -394,6 +419,23 @@ mod tests {
             far.write_all(b"!").await.unwrap();
             assert_eq!(near.read_u8().await.unwrap(), b'!');
         }
+    }
+
+    #[test]
+    fn the_last_places_are_for_well_known_ports() {
+        let places = Places::new(100);
+        let mut taken: Vec<_> = std::iter::from_fn(|| places.take(6881)).collect();
+        assert_eq!(taken.len(), 100 - KEPT_PLACES);
+        taken.extend(std::iter::from_fn(|| places.take(443)));
+        assert_eq!(taken.len(), 100);
+        // The first one had a place that is for any port.
+        drop(taken.remove(0));
+        assert!(places.take(1024).is_some());
+        // A well-known port takes one of those while there are any.
+        let page = places.take(443).unwrap();
+        assert!(places.take(6881).is_none());
+        drop(page);
+        assert!(places.take(6881).is_some());
     }
 
     /// The other end may be gone before a stream is acknowledged.

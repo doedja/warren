@@ -13,7 +13,6 @@ use std::sync::Arc;
 use anyhow::Result;
 use serde::ser::{Serialize, SerializeMap, Serializer};
 use tokio::io::{copy_bidirectional, AsyncReadExt};
-use tokio::sync::Semaphore;
 use tokio::time::{timeout, Duration};
 use warren_proto::{ClientReply, ClientReq, Exit, NodeId, SELF_HOST};
 
@@ -21,7 +20,7 @@ use super::pool::{Through, Wanted, Which};
 use super::{
     upstream_routing_status, ExitDialer, ExitId, ExitSnap, For, Hub, NodeEntry, UDP_MIN_VERSION,
 };
-use crate::mux::MuxStream;
+use crate::mux::{MuxStream, Places};
 use crate::peers::{self, addr_ip, device_ref, DeviceRef, Me, Network, Peer};
 use crate::wire::{write_msg, MAX_FRAME};
 
@@ -45,7 +44,7 @@ pub(super) struct Caller {
     pub pubkey: String,
     pub id: NodeId,
     pub name: String,
-    dials: Semaphore,
+    dials: Places,
 }
 
 impl Caller {
@@ -54,7 +53,7 @@ impl Caller {
             pubkey,
             id,
             name,
-            dials: Semaphore::new(MAX_DIALS),
+            dials: Places::new(MAX_DIALS),
         }
     }
 }
@@ -120,9 +119,9 @@ async fn tcp(
         _ => exits(&exit, caller).map(|exits| (Through::Best(exits), host.as_str())),
     };
     let connected = match target {
-        Ok((from, host)) => match caller.dials.try_acquire() {
-            Ok(_dial) => hub.connect_via(from, host, port, For::Device).await,
-            Err(_) => Err("this device is waiting for too many connections already".into()),
+        Ok((from, host)) => match caller.dials.take(port) {
+            Some(_dial) => hub.connect_via(from, host, port, For::Device).await,
+            None => Err("this device is waiting for too many connections already".into()),
         },
         Err(reason) => Err(reason),
     };
