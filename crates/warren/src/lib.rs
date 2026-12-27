@@ -22,6 +22,7 @@ pub mod logbuf;
 pub mod mux;
 pub mod net;
 pub mod node;
+mod outbox;
 pub mod peers;
 pub mod proxy;
 pub mod proxy_cli;

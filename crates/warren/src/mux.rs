@@ -14,7 +14,7 @@
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
-use std::task::Poll;
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 use anyhow::{anyhow, Result};
@@ -25,6 +25,7 @@ use tokio_util::compat::{Compat, FuturesAsyncReadCompatExt, TokioAsyncReadCompat
 use yamux::{Config, Connection, Mode};
 
 use crate::conn::Conn;
+use crate::outbox::Outbox;
 
 /// A logical stream over the multiplexed connection, exposed with tokio's
 /// AsyncRead/AsyncWrite via the compat shim. Used wherever a per-request
@@ -144,12 +145,14 @@ pub async fn open(opener: &Opener) -> Result<MuxStream> {
 /// gets no answer, or a client that hasn't spoken yet, can take long, and 256 of
 /// those would hold up everything else on the device.
 pub fn server(conn: Conn) -> (mpsc::Receiver<MuxStream>, DriverHandle) {
-    let mut yconn: Connection<Compat<Conn>> =
-        Connection::new(conn.compat(), config(), Mode::Server);
+    let outbox = Outbox::new(conn);
+    let mut yconn = Connection::new(outbox.clone().compat(), config(), Mode::Server);
     let (tx, rx) = mpsc::channel::<MuxStream>(STREAM_CHANNEL_CAP);
     let handle = tokio::spawn(async move {
         // Ends on Some(Err)/None (connection closed) or when the receiver drops.
-        while let Some(Ok(mut s)) = poll_fn(|cx| yconn.poll_next_inbound(cx)).await {
+        let mut next =
+            async || poll_fn(|cx| outbox.drive(cx, None, |cx| yconn.poll_next_inbound(cx))).await;
+        while let Some(Ok(mut s)) = next().await {
             // Writing nothing sends the acknowledgement alone, and a new stream
             // always has room for it. An error is for whoever uses the stream.
             let _ = poll_fn(|cx| Pin::new(&mut s).poll_write(cx, &[])).await;
@@ -165,8 +168,8 @@ pub fn server(conn: Conn) -> (mpsc::Receiver<MuxStream>, DriverHandle) {
 /// that serves outbound-open requests. Returns the [`Opener`] plus a
 /// [`DriverHandle`] that aborts the driver when dropped.
 pub fn client(conn: Conn) -> (Opener, DriverHandle) {
-    let mut yconn: Connection<Compat<Conn>> =
-        Connection::new(conn.compat(), config(), Mode::Client);
+    let outbox = Outbox::new(conn);
+    let mut yconn = Connection::new(outbox.clone().compat(), config(), Mode::Client);
     let (open_tx, mut open_rx) = mpsc::channel::<oneshot::Sender<MuxStream>>(STREAM_CHANNEL_CAP);
     let handle = tokio::spawn(async move {
         // At most one open is in flight at a time; a yamux open is a local frame
@@ -180,7 +183,7 @@ pub fn client(conn: Conn) -> (Opener, DriverHandle) {
                 Inbound,
                 Done,
             }
-            let ev = poll_fn(|cx| {
+            let mut work = |cx: &mut Context<'_>| {
                 if pending.is_some() {
                     if let Poll::Ready(res) = yconn.poll_new_outbound(cx) {
                         return Poll::Ready(Ev::Opened(res));
@@ -201,8 +204,8 @@ pub fn client(conn: Conn) -> (Opener, DriverHandle) {
                     }
                 }
                 Poll::Pending
-            })
-            .await;
+            };
+            let ev = poll_fn(|cx| outbox.drive(cx, Ev::Done, &mut work)).await;
             match ev {
                 Ev::OpenReq(r) => pending = Some(r),
                 Ev::Opened(Ok(s)) => {
@@ -224,10 +227,10 @@ pub fn client(conn: Conn) -> (Opener, DriverHandle) {
 #[cfg(test)]
 pub(crate) mod tests {
     use std::sync::atomic::AtomicUsize;
-    use std::task::{Context, Wake, Waker};
+    use std::task::{Wake, Waker};
 
     use tokio::io::{split, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
-    use tokio::net::{TcpListener, TcpStream};
+    use tokio::net::{TcpListener, TcpSocket, TcpStream};
     use tokio::task::JoinSet;
     use tokio::time::{sleep, timeout};
 
@@ -260,7 +263,13 @@ pub(crate) mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let near = TcpStream::connect(listener.local_addr().unwrap());
         let (near, far) = tokio::join!(near, listener.accept());
-        let (near, far) = (near.unwrap(), far.unwrap().0);
+        link_over(near.unwrap(), far.unwrap().0)
+    }
+
+    fn link_over(
+        near: TcpStream,
+        far: TcpStream,
+    ) -> (Opener, mpsc::Receiver<MuxStream>, impl Sized) {
         // As on both ends of a real link.
         near.set_nodelay(true).unwrap();
         far.set_nodelay(true).unwrap();
@@ -389,6 +398,70 @@ pub(crate) mod tests {
         }
         let done = timeout(Duration::from_secs(20), tasks.join_all()).await;
         assert!(done.is_ok(), "it stopped halfway");
+    }
+
+    /// Many streams both ways over a line that has room for little at a time, and
+    /// readers that take a break now and then.
+    #[tokio::test]
+    async fn everything_arrives_over_a_line_that_is_often_full() {
+        const STREAMS: u8 = 20;
+        const BYTES: usize = 300_000;
+        let sockets = [TcpSocket::new_v4().unwrap(), TcpSocket::new_v4().unwrap()];
+        for socket in &sockets {
+            socket.set_send_buffer_size(4096).unwrap();
+            socket.set_recv_buffer_size(4096).unwrap();
+        }
+        let [near, far] = sockets;
+        far.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let listener = far.listen(1).unwrap();
+        let near = near.connect(listener.local_addr().unwrap());
+        let (near, far) = tokio::join!(near, listener.accept());
+        let (opener, mut streams, _link) = link_over(near.unwrap(), far.unwrap().0);
+
+        fn use_it(tasks: &mut JoinSet<()>, stream: MuxStream, says: u8, hears: u8) {
+            let (mut read, mut write) = split(stream);
+            tasks.spawn(async move {
+                write.write_all(&vec![says; BYTES]).await.unwrap();
+                write.shutdown().await.unwrap();
+            });
+            tasks.spawn(async move {
+                let (mut heard, mut some) = (0, vec![0; 50_000]);
+                loop {
+                    let n = read.read(&mut some).await.unwrap();
+                    if n == 0 {
+                        break;
+                    }
+                    assert!(some[..n].iter().all(|byte| *byte == hears));
+                    heard += n;
+                    sleep(Duration::from_millis(u64::from(hears % 3))).await;
+                }
+                assert_eq!(heard, BYTES);
+            });
+        }
+        let mut tasks = JoinSet::new();
+        for n in 0..STREAMS {
+            let mut near = open(&opener).await.unwrap();
+            near.write_u8(n).await.unwrap();
+            let mut far = streams.recv().await.unwrap();
+            assert_eq!(far.read_u8().await.unwrap(), n);
+            use_it(&mut tasks, near, n, 100 + n);
+            use_it(&mut tasks, far, 100 + n, n);
+        }
+        let done = timeout(Duration::from_secs(60), tasks.join_all()).await;
+        assert!(done.is_ok(), "it stopped halfway");
+    }
+
+    #[tokio::test]
+    async fn what_was_said_arrives_although_the_link_is_dropped() {
+        let (mut near, mut far, links) = pair().await;
+        near.write_all(&[7; 100_000]).await.unwrap();
+        // The driver has its turn, and nothing comes after it.
+        sleep(Duration::from_millis(100)).await;
+        drop((near, links));
+        let mut heard = vec![0; 100_000];
+        let all = timeout(Duration::from_secs(5), far.read_exact(&mut heard)).await;
+        assert!(all.is_ok_and(|read| read.is_ok()), "the rest is lost");
+        assert_eq!(heard, [7; 100_000]);
     }
 
     /// A request waits for its answer without holding up the ones after it.
