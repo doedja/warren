@@ -31,7 +31,7 @@ use warren_proto::{
     PROTOCOL_VERSION,
 };
 
-use crate::conn::Conn;
+use crate::conn::{prepare_link, Conn};
 use crate::egress::{self, Policy};
 use crate::files;
 use crate::identity::Identity;
@@ -684,6 +684,7 @@ async fn dial_conn(
             .unwrap_or_else(|_| Err(std::io::ErrorKind::TimedOut.into()))
     };
     let tcp = tcp.await.with_context(|| format!("connect {addr}"))?;
+    prepare_link(&tcp);
     notice_silence(&tcp);
     let way = Way {
         from: tcp.local_addr()?,

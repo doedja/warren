@@ -51,7 +51,7 @@ use warren_proto::{
 
 use self::address::PublicIp;
 use self::pool::Live;
-use crate::conn::Conn;
+use crate::conn::{prepare_link, Conn};
 use crate::files;
 use crate::identity;
 use crate::mux::{self, MuxStream};
@@ -2353,7 +2353,7 @@ async fn serve(
         loop {
             match node_listener.accept().await {
                 Ok((stream, peer)) => {
-                    let _ = stream.set_nodelay(true); // proxied splice: no Nagle stalls
+                    prepare_link(&stream);
                     let h = h1.clone();
                     tokio::spawn(async move {
                         if let Err(e) = handle_node_conn(stream, peer.ip(), h).await {
