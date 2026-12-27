@@ -13,6 +13,8 @@
 mod gzip;
 mod mesh;
 mod pool;
+#[cfg(test)]
+mod rules;
 mod session;
 
 use std::borrow::Borrow;
@@ -1007,15 +1009,16 @@ impl Hub {
     }
     /// Force every live link whose key fingerprint is `pubkey` down. Returns how
     /// many were signalled. Called on key revocation so a captured session cannot
-    /// keep proxying until the link drops on its own.
+    /// keep proxying until the link drops on its own. No request that comes after
+    /// this is sent to the device, also if its link takes a moment to end.
     async fn disconnect_node(&self, pubkey: &str) -> usize {
-        let nodes = self.nodes.lock().await;
-        let mut n = 0;
+        let mut nodes = self.nodes.lock().await;
+        let before = nodes.len();
         for e in nodes.iter().filter(|e| e.pubkey == pubkey) {
             e.shutdown.notify_one();
-            n += 1;
         }
-        n
+        Arc::make_mut(&mut nodes).retain(|e| e.pubkey != pubkey);
+        before - nodes.len()
     }
 
     fn rank_exits(&self, exits: &mut [ExitSnap], host: &str) {
@@ -4717,7 +4720,7 @@ mod tests {
     use std::sync::{Arc, Mutex};
     use tokio::sync::{mpsc, Notify};
 
-    async fn start_admin(hub: Arc<Hub>) -> std::net::SocketAddr {
+    pub(super) async fn start_admin(hub: Arc<Hub>) -> std::net::SocketAddr {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let app = admin_router(AdminCtx {
@@ -4762,7 +4765,7 @@ mod tests {
         })
     }
 
-    async fn admin_request(
+    pub(super) async fn admin_request(
         address: std::net::SocketAddr,
         method: &str,
         path: &str,
