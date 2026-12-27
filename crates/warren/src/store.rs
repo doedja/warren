@@ -118,17 +118,23 @@ const FIRST_NODE_ADDR: u16 = 2;
 const LAST_NODE_ADDR: u16 = u16::MAX - 1;
 
 /// Add a column to a table created by an older version. SQLite has no
-/// `ADD COLUMN IF NOT EXISTS`.
+/// `ADD COLUMN IF NOT EXISTS`, and another warren program that opens the same
+/// database at this moment may be the one that adds it.
 fn add_column(conn: &Connection, table: &str, column: &str, decl: &str) -> Result<()> {
-    let exists: bool = conn.query_row(
-        "SELECT EXISTS (SELECT 1 FROM pragma_table_info(?1) WHERE name = ?2)",
-        rusqlite::params![table, column],
-        |row| row.get(0),
-    )?;
-    if !exists {
-        conn.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {column} {decl}"))?;
+    let exists = || {
+        conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM pragma_table_info(?1) WHERE name = ?2)",
+            rusqlite::params![table, column],
+            |row| row.get::<_, bool>(0),
+        )
+    };
+    if exists()? {
+        return Ok(());
     }
-    Ok(())
+    match conn.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {column} {decl}")) {
+        Err(_) if exists()? => Ok(()),
+        added => Ok(added?),
+    }
 }
 
 /// Error returned when importing external proxies while no proxy users exist.
@@ -1710,6 +1716,25 @@ mod tests {
         drop(store);
         let _ = std::fs::remove_file(path);
         Ok(())
+    }
+
+    /// A hub that starts for the first time, and a command beside it.
+    #[test]
+    fn programs_that_make_the_database_together_all_open_it() {
+        let path = std::env::temp_dir().join(format!("warren-together-{}.db", std::process::id()));
+        for _ in 0..20 {
+            let _ = std::fs::remove_file(&path);
+            let start = std::sync::Barrier::new(4);
+            std::thread::scope(|s| {
+                for _ in 0..4 {
+                    s.spawn(|| {
+                        start.wait();
+                        Store::open(path.to_str().unwrap()).unwrap();
+                    });
+                }
+            });
+        }
+        let _ = std::fs::remove_file(path);
     }
 
     #[test]
