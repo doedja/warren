@@ -13,11 +13,30 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{ready, Context, Poll};
 
-use tokio::io::{copy_bidirectional, AsyncRead, AsyncWrite, ReadBuf};
+use tokio::io::{copy_bidirectional_with_sizes, AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::{oneshot, watch};
 use tokio::time::{sleep, sleep_until, Duration, Instant, Sleep};
 
 use crate::mux::MuxStream;
+
+/// How much is copied at a time. On Linux as much as yamux puts into one frame: the
+/// usual 8 KB make twice as many frames, and each needs memory at both ends of the
+/// link, which is slow to get in the programs people download. Elsewhere it gains
+/// little, and there a little more would wait in line on slow connections.
+const FRAME: usize = if cfg!(target_os = "linux") {
+    16 * 1024
+} else {
+    8 * 1024
+};
+
+/// `copy_bidirectional` for what goes over a link.
+async fn copy<A, B>(a: &mut A, b: &mut B) -> io::Result<(u64, u64)>
+where
+    A: AsyncRead + AsyncWrite + Unpin + ?Sized,
+    B: AsyncRead + AsyncWrite + Unpin + ?Sized,
+{
+    copy_bidirectional_with_sizes(a, b, FRAME, FRAME).await
+}
 
 /// The pieces of a running download follow each other more closely than this.
 const MOMENT: Duration = Duration::from_millis(100);
@@ -47,7 +66,7 @@ where
         until: None,
         timer: None,
     };
-    copy_bidirectional(program, &mut target).await
+    copy(program, &mut target).await
 }
 
 struct Target<'a, S: ?Sized> {
@@ -233,7 +252,7 @@ where
         stream: answers,
         gone: &gone,
     };
-    copy_bidirectional(&mut asks, &mut answers).await
+    copy(&mut asks, &mut answers).await
 }
 
 /// Nobody uses a connection that got its answer and was silent for so long since.
@@ -588,6 +607,50 @@ mod tests {
             asked.asking.await.unwrap().unwrap();
             assert!(start.elapsed() < Duration::from_millis(20));
         }
+    }
+
+    /// Says nothing, and notes how much it is told at a time.
+    #[derive(Default)]
+    struct Notes(Vec<usize>);
+
+    impl AsyncRead for Notes {
+        fn poll_read(
+            self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            _: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    impl AsyncWrite for Notes {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            self.0.push(buf.len());
+            Poll::Ready(Ok(buf.len()))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    #[tokio::test]
+    async fn a_busy_connection_fills_its_frames() {
+        let (mut from, mut one) = duplex(4 * FRAME);
+        from.write_all(&[1; 4 * FRAME]).await.unwrap();
+        drop(from);
+        let mut told = Notes::default();
+        let copied = copy(&mut one, &mut told).await.unwrap();
+        assert_eq!(copied, (4 * FRAME as u64, 0));
+        assert_eq!(told.0, [FRAME; 4]);
     }
 
     /// Serve the far end of a stream. Returns the other end of what answers, and how
