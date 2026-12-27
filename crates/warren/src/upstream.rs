@@ -514,11 +514,24 @@ pub async fn dial_for_client(
         .map_err(|_| anyhow!("upstream dial timed out"))?
 }
 
+/// Without a free file it never came to asking the proxy: [`FULL`].
+fn not_connected(error: io::Error) -> anyhow::Error {
+    if files::none_left(&error) {
+        return anyhow!(FULL);
+    }
+    anyhow::Error::new(error).context("connect to upstream proxy")
+}
+
 async fn connect(spec: &UpstreamSpec, for_client: bool) -> Result<TcpStream> {
-    const FAILED: &str = "connect to upstream proxy";
     let addrs = lookup_host((spec.host.as_str(), spec.port)).await;
+    let addrs = addrs.map_err(|error| {
+        // Looking up a name takes a file too. Without one the answer may be that
+        // there is no such name.
+        let full = TcpSocket::new_v4().err().filter(files::none_left);
+        not_connected(full.unwrap_or(error))
+    })?;
     let mut last = io::Error::from(io::ErrorKind::NotFound);
-    for addr in addrs.context(FAILED)? {
+    for addr in addrs {
         let socket = match addr.ip() {
             IpAddr::V4(_) => TcpSocket::new_v4(),
             IpAddr::V6(_) => TcpSocket::new_v6(),
@@ -539,7 +552,7 @@ async fn connect(spec: &UpstreamSpec, for_client: bool) -> Result<TcpStream> {
             Err(error) => last = error,
         }
     }
-    Err(last).context(FAILED)
+    Err(not_connected(last))
 }
 
 async fn dial_inner(spec: &UpstreamSpec, host: &str, port: u16, for_client: bool) -> Result<Conn> {
@@ -882,6 +895,24 @@ mod tests {
             port: addr.port(),
             username: None,
             password: None,
+        }
+    }
+
+    #[test]
+    fn a_hub_without_a_free_file_does_not_blame_the_proxy() {
+        #[cfg(unix)]
+        let (full, others) = (
+            [libc::EMFILE, libc::ENFILE],
+            [libc::EAFNOSUPPORT, libc::ECONNREFUSED],
+        );
+        #[cfg(windows)]
+        let (full, others) = ([10024], [10047, 10061]);
+        let why = |number| not_connected(io::Error::from_raw_os_error(number)).to_string();
+        for number in full {
+            assert_eq!(why(number), FULL);
+        }
+        for number in others {
+            assert_eq!(why(number), "connect to upstream proxy");
         }
     }
 

@@ -8,12 +8,12 @@ use std::process::Command;
 #[cfg(unix)]
 const MOST: [libc::rlim_t; 2] = [16_384, 10_240];
 
-/// One for every 256 KB of memory, so 2,048 with 512 MB: it's better to turn some
+/// One for every 512 KB of memory, so 2,048 with 1 GB: it's better to turn some
 /// away than to be stopped for the memory they take. An open connection needs
-/// about 25 KB, but 200 if the client doesn't read what it asked for.
+/// about 25 KB, but ten times that if the client doesn't read what it asked for.
 #[cfg(unix)]
 fn that_fit_in(memory: u64) -> libc::rlim_t {
-    (memory / (256 << 10)) as libc::rlim_t
+    (memory / (512 << 10)) as libc::rlim_t
 }
 
 /// The computer's memory, or what a container may use of it.
@@ -89,6 +89,15 @@ pub fn few_left<T>(_newest: &T) -> bool {
     false
 }
 
+/// Did this fail because this program, or the whole computer, has no file left?
+pub fn none_left(error: &std::io::Error) -> bool {
+    #[cfg(unix)]
+    let numbers = [libc::EMFILE, libc::ENFILE];
+    #[cfg(not(unix))]
+    let numbers = [10024]; // WSAEMFILE
+    error.raw_os_error().is_some_and(|n| numbers.contains(&n))
+}
+
 /// Another program, to be started with the limit that this one was started with:
 /// some can't handle more than 1,024 files, or go through all they might have.
 pub fn command(program: &str) -> Command {
@@ -132,8 +141,8 @@ mod tests {
 
     #[test]
     fn a_small_computer_gets_a_smaller_limit() {
-        assert_eq!(that_fit_in(512 << 20), 2048);
-        assert_eq!(that_fit_in(4 << 30), MOST[0]);
+        assert_eq!(that_fit_in(1 << 30), 2048);
+        assert_eq!(that_fit_in(8 << 30), MOST[0]);
         assert!(memory().unwrap() > 64 << 20, "it's known");
     }
 }

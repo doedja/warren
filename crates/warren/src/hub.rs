@@ -884,12 +884,17 @@ impl Hub {
     /// immediately so Prune can clear dead imports right away. A previously
     /// healthy or degraded upstream still requires `UNHEALTHY_AT` (3)
     /// consecutive probe failures before transitioning to `down`.
+    ///
+    /// Without a free file for the probe nothing was learnt, and it's due again.
     async fn apply_probe_result(
         &self,
         runtime: &Arc<UpstreamRuntime>,
         generation: u64,
         result: Result<ProbeOk, String>,
     ) {
+        if matches!(&result, Err(error) if error == upstream::FULL) {
+            return;
+        }
         let current = self.upstreams.lock().await;
         let stored = runtime.stored.lock().unwrap();
         if !current
@@ -5692,6 +5697,13 @@ mod tests {
             .await;
         assert_eq!(*dead_runtime.status.lock().unwrap(), "down");
         assert_eq!(dead_runtime.probe_fails.load(Ordering::Relaxed), 1);
+
+        // The hub's own lack of files says nothing about a proxy.
+        hub.record_probe(id, Err(crate::upstream::FULL.into()))
+            .await;
+        assert_eq!(*runtime.status.lock().unwrap(), "pending");
+        assert_eq!(runtime.probe_fails.load(Ordering::Relaxed), 0);
+        assert_eq!(runtime.next_probe_at.load(Ordering::Relaxed), 0);
         let address = start_admin(hub.clone()).await;
         let (status, _, body) =
             admin_request(address, "POST", "/api/upstreams/prune", "", true, true).await;
