@@ -14,11 +14,11 @@ use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
-use tokio::sync::{watch, OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{watch, OwnedSemaphorePermit};
 use tokio::time::{timeout, Duration};
 use warren_proto::{ClientReply, ClientReq, Exit, Greeting};
 
-use crate::mux::{self, MuxStream, Opener};
+use crate::mux::{self, MuxStream, Opener, Places};
 use crate::peers::Network;
 use crate::wire::{read_msg, write_msg};
 
@@ -89,7 +89,7 @@ struct Inner {
     state: watch::Sender<LinkState>,
     /// The live connection. `Some(None)` is a hub too old to serve devices.
     opener: watch::Sender<Option<Option<Opener>>>,
-    slots: Arc<Semaphore>,
+    slots: Places,
     peers: Mutex<Option<(Instant, Arc<Network>)>>,
 }
 
@@ -98,7 +98,7 @@ impl Default for Link {
         Link(Arc::new(Inner {
             state: watch::Sender::new(LinkState::Off),
             opener: watch::Sender::new(None),
-            slots: Arc::new(Semaphore::new(mux::MAX_CLIENT_STREAMS)),
+            slots: Places::new(mux::MAX_CLIENT_STREAMS),
             peers: Mutex::new(None),
         }))
     }
@@ -191,21 +191,17 @@ impl Link {
         }
     }
 
-    /// The connection, and a place for one more stream on it.
-    async fn ready(&self) -> Result<(Opener, OwnedSemaphorePermit), String> {
+    /// The connection, and a place for one more stream on it. `port` is the one it
+    /// is about, 0 when it is about the network itself.
+    async fn ready(&self, port: u16) -> Result<(Opener, OwnedSemaphorePermit), String> {
         let opener = self.opener().await?;
-        let slot = self
-            .0
-            .slots
-            .clone()
-            .try_acquire_owned()
-            .map_err(|_| "too many open connections".to_string())?;
+        let slot = self.0.slots.take(port).ok_or("too many open connections")?;
         Ok((opener, slot))
     }
 
     /// Ask the hub something and return its answer with the stream it came on.
-    async fn ask(&self, req: ClientReq) -> Result<(ClientReply, Tunnel), String> {
-        let ready = self.ready().await?;
+    async fn ask(&self, req: ClientReq, port: u16) -> Result<(ClientReply, Tunnel), String> {
+        let ready = self.ready(port).await?;
         in_time(async {
             let mut tunnel = request(ready, req).await?;
             Ok((read_msg(&mut tunnel).await?, tunnel))
@@ -213,28 +209,29 @@ impl Link {
         .await
     }
 
-    async fn open(&self, req: ClientReq) -> Result<Tunnel, String> {
-        let (reply, tunnel) = self.ask(req).await?;
+    async fn open(&self, req: ClientReq, port: u16) -> Result<Tunnel, String> {
+        let (reply, tunnel) = self.ask(req, port).await?;
         accepted(reply).map(|()| tunnel)
     }
 
     /// Connect to `host:port` through `exit`, or to a device by its name or address.
     pub async fn tcp(&self, host: &str, port: u16, exit: Exit) -> Result<Tunnel, String> {
         let host = host.to_string();
-        self.open(ClientReq::Tcp { host, port, exit }).await
+        self.open(ClientReq::Tcp { host, port, exit }, port).await
     }
 
-    /// Ask for a UDP relay: a stream of `UdpDatagram` frames both ways. The hub's
-    /// [`answer`] comes before the first of them, but datagrams needn't wait for
-    /// it: that would cost each conversation a round trip to the hub.
-    pub async fn udp(&self, exit: Exit) -> Result<Tunnel, String> {
-        let ready = self.ready().await?;
+    /// Ask for a UDP relay, a stream of `UdpDatagram` frames both ways, to talk to
+    /// `port` in the first place. The hub's [`answer`] comes before the first of
+    /// them, but datagrams needn't wait for it: that would cost each conversation a
+    /// round trip to the hub.
+    pub async fn udp(&self, exit: Exit, port: u16) -> Result<Tunnel, String> {
+        let ready = self.ready(port).await?;
         in_time(request(ready, ClientReq::Udp { exit })).await
     }
 
     /// Ask who is on the network right now.
     pub async fn peers(&self) -> Result<Arc<Network>, String> {
-        match self.ask(ClientReq::Peers).await? {
+        match self.ask(ClientReq::Peers, 0).await? {
             (ClientReply::Peers { json }, _) => {
                 let network: Network =
                     serde_json::from_str(&json).map_err(|e| format!("bad peer list: {e}"))?;
@@ -279,6 +276,6 @@ impl Link {
 
     /// Have the hub forget this device.
     pub async fn leave(&self) -> Result<(), String> {
-        self.open(ClientReq::Leave).await.map(drop)
+        self.open(ClientReq::Leave, 0).await.map(drop)
     }
 }

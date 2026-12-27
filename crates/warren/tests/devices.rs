@@ -102,7 +102,8 @@ async fn udp_goes_through_a_device() {
     });
     let laptop = hub.device("laptop").await;
     let _home = hub.device("home").await;
-    let mut relay = laptop.link.udp(Exit::Device("home".into())).await.unwrap();
+    let home = Exit::Device("home".into());
+    let mut relay = laptop.link.udp(home, port).await.unwrap();
     link::answer(&mut relay).await.unwrap();
     // By name too, which takes a lookup first. Nothing overtakes anything.
     for host in ["127.0.0.1", "localhost"] {

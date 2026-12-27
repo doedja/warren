@@ -489,7 +489,7 @@ impl Engine {
             Target::Host(host) => (host, self.router.exit().ok_or("no exit in use")?),
             Target::Resolver | Target::Nowhere => return Err("nothing there".into()),
         };
-        let tunnel = self.router.link.udp(exit).await?;
+        let tunnel = self.router.link.udp(exit, flow.dst.port()).await?;
         relay(tunnel, &host, flow.dst.port(), &mut queue, |data| {
             if let Some(known) = self.udp.lock().unwrap().get_mut(&flow) {
                 known.used = Instant::now();
