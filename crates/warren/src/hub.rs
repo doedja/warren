@@ -209,7 +209,7 @@ pub struct HubArgs {
     /// other than this host on the dashboard's port (e.g. https://warren.example.com).
     #[arg(long, env = "WARREN_PUBLIC_DASHBOARD_URL")]
     pub public_dashboard_url: Option<String>,
-    /// Import proxies from this file at startup and on change (every 30s poll).
+    /// Import proxies from this file at startup and a few seconds after it changes.
     #[arg(long, env = "WARREN_PROXY_FILE")]
     pub proxy_file: Option<String>,
     /// Plain HTTP URL used to determine upstream/device egress IP and location.

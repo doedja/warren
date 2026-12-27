@@ -6,7 +6,7 @@
 //! is gone.
 //!
 //! The node opens streams (control stream first, then one per Dial); the hub
-//! only accepts them. yamux 0.13 has no `Control` handle and a `Connection` can
+//! only accepts them. yamux has no `Control` handle and a `Connection` can
 //! only be polled from one place, so each side runs a single driver task that
 //! owns the `Connection`: the hub forwards inbound streams over a channel, the
 //! node serves outbound-open requests over a channel.
