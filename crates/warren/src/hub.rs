@@ -13,6 +13,7 @@
 mod address;
 mod geo;
 mod gzip;
+mod joins;
 mod mesh;
 mod pool;
 #[cfg(test)]
@@ -57,7 +58,7 @@ use crate::peers;
 use crate::proxy;
 use crate::socks5;
 use crate::store::Store;
-use crate::store::{AddUpstream, UpstreamCheck, UpstreamUpdate};
+use crate::store::{AddUpstream, Joined, Joining, UpstreamCheck, UpstreamUpdate};
 use crate::tls;
 use crate::upstream::{self, UpstreamSpec};
 use crate::wire::{read_msg, write_msg};
@@ -478,6 +479,8 @@ struct Hub {
     /// the 120s skew window to displace the live link. In-memory: a hub restart
     /// reopens only the 120s window.
     last_auth: StdMutex<HashMap<String, u64>>,
+    /// Devices that join for the first time.
+    joins: joins::Joins,
 }
 
 /// Per node id -> (ok dials, total dials, last error). Aliased to keep the
@@ -2199,6 +2202,7 @@ async fn serve(
         node_stats: Mutex::new(HashMap::new()),
         node_conns: StdMutex::new(HashMap::new()),
         last_auth: StdMutex::new(HashMap::new()),
+        joins: joins::Joins::new(),
     });
     hub.reload_upstreams().await?;
     let mut saved = hub.recall_checks().await.unwrap_or_else(|error| {
@@ -2745,15 +2749,44 @@ async fn enroll_node(
         return Ok(None);
     }
 
-    // 1b. Names disambiguate routing (`user+name`), so a device may not claim a
-    //     name already approved for a DIFFERENT key (its own key is excluded, so
-    //     reconnects are fine). A store error rejects (fail closed) rather than
-    //     letting a duplicate name through.
-    if hub
-        .store
-        .node_name_taken_by_other(&hello.node_name, &pk_hex)
-        .unwrap_or(true)
-    {
+    // 1b. Enrollment: an already-approved key, or a valid token (auto-approve),
+    //    otherwise record as pending and ask for admin approval.
+    let code = identity::short_code(&hello.pubkey);
+    let token = hello
+        .token
+        .as_deref()
+        .filter(|t| hub.store.token_valid(t).unwrap_or(false));
+    let approved = hub.store.is_node_approved(&pk_hex).unwrap_or(false);
+
+    // 2. Names disambiguate routing (`user+name`), so a device may not claim a
+    //    name already approved for a DIFFERENT key (its own key is excluded, so
+    //    reconnects are fine). A store error rejects (fail closed) rather than
+    //    letting a duplicate name through.
+    let mut taken = false;
+    let mut joined = false;
+    if let (false, Some(with)) = (approved, token) {
+        // Checked and written in one go: closes the race where two nodes with the
+        // same name enroll concurrently, both find it free, both get approved, and
+        // then permanently reject each other on reconnect.
+        let device = Joining {
+            pubkey: pk_hex.clone(),
+            name: hello.node_name.clone(),
+            token: with.to_string(),
+        };
+        match hub.joins.join(&hub.store, device).await {
+            Some(Joined::Yes) => joined = true,
+            Some(Joined::NameTaken) | None => taken = true,
+            // It has to ask, like one without a code.
+            Some(Joined::CodeGone) => {}
+        }
+    }
+    if !joined && !taken {
+        taken = hub
+            .store
+            .node_name_taken_by_other(&hello.node_name, &pk_hex)
+            .unwrap_or(true);
+    }
+    if taken {
         let _ = write_msg(
             conn,
             &HelloReply::Reject {
@@ -2766,68 +2799,34 @@ async fn enroll_node(
         .await;
         return Ok(None);
     }
-
-    // 2. Enrollment: an already-approved key, or a valid token (auto-approve),
-    //    otherwise record as pending and ask for admin approval.
-    let code = identity::short_code(&hello.pubkey);
-    let token = hello
-        .token
-        .as_deref()
-        .filter(|t| hub.store.token_valid(t).unwrap_or(false));
-    if hub.store.is_node_approved(&pk_hex).unwrap_or(false) {
-        // The name was free a moment ago (1b), so a refusal is a lost race; the
+    if joined {
+        tracing::info!(%code, name = %hello.node_name, "node approved via token");
+    } else if approved {
+        // The name was free a moment ago (2), so a refusal is a lost race; the
         // stale name only matters until the next reconnect.
         let _ = hub.store.rename_node(&pk_hex, &hello.node_name);
         if let Some(token) = token {
             let _ = hub.store.grant_access_if_undecided(&pk_hex, token);
         }
     } else {
-        if let Some(token) = token {
-            // Atomic check-and-approve: closes the race where two nodes with the
-            // same name enroll concurrently, both pass the 1b check, both get
-            // approved, and then permanently reject each other on reconnect.
-            match hub.store.approve_node_if_name_free(
-                &pk_hex,
-                &hello.node_name,
-                hub.store.token_access(token).unwrap_or(false),
-            ) {
-                Ok(true) => {
-                    tracing::info!(%code, name = %hello.node_name, "node approved via token");
-                }
-                _ => {
-                    let _ = write_msg(
-                        conn,
-                        &HelloReply::Reject {
-                            reason: format!(
-                                "node name '{}' is already in use by another device; pass a unique --name",
-                                hello.node_name
-                            ),
-                        },
-                    )
-                    .await;
-                    return Ok(None);
-                }
-            }
+        let waiting = hub
+            .store
+            .list_pending()
+            .is_ok_and(|rows| rows.iter().any(|(pk, ..)| *pk == pk_hex));
+        let _ = hub.store.add_pending(&pk_hex, &hello.node_name, &code);
+        let reply = if nv >= CLIENT_MIN_VERSION {
+            let (url, port) = hub.dashboard.clone();
+            HelloReply::PendingAt { url, port }
         } else {
-            let waiting = hub
-                .store
-                .list_pending()
-                .is_ok_and(|rows| rows.iter().any(|(pk, ..)| *pk == pk_hex));
-            let _ = hub.store.add_pending(&pk_hex, &hello.node_name, &code);
-            let reply = if nv >= CLIENT_MIN_VERSION {
-                let (url, port) = hub.dashboard.clone();
-                HelloReply::PendingAt { url, port }
-            } else {
-                HelloReply::Pending { code: code.clone() }
-            };
-            let _ = write_msg(conn, &reply).await;
-            // A waiting device asks again every few seconds; log it once.
-            if !waiting {
-                let code = identity::approve_code(&hello.pubkey, hub.fingerprint.as_deref());
-                tracing::info!(%code, name = %hello.node_name, "device is waiting for approval");
-            }
-            return Ok(None);
+            HelloReply::Pending { code: code.clone() }
+        };
+        let _ = write_msg(conn, &reply).await;
+        // A waiting device asks again every few seconds; log it once.
+        if !waiting {
+            let code = identity::approve_code(&hello.pubkey, hub.fingerprint.as_deref());
+            tracing::info!(%code, name = %hello.node_name, "device is waiting for approval");
         }
+        return Ok(None);
     }
 
     let node_id = NodeId(format!("{}-{}", hello.node_name, code));
@@ -5033,6 +5032,7 @@ mod tests {
             node_stats: tokio::sync::Mutex::new(HashMap::new()),
             node_conns: Mutex::new(HashMap::new()),
             last_auth: Mutex::new(HashMap::new()),
+            joins: super::joins::Joins::new(),
         })
     }
 

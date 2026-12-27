@@ -282,6 +282,76 @@ fn settled_addr(conn: &Connection, pubkey: &str) -> Result<Option<Option<u16>>> 
     })
 }
 
+/// What the approved devices are called in the network, which no two may share.
+fn device_labels(conn: &Connection) -> Result<HashSet<String>> {
+    let mut stmt = conn.prepare_cached("SELECT name FROM node_keys")?;
+    let mut names = stmt.query([])?;
+    let mut labels = HashSet::new();
+    while let Some(row) = names.next()? {
+        labels.insert(peers::label(&row.get::<_, String>(0)?));
+    }
+    labels.remove("");
+    Ok(labels)
+}
+
+/// The addresses that devices can still get.
+struct FreeAddrs {
+    taken: HashSet<u16>,
+    /// The last one given, and what the database has.
+    last: u16,
+    written: u16,
+}
+
+impl FreeAddrs {
+    fn read(conn: &Connection) -> Result<Self> {
+        let mut stmt = conn.prepare_cached("SELECT addr FROM node_keys WHERE addr IS NOT NULL")?;
+        let taken = stmt
+            .query_map([], |row| row.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        let last = conn
+            .query_row(
+                "SELECT value FROM settings WHERE key = 'last_addr'",
+                [],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(0);
+        Ok(FreeAddrs {
+            taken,
+            last,
+            written: last,
+        })
+    }
+
+    /// Give a device the next one. None if there is none left.
+    fn give(&mut self, conn: &Connection, pubkey: &str) -> Result<Option<u16>> {
+        let mut onwards =
+            (self.last.saturating_add(1)..=LAST_NODE_ADDR).chain(FIRST_NODE_ADDR..=LAST_NODE_ADDR);
+        let free = |a: &u16| *a >= FIRST_NODE_ADDR && !self.taken.contains(a);
+        let Some(addr) = onwards.find(free) else {
+            return Ok(None);
+        };
+        conn.prepare_cached("UPDATE node_keys SET addr = ?2 WHERE pubkey = ?1")?
+            .execute(rusqlite::params![pubkey, addr])?;
+        self.taken.insert(addr);
+        self.last = addr;
+        Ok(Some(addr))
+    }
+
+    /// Remember where to go on.
+    fn write(&self, conn: &Connection) -> Result<()> {
+        if self.last != self.written {
+            conn.execute(
+                "INSERT INTO settings (key, value) VALUES ('last_addr', ?1)
+                 ON CONFLICT (key) DO UPDATE SET value = ?1",
+                [self.last.to_string()],
+            )?;
+        }
+        Ok(())
+    }
+}
+
 fn validate_upstream_name(name: &str) -> Result<()> {
     if name.is_empty()
         || name.len() > 63
@@ -298,6 +368,22 @@ fn validate_upstream_name(name: &str) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// A device that wants to join, and the code it has.
+pub struct Joining {
+    pub pubkey: String,
+    pub name: String,
+    pub token: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Joined {
+    Yes,
+    /// The name is in use, or too close to another one.
+    NameTaken,
+    /// There is no such code any more.
+    CodeGone,
 }
 
 impl Store {
@@ -1028,6 +1114,71 @@ impl Store {
         Ok(true)
     }
 
+    #[cfg(test)]
+    pub fn execute_for_tests(&self, sql: &str) {
+        self.conn.lock().unwrap().execute_batch(sql).unwrap();
+    }
+
+    /// Let devices in that have a code, with an address for each, and write them down
+    /// together. The outcome is the same as for one after the other.
+    pub fn join(&self, devices: &[Joining]) -> Result<Vec<Joined>> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut labels = device_labels(&tx)?;
+        let mut free = FreeAddrs::read(&tx)?;
+        let mut outcomes = Vec::with_capacity(devices.len());
+        for Joining {
+            pubkey,
+            name,
+            token,
+        } in devices
+        {
+            let access: Option<bool> = tx
+                .prepare_cached("SELECT access FROM enroll_tokens WHERE token = ?1")?
+                .query_row([token], |row| row.get(0))
+                .optional()?;
+            let Some(access) = access else {
+                outcomes.push(Joined::CodeGone);
+                continue;
+            };
+            let known: bool = tx
+                .prepare_cached("SELECT EXISTS (SELECT 1 FROM node_keys WHERE pubkey = ?1)")?
+                .query_row([pubkey], |row| row.get(0))?;
+            let label = peers::label(name);
+            let taken = match known {
+                true => device_name_taken(&tx, name, pubkey)?,
+                false => labels.contains(&label) || name_taken(&tx, name, None, Some(pubkey))?,
+            };
+            if taken {
+                outcomes.push(Joined::NameTaken);
+                continue;
+            }
+            // Keep the address of a device that is approved again.
+            tx.prepare_cached(
+                "INSERT INTO node_keys (pubkey, name, approved_at, access, token)
+                 VALUES (?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT (pubkey) DO UPDATE
+                 SET name = ?2, approved_at = ?3, access = ?4, token = ?5",
+            )?
+            .execute(rusqlite::params![pubkey, name, Self::now(), access, token])?;
+            tx.prepare_cached("DELETE FROM pending_nodes WHERE pubkey = ?1")?
+                .execute([pubkey])?;
+            if known {
+                // It may have given a name back.
+                labels = device_labels(&tx)?;
+            } else if !label.is_empty() {
+                labels.insert(label);
+            }
+            if settled_addr(&tx, pubkey)?.is_none() {
+                free.give(&tx, pubkey)?;
+            }
+            outcomes.push(Joined::Yes);
+        }
+        free.write(&tx)?;
+        tx.commit()?;
+        Ok(outcomes)
+    }
+
     pub fn is_node_approved(&self, pubkey: &str) -> Result<bool> {
         let conn = self.conn.lock().unwrap();
         match conn.query_row(
@@ -1164,36 +1315,11 @@ impl Store {
         if let Some(settled) = settled_addr(&tx, pubkey)? {
             return Ok(settled);
         }
-        let taken: std::collections::HashSet<u16> = {
-            let mut stmt = tx.prepare("SELECT addr FROM node_keys WHERE addr IS NOT NULL")?;
-            let rows = stmt.query_map([], |row| row.get(0))?;
-            rows.collect::<rusqlite::Result<_>>()?
-        };
-        let last: u16 = tx
-            .query_row(
-                "SELECT value FROM settings WHERE key = 'last_addr'",
-                [],
-                |row| row.get::<_, String>(0),
-            )
-            .optional()?
-            .and_then(|value| value.parse().ok())
-            .unwrap_or(0);
-        let mut onwards =
-            (last.saturating_add(1)..=LAST_NODE_ADDR).chain(FIRST_NODE_ADDR..=LAST_NODE_ADDR);
-        let Some(addr) = onwards.find(|a| *a >= FIRST_NODE_ADDR && !taken.contains(a)) else {
-            return Ok(None);
-        };
-        tx.execute(
-            "INSERT INTO settings (key, value) VALUES ('last_addr', ?1)
-             ON CONFLICT (key) DO UPDATE SET value = ?1",
-            rusqlite::params![addr.to_string()],
-        )?;
-        tx.execute(
-            "UPDATE node_keys SET addr = ?2 WHERE pubkey = ?1",
-            rusqlite::params![pubkey, addr],
-        )?;
+        let mut free = FreeAddrs::read(&tx)?;
+        let addr = free.give(&tx, pubkey)?;
+        free.write(&tx)?;
         tx.commit()?;
-        Ok(Some(addr))
+        Ok(addr)
     }
 
     pub fn delete_node(&self, pubkey: &str) -> Result<bool> {
@@ -1630,6 +1756,87 @@ mod tests {
         Ok(())
     }
 
+    /// Joining together against one after the other as before: random devices, names
+    /// that clash in every way, codes that are gone, and devices that are known.
+    #[test]
+    fn joining_together_is_like_joining_one_after_the_other() -> Result<()> {
+        use rand::{rngs::StdRng, Rng, SeedableRng};
+        let names = [
+            "nas", "NAS", "n-a-s", "home_pc", "home-pc", "Home PC", "exit", "EXIT", "电视", "手机",
+            "", "a", "b", "c", "d", "e",
+        ];
+        let mut seen = HashSet::new();
+        for seed in 0..300 {
+            let mut random = StdRng::seed_from_u64(seed);
+            let stores = [Store::open(":memory:")?, Store::open(":memory:")?];
+            for store in &stores {
+                store.add_user("u", "p")?;
+                let spec = crate::upstream::parse_line("1.2.3.4:80", crate::upstream::Scheme::Http);
+                store.add_upstream("Exit", &spec.unwrap(), None)?;
+                store.add_token("one", "first")?;
+                store.add_token("two", "second")?;
+                store.set_token_access("two", false)?;
+            }
+            let [together, single] = &stores;
+            for _ in 0..4 {
+                let devices: Vec<_> = (0..random.gen_range(1..8))
+                    .map(|_| Joining {
+                        pubkey: format!("key-{}", random.gen_range(0..12)),
+                        name: names[random.gen_range(0..names.len())].into(),
+                        token: ["one", "two", "gone"][random.gen_range(0..3)].into(),
+                    })
+                    .collect();
+                for store in &stores {
+                    store.add_pending(&devices[0].pubkey, "waiting", "code")?;
+                }
+                let outcomes = together.join(&devices)?;
+                for (device, outcome) in devices.iter().zip(outcomes) {
+                    let Joining {
+                        pubkey,
+                        name,
+                        token,
+                    } = device;
+                    let expected = if !single.token_valid(token)? {
+                        Joined::CodeGone
+                    } else if single.approve_node_if_name_free(
+                        pubkey,
+                        name,
+                        single.token_access(token)?,
+                    )? {
+                        single.set_node_token(pubkey, token)?;
+                        single.node_addr(pubkey)?;
+                        Joined::Yes
+                    } else {
+                        Joined::NameTaken
+                    };
+                    assert_eq!(outcome, expected, "seed {seed}, {name:?}");
+                    seen.insert(format!("{outcome:?}"));
+                }
+                let all = |store: &Store| -> Result<Vec<String>> {
+                    let conn = store.conn.lock().unwrap();
+                    let mut rows = Vec::new();
+                    for sql in [
+                        "SELECT pubkey || name || coalesce(token, '-') || access || addr
+                         FROM node_keys ORDER BY pubkey",
+                        "SELECT pubkey || name FROM pending_nodes ORDER BY pubkey",
+                        "SELECT key || value FROM settings ORDER BY key",
+                    ] {
+                        let mut stmt = conn.prepare(sql)?;
+                        let found = stmt.query_map([], |row| row.get(0))?;
+                        rows.extend(found.collect::<rusqlite::Result<Vec<String>>>()?);
+                    }
+                    Ok(rows)
+                };
+                assert_eq!(all(together)?, all(single)?, "seed {seed}");
+                // One leaves again, and its address is not the next one given.
+                let gone = format!("key-{}", random.gen_range(0..12));
+                assert_eq!(together.delete_node(&gone)?, single.delete_node(&gone)?);
+            }
+        }
+        assert_eq!(seen.len(), 3);
+        Ok(())
+    }
+
     #[test]
     fn devices_are_read_again_after_every_change() -> Result<()> {
         let path = std::env::temp_dir().join(format!("warren-dev-{}.db", rand::random::<u64>()));
@@ -1662,7 +1869,6 @@ mod tests {
 
     #[test]
     fn devices_that_arrive_together_share_no_name_or_address() -> Result<()> {
-        use std::collections::HashSet;
         let store = Store::open(":memory:")?;
         std::thread::scope(|threads| {
             for thread in 0..4 {
