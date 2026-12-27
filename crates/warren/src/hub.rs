@@ -11,6 +11,7 @@
 //! proxy auto-detects HTTP CONNECT, SOCKS5, and plain-HTTP on one port.
 
 mod address;
+mod geo;
 mod gzip;
 mod mesh;
 mod pool;
@@ -101,6 +102,8 @@ const SESSION_CAP: usize = 10_000;
 /// Cap on cached exit-IP geo lookups so rotating residential IPs cannot grow
 /// hub memory without bound.
 const GEO_CACHE_CAP: usize = 10_000;
+/// How long somebody who tests an exit waits for its country.
+const GEO_PATIENCE: Duration = Duration::from_secs(2);
 
 /// Bound on enrollment (control stream open + Hello) so a peer that finishes TLS
 /// then stalls cannot pin a connection + driver task indefinitely.
@@ -482,10 +485,32 @@ pub struct ProbeOk {
     pub latency_ms: Option<u32>,
 }
 
+impl ProbeOk {
+    fn located(&self) -> bool {
+        self.country.is_some() && self.city.is_some()
+    }
+
+    fn add_place(&mut self, (country, city): GeoLocation) {
+        self.country = self.country.take().or(country);
+        self.city = self.city.take().or(city);
+    }
+}
+
+/// Ends a task that nobody needs any more.
+struct AbortOnDrop(tokio::task::AbortHandle);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 struct UpstreamRuntime {
     stored: StdMutex<crate::store::StoredUpstream>,
     status: StdMutex<String>,
     exit: StdMutex<ProbeOk>,
+    /// The task that finds out where the exit is.
+    locating: StdMutex<Option<AbortOnDrop>>,
     last_checked: AtomicI64,
     last_error: StdMutex<Option<String>>,
     probe_fails: AtomicU32,
@@ -516,6 +541,7 @@ impl UpstreamRuntime {
             stored: StdMutex::new(stored),
             status: StdMutex::new(status.to_string()),
             exit: StdMutex::new(ProbeOk::default()),
+            locating: StdMutex::new(None),
             last_checked: AtomicI64::new(0),
             last_error: StdMutex::new(None),
             probe_fails: AtomicU32::new(0),
@@ -706,57 +732,95 @@ impl Hub {
         public_addr(given, self.public_ip.borrow().get(), port)
     }
 
-    async fn enrich_probe(&self, info: &mut ProbeOk, deadline: tokio::time::Instant) {
-        let Some(ip) = info.exit_ip.as_deref() else {
-            return;
-        };
-        if info.country.is_some() && info.city.is_some() {
-            return;
+    /// Where `ip` is, if that is known already.
+    async fn known_place(&self, ip: &str) -> Option<GeoLocation> {
+        let mut cache = self.geo_cache.lock().await;
+        cache.get_mut(ip).map(|(geo, seen)| {
+            *seen = Instant::now();
+            geo.clone()
+        })
+    }
+
+    /// Where `ip` is. What the service said is kept; if it can't be asked right
+    /// now, this takes until it can.
+    async fn place(&self, ip: &str) -> GeoLocation {
+        if let Some(geo) = self.known_place(ip).await {
+            return geo;
         }
-        let cached = {
-            let mut cache = self.geo_cache.lock().await;
-            cache.get_mut(ip).map(|(geo, seen)| {
-                *seen = Instant::now();
-                geo.clone()
-            })
+        let geo = (self.geo_lookup)(ip.to_string()).await.unwrap_or_default();
+        let mut cache = self.geo_cache.lock().await;
+        insert_geo_cache(&mut cache, ip.to_string(), geo.clone(), GEO_CACHE_CAP);
+        geo
+    }
+
+    /// Find out where an exit is whose address was just checked. An answer that
+    /// takes longer than `patience` is added when it comes.
+    async fn locate(
+        self: &Arc<Self>,
+        runtime: &Arc<UpstreamRuntime>,
+        info: &mut ProbeOk,
+        patience: Duration,
+    ) {
+        let Some(ip) = info.exit_ip.clone().filter(|_| !info.located()) else {
+            return;
         };
-        let geo = match cached {
-            Some(geo) => Some(geo),
-            None => {
-                let geo = tokio::time::timeout_at(
-                    deadline.min(tokio::time::Instant::now() + Duration::from_secs(2)),
-                    (self.geo_lookup)(ip.to_string()),
-                )
-                .await
-                .ok()
-                .flatten();
-                let mut cache = self.geo_cache.lock().await;
-                insert_geo_cache(
-                    &mut cache,
-                    ip.to_string(),
-                    geo.clone().unwrap_or_default(),
-                    GEO_CACHE_CAP,
-                );
-                geo
+        let (hub, exit) = (self.clone(), Arc::downgrade(runtime));
+        let task = tokio::spawn(async move {
+            let geo = hub.place(&ip).await;
+            if let Some(runtime) = exit.upgrade() {
+                let mut exit = runtime.exit.lock().unwrap();
+                if exit.exit_ip.as_ref() == Some(&ip) {
+                    exit.add_place(geo.clone());
+                }
             }
-        };
-        if let Some((country, city)) = geo {
-            info.country = info.country.take().or(country);
-            info.city = info.city.take().or(city);
+            geo
+        });
+        // One question per exit is enough, also when the service is silent.
+        let previous = runtime
+            .locating
+            .lock()
+            .unwrap()
+            .replace(AbortOnDrop(task.abort_handle()));
+        drop(previous);
+        if let Ok(Ok(geo)) = timeout(patience, task).await {
+            info.add_place(geo);
         }
     }
 
     /// Update injected health results without persisting transient health data.
-    pub(crate) async fn record_probe(&self, id: i64, mut result: Result<ProbeOk, String>) {
+    pub(crate) async fn record_probe(self: &Arc<Self>, id: i64, result: Result<ProbeOk, String>) {
         let Some(runtime) = self.upstreams.lock().await.get(&id).cloned() else {
             return;
         };
         let generation = runtime.generation.load(Ordering::Relaxed);
+        let _ = self
+            .finish_probe(&runtime, generation, result, GEO_PATIENCE)
+            .await;
+    }
+
+    /// Note what a check found out, and where the exit is, waiting up to
+    /// `patience` for an answer that isn't known yet.
+    async fn finish_probe(
+        self: &Arc<Self>,
+        runtime: &Arc<UpstreamRuntime>,
+        generation: u64,
+        mut result: Result<ProbeOk, String>,
+        patience: Duration,
+    ) -> Result<ProbeOk, String> {
         if let Ok(info) = &mut result {
-            self.enrich_probe(info, tokio::time::Instant::now() + Duration::from_secs(2))
-                .await;
+            if let Some(ip) = info.exit_ip.as_deref().filter(|_| !info.located()) {
+                // Before the exit is updated, so that it never lacks a country it had.
+                if let Some(geo) = self.known_place(ip).await {
+                    info.add_place(geo);
+                }
+            }
         }
-        self.apply_probe_result(&runtime, generation, result).await;
+        self.apply_probe_result(runtime, generation, result.clone())
+            .await;
+        if let Ok(info) = &mut result {
+            self.locate(runtime, info, patience).await;
+        }
+        result
     }
 
     /// Apply a finished probe's outcome to `runtime` if it is still the live
@@ -876,9 +940,10 @@ impl Hub {
     /// enabled before dialing, so queued probes for deleted or pruned upstreams
     /// never open network connections.
     async fn execute_probe(
-        &self,
+        self: &Arc<Self>,
         runtime: &Arc<UpstreamRuntime>,
         deadline: tokio::time::Instant,
+        patience: Duration,
     ) -> Result<ProbeOk, String> {
         let (spec, generation) = {
             let current = self.upstreams.lock().await;
@@ -897,22 +962,23 @@ impl Hub {
                 runtime.generation.load(Ordering::Relaxed),
             )
         };
-        let mut result = tokio::time::timeout_at(deadline, (self.probe)(spec))
+        let result = tokio::time::timeout_at(deadline, (self.probe)(spec))
             .await
             .unwrap_or_else(|_| Err("probe timed out".to_string()));
-        if let Ok(info) = &mut result {
-            self.enrich_probe(info, deadline).await;
-        }
-        self.apply_probe_result(runtime, generation, result.clone())
-            .await;
-        result
+        let patience =
+            patience.min(deadline.saturating_duration_since(tokio::time::Instant::now()));
+        self.finish_probe(runtime, generation, result, patience)
+            .await
     }
 
     /// Interactive single-upstream probe (used by `/api/upstreams/:id/test` and
     /// `/api/test-route`). Acquires `probe_slots` before `probe_lock` (matching
     /// background probes' lock order and bypassing `bg_probe_gate`) so it is
     /// not starved behind a bulk import.
-    async fn probe_one(&self, runtime: &Arc<UpstreamRuntime>) -> Result<ProbeOk, String> {
+    async fn probe_one(
+        self: &Arc<Self>,
+        runtime: &Arc<UpstreamRuntime>,
+    ) -> Result<ProbeOk, String> {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
         let (_slot, _running) = tokio::time::timeout_at(deadline, async {
             let slot = self
@@ -925,7 +991,7 @@ impl Hub {
         })
         .await
         .map_err(|_| "probe timed out".to_string())??;
-        self.execute_probe(runtime, deadline).await
+        self.execute_probe(runtime, deadline, GEO_PATIENCE).await
     }
 
     async fn probe_due(self: &Arc<Self>) -> usize {
@@ -970,9 +1036,11 @@ impl Hub {
                     return;
                 }
                 let _ = hub
+                    // The next one in line needn't wait for the country.
                     .execute_probe(
                         &runtime,
                         tokio::time::Instant::now() + Duration::from_secs(15),
+                        Duration::ZERO,
                     )
                     .await;
             });
@@ -1950,8 +2018,7 @@ async fn serve(
             })
         }),
         probe_target,
-        geo_lookup: geo_lookup
-            .unwrap_or_else(|| Arc::new(|ip| Box::pin(async move { geo_lookup_real(&ip).await }))),
+        geo_lookup: geo_lookup.unwrap_or_else(|| geo::lookup(|| TcpStream::connect(geo::SERVICE))),
         geo_cache: Mutex::new(HashMap::new()),
         probe_slots: Arc::new(tokio::sync::Semaphore::new(8)),
         bg_probe_gate: Mutex::new(()),
@@ -2288,13 +2355,12 @@ async fn handle_node_conn(stream: TcpStream, peer_ip: IpAddr, hub: Arc<Hub>) -> 
     // Geo-locate the node's IP from the hub (which has reliable connectivity),
     // rather than relying on the node to do it. Best-effort.
     let geo_info = info.clone();
-    let lookup = hub.geo_lookup.clone();
-    tokio::spawn(async move {
-        if let Some((country, city)) = lookup(peer_ip.to_string()).await {
-            let mut r = geo_info.lock().unwrap();
-            r.country = country;
-            r.city = city;
-        }
+    let geo_hub = hub.clone();
+    let locating = tokio::spawn(async move {
+        let (country, city) = geo_hub.place(&peer_ip.to_string()).await;
+        let mut r = geo_info.lock().unwrap();
+        r.country = country;
+        r.city = city;
     });
 
     let (mut rd, mut wr) = split(ctrl);
@@ -2382,6 +2448,7 @@ async fn handle_node_conn(stream: TcpStream, peer_ip: IpAddr, hub: Arc<Hub>) -> 
     };
 
     hub.remove_node(&node_id, conn_seq).await;
+    locating.abort();
     pinger.abort();
     writer.abort();
     ctrl_loop.abort();
@@ -3057,36 +3124,6 @@ async fn probe_stream<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
         latency_ms: Some(started.elapsed().as_millis().min(u32::MAX as u128) as u32),
         ..ProbeOk::default()
     })
-}
-
-/// Best-effort geo lookup from the hub through the existing ip-api service.
-async fn geo_lookup_real(ip: &str) -> Option<(Option<String>, Option<String>)> {
-    let connect = TcpStream::connect("ip-api.com:80");
-    let mut s = timeout(Duration::from_secs(8), connect).await.ok()?.ok()?;
-    let req = format!(
-        "GET /line/{ip}?fields=status,country,city HTTP/1.1\r\nHost: ip-api.com\r\nConnection: close\r\nUser-Agent: warren\r\n\r\n"
-    );
-    s.write_all(req.as_bytes()).await.ok()?;
-    // Bounded read: this is plaintext HTTP, so an on-path attacker controls the
-    // body; a tiny geo answer must not become an unbounded allocation.
-    let mut buf = Vec::new();
-    timeout(
-        Duration::from_secs(8),
-        s.take(64 * 1024).read_to_end(&mut buf),
-    )
-    .await
-    .ok()?
-    .ok()?;
-    let text = String::from_utf8_lossy(&buf);
-    let body = text.split("\r\n\r\n").nth(1)?;
-    let mut lines = body.lines().map(str::trim).filter(|l| !l.is_empty());
-    // fields=status,country,city -> first line is "success" or "fail".
-    if lines.next()? != "success" {
-        return None;
-    }
-    let country = lines.next().map(str::to_string).filter(|s| !s.is_empty());
-    let city = lines.next().map(str::to_string).filter(|s| !s.is_empty());
-    Some((country, city))
 }
 
 /// The certificate fingerprint of the hub that keeps its database at `db`.
@@ -5742,6 +5779,52 @@ mod tests {
             "healthy",
             "geo failure must not mark the upstream down"
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_exit_is_used_at_once_and_for_its_country_once_that_is_known() {
+        let store = Arc::new(crate::store::Store::open(":memory:").unwrap());
+        store.add_user("u", "p").unwrap();
+        let id = add_test_upstream(&store, "exit", 8080);
+        let mut hub = test_hub(
+            store,
+            Arc::new(|_| Box::pin(async { Err("unused".into()) })),
+        );
+        let asked = Arc::new(AtomicUsize::new(0));
+        let count = asked.clone();
+        // The service needs a minute.
+        Arc::get_mut(&mut hub).unwrap().geo_lookup = Arc::new(move |ip| {
+            count.fetch_add(1, Ordering::Relaxed);
+            Box::pin(async move {
+                tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+                Some((Some(format!("Land {ip}")), Some("City".into())))
+            })
+        });
+        hub.reload_upstreams().await.unwrap();
+        let checked = |ip: &str| {
+            Ok(ProbeOk {
+                exit_ip: Some(ip.into()),
+                ..ProbeOk::default()
+            })
+        };
+        hub.record_probe(id, checked("198.51.100.1")).await;
+        assert_eq!(hub.snapshot().await.len(), 1);
+        assert!(hub.snapshot_region("Land 198.51.100.1").await.is_empty());
+        tokio::time::sleep(std::time::Duration::from_secs(61)).await;
+        assert_eq!(hub.snapshot_region("Land 198.51.100.1").await.len(), 1);
+        // It leaves from elsewhere now, and before that is known, from elsewhere again.
+        for ip in ["198.51.100.2", "198.51.100.3"] {
+            hub.record_probe(id, checked(ip)).await;
+            assert!(hub.snapshot_region("Land 198.51.100.1").await.is_empty());
+        }
+        tokio::time::sleep(std::time::Duration::from_secs(120)).await;
+        assert!(hub.snapshot_region("Land 198.51.100.2").await.is_empty());
+        assert_eq!(hub.snapshot_region("Land 198.51.100.3").await.len(), 1);
+        // Back at the first one, which is known.
+        let before = asked.load(Ordering::Relaxed);
+        hub.record_probe(id, checked("198.51.100.1")).await;
+        assert_eq!(hub.snapshot_region("Land 198.51.100.1").await.len(), 1);
+        assert_eq!(asked.load(Ordering::Relaxed), before);
     }
 
     #[tokio::test(start_paused = true)]
