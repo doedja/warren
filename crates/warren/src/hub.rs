@@ -102,6 +102,11 @@ const SESSION_CAP: usize = 10_000;
 /// Cap on cached exit-IP geo lookups so rotating residential IPs cannot grow
 /// hub memory without bound.
 const GEO_CACHE_CAP: usize = 10_000;
+/// The longest a check of an external proxy takes.
+const PROBE_TIMEOUT: Duration = Duration::from_secs(15);
+/// A check that takes longer than this makes way for another one. So eight run at
+/// once, plus at most 60 that wait for a proxy that is slow or dead.
+const PROBE_SLOT_TIME: Duration = Duration::from_secs(2);
 /// How long somebody who tests an exit waits for its country.
 const GEO_PATIENCE: Duration = Duration::from_secs(2);
 /// An external proxy that passed a check at most this long (in seconds) before
@@ -1079,7 +1084,7 @@ impl Hub {
         self: &Arc<Self>,
         runtime: &Arc<UpstreamRuntime>,
     ) -> Result<ProbeOk, String> {
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+        let deadline = tokio::time::Instant::now() + PROBE_TIMEOUT;
         let (_slot, _running) = tokio::time::timeout_at(deadline, async {
             let slot = self
                 .probe_slots
@@ -1125,7 +1130,6 @@ impl Hub {
                     };
                     slot
                 };
-                let _slot = slot;
                 // Acquire `probe_lock` only after holding a slot (same order as
                 // `probe_one`); if an interactive probe is already running for
                 // this upstream, let it own the result instead of queuing.
@@ -1135,14 +1139,15 @@ impl Hub {
                 if !force && runtime.next_probe_at.load(Ordering::Relaxed) > unix_now() {
                     return;
                 }
-                let _ = hub
-                    // The next one in line needn't wait for the country.
-                    .execute_probe(
-                        &runtime,
-                        tokio::time::Instant::now() + Duration::from_secs(15),
-                        Duration::ZERO,
-                    )
-                    .await;
+                // The next one in line needn't wait for the country.
+                let deadline = tokio::time::Instant::now() + PROBE_TIMEOUT;
+                let mut check =
+                    std::pin::pin!(hub.execute_probe(&runtime, deadline, Duration::ZERO));
+                // Nor for one that doesn't answer.
+                if timeout(PROBE_SLOT_TIME, &mut check).await.is_err() {
+                    drop(slot);
+                    let _ = check.await;
+                }
             });
         }
         started
@@ -6114,6 +6119,45 @@ mod tests {
             3,
             "waiting on another probe is not a failed network probe"
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn dead_proxies_do_not_hold_up_the_checks_of_the_others() {
+        let store = Arc::new(crate::store::Store::open(":memory:").unwrap());
+        store.add_user("u", "p").unwrap();
+        for i in 0..200 {
+            add_test_upstream(&store, &format!("exit-{i}"), 8000 + i);
+        }
+        let running = Arc::new(AtomicUsize::new(0));
+        let most = Arc::new(AtomicUsize::new(0));
+        let (now, max) = (running.clone(), most.clone());
+        // Every other one never answers.
+        let hub = test_hub(
+            store,
+            Arc::new(move |spec| {
+                let (now, max) = (now.clone(), max.clone());
+                Box::pin(async move {
+                    max.fetch_max(now.fetch_add(1, Ordering::Relaxed) + 1, Ordering::Relaxed);
+                    let answer = if spec.port % 2 == 0 { 1 } else { 13 };
+                    tokio::time::sleep(std::time::Duration::from_secs(answer)).await;
+                    now.fetch_sub(1, Ordering::Relaxed);
+                    if answer == 1 {
+                        Ok(ProbeOk::default())
+                    } else {
+                        Err("timed out".into())
+                    }
+                })
+            }),
+        );
+        hub.reload_upstreams().await.unwrap();
+        hub.probe_due().await;
+        // Eight at a time without exception, this would take 175 s.
+        tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+        assert_eq!(hub.snapshot().await.len(), 100);
+        assert_eq!(running.load(Ordering::Relaxed), 0);
+        let most = most.load(Ordering::Relaxed);
+        assert!((16..=68).contains(&most), "{most}");
+        assert_eq!(hub.probe_slots.available_permits(), 8);
     }
 
     #[tokio::test]
