@@ -3,11 +3,11 @@
 use anyhow::{anyhow, bail, Context, Result};
 use base64::Engine;
 use percent_encoding::percent_decode_str;
-use std::{fmt, net::IpAddr, str::FromStr, time::Duration};
+use std::{fmt, io, net::IpAddr, str::FromStr, time::Duration};
 use thiserror::Error;
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf},
-    net::TcpStream,
+    net::{lookup_host, TcpSocket, TcpStream},
     time::timeout,
 };
 use tokio_rustls::{
@@ -15,7 +15,12 @@ use tokio_rustls::{
     TlsConnector,
 };
 
+use crate::files;
+
 const MAX_HTTP_HEAD: usize = 16 * 1024;
+
+/// Why a client can't use an external proxy right now. It isn't the proxy's fault.
+pub const FULL: &str = "the hub has too many connections open";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Scheme {
@@ -491,29 +496,62 @@ impl<T: AsyncRead + AsyncWrite> AsyncReadWrite for T {}
 /// Establish a target tunnel through an external proxy. The deadline covers
 /// DNS, TCP, TLS, and the full proxy handshake as one operation.
 pub async fn dial(spec: &UpstreamSpec, host: &str, port: u16, deadline: Duration) -> Result<Conn> {
-    timeout(deadline, dial_inner(spec, host, port))
+    timeout(deadline, dial_inner(spec, host, port, false))
         .await
         .map_err(|_| anyhow!("upstream dial timed out"))?
 }
 
-async fn connect(spec: &UpstreamSpec) -> Result<TcpStream> {
-    let stream = TcpStream::connect((spec.host.as_str(), spec.port))
+/// The same for a client. Fails with [`FULL`] if only the files are left that the
+/// hub keeps for itself.
+pub async fn dial_for_client(
+    spec: &UpstreamSpec,
+    host: &str,
+    port: u16,
+    deadline: Duration,
+) -> Result<Conn> {
+    timeout(deadline, dial_inner(spec, host, port, true))
         .await
-        .context("connect to upstream proxy")?;
-    let _ = stream.set_nodelay(true); // proxied bytes: no Nagle stalls
-    Ok(stream)
+        .map_err(|_| anyhow!("upstream dial timed out"))?
 }
 
-async fn dial_inner(spec: &UpstreamSpec, host: &str, port: u16) -> Result<Conn> {
+async fn connect(spec: &UpstreamSpec, for_client: bool) -> Result<TcpStream> {
+    const FAILED: &str = "connect to upstream proxy";
+    let addrs = lookup_host((spec.host.as_str(), spec.port)).await;
+    let mut last = io::Error::from(io::ErrorKind::NotFound);
+    for addr in addrs.context(FAILED)? {
+        let socket = match addr.ip() {
+            IpAddr::V4(_) => TcpSocket::new_v4(),
+            IpAddr::V6(_) => TcpSocket::new_v6(),
+        };
+        // Before it connects: a proxy that doesn't answer takes a while.
+        if for_client && socket.as_ref().is_ok_and(files::few_left) {
+            bail!(FULL);
+        }
+        let connected = match socket {
+            Ok(socket) => socket.connect(addr).await,
+            Err(error) => Err(error),
+        };
+        match connected {
+            Ok(stream) => {
+                let _ = stream.set_nodelay(true); // proxied bytes: no Nagle stalls
+                return Ok(stream);
+            }
+            Err(error) => last = error,
+        }
+    }
+    Err(last).context(FAILED)
+}
+
+async fn dial_inner(spec: &UpstreamSpec, host: &str, port: u16, for_client: bool) -> Result<Conn> {
     validate_target(host, port)?;
     if matches!(spec.scheme, Scheme::Socks4 | Scheme::Socks4a) {
-        return socks4_dial(spec, host, port).await;
+        return socks4_dial(spec, host, port, for_client).await;
     }
     if matches!(spec.scheme, Scheme::Socks5 | Scheme::Socks5h) {
-        return socks5_dial(spec, host, port).await;
+        return socks5_dial(spec, host, port, for_client).await;
     }
 
-    let stream = connect(spec).await?;
+    let stream = connect(spec, for_client).await?;
     if spec.scheme == Scheme::Https {
         let roots = RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
         crate::tls::init_crypto();
@@ -678,7 +716,7 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for PrefixedStream<S> {
     }
 }
 
-async fn socks4_dial(spec: &UpstreamSpec, host: &str, port: u16) -> Result<Conn> {
+async fn socks4_dial(spec: &UpstreamSpec, host: &str, port: u16, for_client: bool) -> Result<Conn> {
     if spec.password.as_deref().is_some_and(|p| !p.is_empty()) {
         bail!("socks4/socks4a do not support a password; use socks5 or socks5h");
     }
@@ -713,7 +751,7 @@ async fn socks4_dial(spec: &UpstreamSpec, host: &str, port: u16) -> Result<Conn>
         ([0, 0, 0, 1], Some(host.as_bytes()))
     };
 
-    let mut stream = connect(spec).await?;
+    let mut stream = connect(spec, for_client).await?;
     let mut request = vec![4, 1];
     request.extend_from_slice(&port.to_be_bytes());
     request.extend_from_slice(&address);
@@ -732,8 +770,8 @@ async fn socks4_dial(spec: &UpstreamSpec, host: &str, port: u16) -> Result<Conn>
     Ok(Box::new(stream))
 }
 
-async fn socks5_dial(spec: &UpstreamSpec, host: &str, port: u16) -> Result<Conn> {
-    let mut stream = connect(spec).await?;
+async fn socks5_dial(spec: &UpstreamSpec, host: &str, port: u16, for_client: bool) -> Result<Conn> {
+    let mut stream = connect(spec, for_client).await?;
 
     // RFC 1929 auth requires both username and a non-empty password
     let has_valid_credentials = spec
@@ -1126,7 +1164,7 @@ mod tests {
         let mut upstream = spec(Scheme::Socks5h, listener.local_addr().unwrap());
         upstream.username = Some("user".into());
         upstream.password = Some("secret".into());
-        assert!(connect(&upstream).await.unwrap().nodelay().unwrap());
+        assert!(connect(&upstream, false).await.unwrap().nodelay().unwrap());
         drop(listener.accept().await.unwrap());
 
         let server = tokio::spawn(async move {

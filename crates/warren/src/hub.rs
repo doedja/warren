@@ -1319,7 +1319,7 @@ impl Hub {
                     .map(|stream| Box::new(stream) as BoxExitIo)
             }
             ExitDialer::Upstream { spec, patience } => {
-                upstream::dial(spec, host, port, node_timeout.min(*patience))
+                upstream::dial_for_client(spec, host, port, node_timeout.min(*patience))
                     .await
                     .map(|stream| Box::new(stream) as BoxExitIo)
                     .map_err(|error| error.to_string())
@@ -1408,6 +1408,7 @@ impl Hub {
                 // Nothing listening on that port of the device itself says nothing
                 // about its internet connection; don't hold it against the exit.
                 Err(reason) if host == SELF_HOST => last = reason,
+                Err(reason) if reason == upstream::FULL => return Err(reason),
                 Err(reason) => {
                     exit.fails.fetch_add(1, Ordering::Relaxed);
                     exit.last_fail.store(unix_now(), Ordering::Relaxed);

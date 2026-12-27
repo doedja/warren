@@ -3,11 +3,38 @@
 
 use std::process::Command;
 
-/// Ask for as many as this, or for the second number where the system wants no
-/// more (macOS may). It also bounds the memory that connections take: a hub needs
-/// about 25 KB for each.
+/// More than this isn't asked for, and never more than the second number where
+/// the system wants no more (macOS may).
 #[cfg(unix)]
-const WANTED: [libc::rlim_t; 2] = [16_384, 10_240];
+const MOST: [libc::rlim_t; 2] = [16_384, 10_240];
+
+/// Connections may take a quarter of the computer's memory, and one takes up to
+/// about 32 KB. With 512 MB that makes 4,096: it's better to turn some away than
+/// to be stopped for the memory they take.
+#[cfg(unix)]
+fn that_fit_in(memory: u64) -> libc::rlim_t {
+    (memory / 4 / (32 << 10)) as libc::rlim_t
+}
+
+/// The computer's memory, or what a container may use of it.
+#[cfg(unix)]
+fn memory() -> Option<u64> {
+    // SAFETY: sysconf only looks a number up.
+    let [pages, size] = [libc::_SC_PHYS_PAGES, libc::_SC_PAGESIZE]
+        .map(|name| u64::try_from(unsafe { libc::sysconf(name) }).ok());
+    let container = [
+        "/sys/fs/cgroup/memory.max",
+        "/sys/fs/cgroup/memory/memory.limit_in_bytes",
+    ]
+    .iter()
+    .filter_map(|file| std::fs::read_to_string(file).ok()?.trim().parse().ok());
+    pages
+        .zip(size)
+        .map(|(pages, size)| pages.saturating_mul(size))
+        .into_iter()
+        .chain(container)
+        .min()
+}
 
 /// How many a hub keeps free of clients, for its devices, dashboard and database.
 /// An eighth, if it can't have many.
@@ -28,15 +55,16 @@ fn limit() -> Option<libc::rlimit> {
     (unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) } == 0).then_some(limit)
 }
 
-/// Let this program open many files, as far as the system allows it. What it can't
-/// have it does without.
+/// Let this program open many files, as far as the system allows it and the memory
+/// is enough. What it can't have it does without. It never gets less than it had.
 #[cfg(unix)]
 pub fn allow_many() {
     let Some(before) = limit() else { return };
     let before = BEFORE.get_or_init(|| before);
-    for wanted in WANTED {
+    let fit = memory().map_or(0, that_fit_in);
+    for most in MOST {
         let mut more = *before;
-        more.rlim_cur = wanted.min(before.rlim_max).max(before.rlim_cur);
+        more.rlim_cur = fit.min(most).min(before.rlim_max).max(before.rlim_cur);
         // SAFETY: setrlimit only reads the struct it is given.
         if unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &more) } == 0 {
             return;
@@ -89,7 +117,8 @@ mod tests {
         allow_many();
         allow_many();
         let (before, now) = (*BEFORE.get().unwrap(), limit().unwrap());
-        assert!(now.rlim_cur >= before.rlim_max.min(10_240));
+        let fit = that_fit_in(memory().unwrap());
+        assert!(now.rlim_cur >= before.rlim_max.min(fit).min(10_240));
         assert!(now.rlim_cur >= before.rlim_cur);
         assert_eq!(now.rlim_max, before.rlim_max, "it could go back up");
         let theirs = command("sh").args(["-c", "ulimit -n"]).output().unwrap();
@@ -99,5 +128,12 @@ mod tests {
             number => number.to_string(),
         };
         assert_eq!(theirs.trim(), before);
+    }
+
+    #[test]
+    fn a_small_computer_gets_a_smaller_limit() {
+        assert_eq!(that_fit_in(512 << 20), 4096);
+        assert!(that_fit_in(4 << 30) > MOST[0]);
+        assert!(memory().unwrap() > 64 << 20, "it's known");
     }
 }
