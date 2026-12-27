@@ -10,6 +10,7 @@
 //! startup; `--no-tls` drops to plaintext for localhost). The client-facing
 //! proxy auto-detects HTTP CONNECT, SOCKS5, and plain-HTTP on one port.
 
+mod gzip;
 mod mesh;
 mod session;
 
@@ -25,7 +26,7 @@ use axum::body::Bytes;
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::middleware::{self, Next};
-use axum::response::{Html, Response};
+use axum::response::Response;
 use axum::routing::{delete, get, patch, post};
 use axum::{Json, Router};
 use clap::Args;
@@ -3482,11 +3483,10 @@ fn admin_mutate_ok(headers: &HeaderMap, token: &str) -> Result<(), StatusCode> {
 
 /// The dashboard, or the sign-in page for anyone who isn't signed in.
 async fn dashboard(State(ctx): State<AdminCtx>, headers: HeaderMap) -> axum::response::Response {
-    use axum::response::IntoResponse;
     if !authed(&headers, &ctx.token) {
         return session::sign_in_page();
     }
-    Html(crate::admin_ui::DASHBOARD).into_response()
+    gzip::page(&headers).await
 }
 
 /// Admin API error serialized as JSON `{"error": "..."}` with the exact HTTP
@@ -3597,6 +3597,7 @@ fn admin_router(ctx: AdminCtx) -> Router {
         )
         .route("/metrics", get(api_metrics))
         .route("/api/logs", get(api_logs))
+        .layer(middleware::from_fn(gzip::answers))
         .layer(middleware::from_fn(no_store))
         .with_state(ctx)
 }
@@ -6638,6 +6639,133 @@ mod tests {
         let mut expected_pool = vec!["node:dev-b-id".to_string(), "node:dev-a-id".to_string()];
         expected_pool.extend(expected_ids.iter().map(|id| format!("up:{id}")));
         assert_eq!(pool_ids, expected_pool);
+    }
+
+    /// Ask with exactly these headers. The head in lower case without its date, and
+    /// the body as it came.
+    async fn raw_request(
+        address: std::net::SocketAddr,
+        request: &str,
+        headers: &[&str],
+        body: &str,
+    ) -> (String, Vec<u8>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut stream = tokio::net::TcpStream::connect(address).await.unwrap();
+        let headers = headers.join("\r\n");
+        let length = body.len();
+        let request = format!(
+            "{request} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\n\
+             Content-Length: {length}\r\nConnection: close\r\n{headers}\r\n\r\n{body}"
+        );
+        stream.write_all(request.as_bytes()).await.unwrap();
+        let mut answer = Vec::new();
+        stream.read_to_end(&mut answer).await.unwrap();
+        let end = answer.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+        let head = String::from_utf8(answer[..end].to_vec()).unwrap();
+        let head = head.to_ascii_lowercase();
+        let head: Vec<&str> = head.lines().filter(|l| !l.starts_with("date:")).collect();
+        (head.join("\n"), answer[end + 4..].to_vec())
+    }
+
+    fn gunzip(data: &[u8]) -> Vec<u8> {
+        use std::io::Read;
+        let mut plain = Vec::new();
+        flate2::read::GzDecoder::new(data)
+            .read_to_end(&mut plain)
+            .unwrap();
+        plain
+    }
+
+    #[tokio::test]
+    async fn only_the_dashboard_gets_compressed_answers() {
+        let store = Arc::new(crate::store::Store::open(":memory:").unwrap());
+        store.add_user("u", "p").unwrap();
+        for i in 0..20 {
+            add_test_upstream(&store, &format!("proxy-{i}"), 8300 + i);
+        }
+        let hub = test_hub(
+            store,
+            Arc::new(|_| Box::pin(async { Err("unused".into()) })),
+        );
+        hub.reload_upstreams().await.unwrap();
+        let address = start_admin(hub).await;
+        let token = base64::engine::general_purpose::STANDARD.encode("admin:secret");
+        let auth = format!("Authorization: Basic {token}");
+        let auth = auth.as_str();
+        let (admin, gzip) = ("X-Warren-Admin: 1", "Accept-Encoding: gzip, deflate");
+        let zipped = |head: &str| head.contains("\ncontent-encoding: gzip");
+
+        // Scripts get what they always got, to the byte, when either header is missing.
+        let (script, plain) = raw_request(address, "GET /api/pool", &[auth], "").await;
+        assert!(script.starts_with("http/1.1 200"));
+        assert!(!script.contains("vary") && !zipped(&script));
+        assert!(plain.starts_with(b"{\"exits\":["));
+        let curl = raw_request(address, "GET /api/pool", &[auth, gzip], "").await;
+        assert_eq!(curl, (script.clone(), plain.clone()));
+        for refusal in ["Accept-Encoding: br", "Accept-Encoding: gzip;q=0"] {
+            let (head, body) =
+                raw_request(address, "GET /api/pool", &[auth, admin, refusal], "").await;
+            assert_eq!(body, plain);
+            assert_eq!(head.replace("vary: accept-encoding\n", ""), script);
+            assert!(!zipped(&head));
+        }
+
+        // The dashboard gets the same, smaller.
+        let (head, body) = raw_request(address, "GET /api/pool", &[auth, admin, gzip], "").await;
+        assert!(head.starts_with("http/1.1 200") && zipped(&head));
+        assert!(head.contains("\nvary: accept-encoding"));
+        assert!(head.contains("\ncache-control: no-store"));
+        assert!(head.contains(&format!("\ncontent-length: {}", body.len())));
+        assert!(body.len() * 3 < plain.len());
+        assert_eq!(gunzip(&body), plain);
+
+        // Short answers, changes, and refusals stay as they are.
+        let (head, body) = raw_request(address, "GET /api/users", &[auth, admin, gzip], "").await;
+        assert!(!head.contains("vary") && !zipped(&head) && body.starts_with(b"["));
+        let list: String = (0..40)
+            .map(|i| format!("127.0.0.1:{}\n", 9000 + i))
+            .collect();
+        let import = serde_json::json!({"text": list, "dry_run": true}).to_string();
+        let post = "POST /api/upstreams/import";
+        let (head, body) = raw_request(address, post, &[auth, admin, gzip], &import).await;
+        assert!(head.starts_with("http/1.1 200") && body.len() > 1024);
+        assert!(!head.contains("vary") && !zipped(&head));
+        let refused = raw_request(address, "GET /api/pool", &[], "").await;
+        assert!(refused.0.starts_with("http/1.1 401"));
+        let same = raw_request(address, "GET /api/pool", &[admin, gzip], "").await;
+        assert_eq!(same, refused);
+    }
+
+    #[tokio::test]
+    async fn the_page_is_compressed_for_who_is_signed_in() {
+        let store = Arc::new(crate::store::Store::open(":memory:").unwrap());
+        let hub = test_hub(
+            store,
+            Arc::new(|_| Box::pin(async { Err("unused".into()) })),
+        );
+        let address = start_admin(hub).await;
+        let token = base64::engine::general_purpose::STANDARD.encode("admin:secret");
+        let auth = format!("Authorization: Basic {token}");
+        let gzip = "Accept-Encoding: gzip, deflate, br";
+        let page = crate::admin_ui::DASHBOARD.as_bytes();
+
+        let (head, body) = raw_request(address, "GET /", &[&auth], "").await;
+        assert!(head.contains("\nvary: accept-encoding") && !head.contains("content-encoding"));
+        assert!(body == page);
+        for _ in 0..2 {
+            let (head, body) = raw_request(address, "GET /", &[&auth, gzip], "").await;
+            assert!(head.contains("\nvary: accept-encoding"));
+            assert!(head.contains("\ncontent-encoding: gzip"));
+            assert!(head.contains("\ncontent-type: text/html; charset=utf-8"));
+            assert!(body.len() * 3 < page.len());
+            assert!(gunzip(&body) == page);
+        }
+
+        // The sign-in page is as it was, whatever was asked for.
+        let sign_in = raw_request(address, "GET /", &[], "").await;
+        assert!(sign_in.0.starts_with("http/1.1 401"));
+        assert_eq!(sign_in.1, crate::admin_ui::SIGN_IN.as_bytes());
+        assert_eq!(raw_request(address, "GET /", &[gzip], "").await, sign_in);
     }
 
     #[tokio::test]

@@ -42,6 +42,8 @@ socket2 = { version = "0.6", features = ["all"] }
 # Persistence + admin surface.
 rusqlite = { version = "0.43", features = ["bundled"] }
 axum = "0.7"
+# What the dashboard downloads. Only the Rust implementation, so no C compiler.
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 # Stream multiplexing on the node<->hub link: one connection carries the control
 # channel plus one logical stream per proxied request (replaces conn-per-request).
 yamux = "0.14.1"
