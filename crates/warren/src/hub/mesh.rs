@@ -46,6 +46,7 @@ pub(super) struct Caller {
     pub id: NodeId,
     pub name: String,
     dials: Places,
+    paused: splice::Paused,
 }
 
 impl Caller {
@@ -55,6 +56,7 @@ impl Caller {
             id,
             name,
             dials: Places::new(MAX_DIALS),
+            paused: splice::Paused::default(),
         }
     }
 }
@@ -131,7 +133,7 @@ async fn tcp(
         Err(reason) => return reply(&mut stream, ClientReply::Err { reason }).await,
     };
     reply(&mut stream, ClientReply::Ok).await?;
-    if let Ok((a, b)) = splice::serve(&mut stream, &mut connected.stream).await {
+    if let Ok((a, b)) = splice::serve(&mut stream, &mut connected.stream, &caller.paused).await {
         hub.add_exit_bytes(&connected.exit, "", a + b).await;
     }
     Ok(())
@@ -150,7 +152,8 @@ async fn udp(exit: Exit, mut stream: MuxStream, caller: &Caller, hub: &Arc<Hub>)
         Ok(mut relay) => {
             reply(&mut stream, ClientReply::Ok).await?;
             // Both ends speak UdpDatagram frames, so the hub only copies.
-            if let Ok((a, b)) = splice::serve(&mut stream, &mut relay.stream).await {
+            if let Ok((a, b)) = splice::serve(&mut stream, &mut relay.stream, &caller.paused).await
+            {
                 hub.add_exit_bytes(&relay.exit, "", a + b).await;
             }
             Ok(())

@@ -948,6 +948,7 @@ impl Agent {
         let modern = version >= warren_proto::CLIENT_MIN_VERSION;
         let _published = self.link.publish(modern.then(|| opener.clone()));
         let in_flight = self.in_flight.clone();
+        let paused = splice::Paused::default();
         let policy = config.policy;
         let (mut rd, mut wr) = split(ctrl);
         let (ntx, mut nrx) = mpsc::unbounded_channel::<NodeToHub>();
@@ -1010,9 +1011,11 @@ impl Agent {
                             // RAII guard so the count is decremented even if the
                             // dial task panics; drain accounting relies on it.
                             let guard = mux::InFlightGuard::new(in_flight.clone());
+                            let paused = paused.clone();
                             tokio::spawn(async move {
                                 let _g = guard;
-                                handle_dial(opener, conn_id, nonce, host, port, policy, ntx2).await;
+                                let dial = (conn_id, nonce, host, port);
+                                handle_dial(opener, dial, policy, ntx2, &paused).await;
                             });
                         }
                         HubToNode::UdpOpen { conn_id, nonce } => {
@@ -1104,15 +1107,12 @@ async fn fetch_public_info() -> Option<(String, Option<String>, Option<String>, 
     Some((ip, country, city, latency_ms))
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn handle_dial(
     opener: mux::Opener,
-    conn_id: u64,
-    nonce: u64,
-    host: String,
-    port: u16,
+    (conn_id, nonce, host, port): (u64, u64, String, u16),
     policy: Policy,
     ntx: mpsc::UnboundedSender<NodeToHub>,
+    paused: &splice::Paused,
 ) {
     // Dial the target from this node: this is the residential egress. Bounded:
     // the hub gives up at 15s, and a black-holed target would otherwise sit in
@@ -1161,7 +1161,7 @@ async fn handle_dial(
         return;
     }
 
-    let _ = splice::serve(&mut data, &mut target).await;
+    let _ = splice::serve(&mut data, &mut target, paused).await;
 }
 
 /// Serve a UDP relay for a SOCKS5 UDP ASSOCIATE: open the relay stream, then
