@@ -6563,6 +6563,31 @@ mod tests {
         assert!(!cache.contains_key("198.51.100.0"));
     }
 
+    /// The dashboard asks this way when it opens: it wants proxies added from the
+    /// command line to show up, but not the list.
+    #[tokio::test]
+    async fn head_of_api_upstreams_reloads_without_sending_the_list() {
+        let store = Arc::new(crate::store::Store::open(":memory:").unwrap());
+        store.add_user("u", "p").unwrap();
+        let hub = test_hub(
+            store.clone(),
+            Arc::new(|_| Box::pin(async { Err("unused".into()) })),
+        );
+        let address = start_admin(hub.clone()).await;
+        let id = add_test_upstream(&store, "added-elsewhere", 8300);
+
+        let (status, _, _) =
+            admin_request(address, "HEAD", "/api/upstreams", "", false, false).await;
+        assert_eq!(status, 401);
+        assert!(hub.upstreams.lock().await.is_empty());
+
+        let (status, _, body) =
+            admin_request(address, "HEAD", "/api/upstreams", "", true, false).await;
+        assert_eq!(status, 200);
+        assert_eq!(body, "");
+        assert!(hub.upstreams.lock().await.contains_key(&id));
+    }
+
     #[tokio::test]
     async fn api_upstreams_and_api_pool_return_deterministic_order() {
         let store = Arc::new(crate::store::Store::open(":memory:").unwrap());
