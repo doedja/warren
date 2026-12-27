@@ -460,7 +460,7 @@ mod tests {
     use rand::{Rng, SeedableRng};
     use tokio::io::{split, AsyncReadExt, AsyncWriteExt};
     use tokio::task::{yield_now, JoinHandle};
-    use tokio::time::{advance, timeout};
+    use tokio::time::{advance, sleep, timeout};
 
     use super::super::packet::Packet;
     use super::*;
@@ -807,6 +807,8 @@ mod tests {
     async fn server(stream: TcpStream, port: u16, size: usize, ending: Ending) -> bool {
         let (mut from, mut to) = split(stream);
         let answer = bytes(port, 0, size);
+        // Some read late, when there is no more room.
+        sleep(Duration::from_millis(u64::from(port % 3) * 500)).await;
         let send = async {
             let sent = to.write_all(&answer).await;
             sent.and(to.shutdown().await).is_ok()
