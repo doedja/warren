@@ -547,7 +547,8 @@ impl SmallHub {
         // A device starts with a TLS handshake. This isn't one, and hears so.
         let mut device = connect(self.devices);
         device.write_all(b"not a handshake").unwrap();
-        device.read(&mut [0]).expect("devices have to wait");
+        let heard = device.read(&mut [0]);
+        assert!(heard.is_ok(), "devices have to wait: {heard:?}");
     }
 }
 
