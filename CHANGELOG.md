@@ -14,8 +14,9 @@ Until then, old and new versions work together.
 ### Faster
 
 - **Browsing stays quick beside a large transfer.** Through an exit with
-  10 Mbit/s, a small page beside an upload takes about half a second instead of
-  more than one. The hub and devices on Linux do this.
+  10 Mbit/s, a small page then takes about half a second instead of almost one,
+  and at 40 Mbit/s a third instead of two thirds. The hub and devices on Linux do
+  this.
 - **Back in about a second after the hub restarts.** A device that had lost its hub
   a few times waited up to 37 seconds every time. Devices are also back within
   seconds after the computer wakes from sleep.
