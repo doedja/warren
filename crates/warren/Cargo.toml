@@ -44,7 +44,7 @@ rusqlite = { version = "0.43", features = ["bundled"] }
 axum = "0.7"
 # Stream multiplexing on the node<->hub link: one connection carries the control
 # channel plus one logical stream per proxied request (replaces conn-per-request).
-yamux = "0.13"
+yamux = "0.14.1"
 futures = "0.3"
 tokio-util = { version = "0.7", features = ["compat"] }
 

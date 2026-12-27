@@ -185,3 +185,164 @@ pub fn client(conn: Conn) -> (Opener, DriverHandle) {
     });
     (open_tx, DriverHandle(handle))
 }
+
+#[cfg(test)]
+mod tests {
+    use std::pin::Pin;
+    use std::sync::atomic::AtomicUsize;
+    use std::task::{Context, Wake, Waker};
+
+    use tokio::io::{split, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
+    use tokio::net::{TcpListener, TcpStream};
+    use tokio::task::JoinSet;
+    use tokio::time::{sleep, timeout};
+
+    use super::*;
+
+    /// Stands in for a task, and counts how often it was woken.
+    #[derive(Default)]
+    struct Task(AtomicUsize);
+
+    impl Wake for Task {
+        fn wake(self: Arc<Self>) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    impl Task {
+        fn new() -> (Arc<Task>, Waker) {
+            let task = Arc::new(Task::default());
+            (task.clone(), task.into())
+        }
+
+        fn woken(&self) -> usize {
+            self.0.load(Ordering::SeqCst)
+        }
+    }
+
+    /// A stream and its other end. Tasks of this test's only thread drive the
+    /// connection beneath, so nothing moves until the test waits.
+    async fn pair() -> (MuxStream, MuxStream, impl Sized) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let near = TcpStream::connect(listener.local_addr().unwrap());
+        let (near, far) = tokio::join!(near, listener.accept());
+        let (opener, one) = client(Conn::Plain(near.unwrap()));
+        let (mut streams, two) = server(Conn::Plain(far.unwrap().0));
+        let mut near = open(&opener).await.unwrap();
+        near.write_all(b"!").await.unwrap();
+        let mut far = streams.recv().await.unwrap();
+        assert_eq!(far.read_u8().await.unwrap(), b'!');
+        (near, far, (opener, streams, one, two))
+    }
+
+    /// Let the connection work until this is so. False if that never happens.
+    async fn becomes(mut so: impl FnMut() -> bool) -> bool {
+        for _ in 0..200 {
+            if so() {
+                return true;
+            }
+            sleep(Duration::from_millis(10)).await;
+        }
+        false
+    }
+
+    /// Write until there is no more room.
+    fn fill(stream: &mut MuxStream, cx: &mut Context<'_>) -> usize {
+        let mut written = 0;
+        while let Poll::Ready(done) = Pin::new(&mut *stream).poll_write(cx, &[7; 4096]) {
+            written += done.unwrap();
+            assert!(written < 1 << 20, "it never fills up");
+        }
+        written
+    }
+
+    /// Read all there is.
+    fn drain(stream: &mut MuxStream, cx: &mut Context<'_>) -> usize {
+        let mut buf = vec![0; 1 << 20];
+        let mut buf = ReadBuf::new(&mut buf);
+        while Pin::new(&mut *stream).poll_read(cx, &mut buf).is_ready() {}
+        buf.filled().len()
+    }
+
+    /// The halves of a stream may belong to two tasks: those of both control
+    /// streams and of UDP relays do. When one waits for room, the other must not
+    /// be woken in its place, or it sleeps for ever.
+    #[tokio::test]
+    async fn a_reader_does_not_take_the_writers_wakeup() {
+        type Wait = fn(&mut MuxStream, &mut Context<'_>) -> bool;
+        let waits: [(&str, Wait); 3] = [
+            ("write", |s, cx| {
+                Pin::new(s).poll_write(cx, b"x").is_pending()
+            }),
+            ("flush", |s, cx| Pin::new(s).poll_flush(cx).is_pending()),
+            ("close", |s, cx| Pin::new(s).poll_shutdown(cx).is_pending()),
+        ];
+        for (what, waits) in waits {
+            let (mut near, _far, _links) = pair().await;
+            let ((_, read), (writer, write)) = (Task::new(), Task::new());
+            let mut write = Context::from_waker(&write);
+            fill(&mut near, &mut write);
+            assert!(waits(&mut near, &mut write), "{what} had no reason to wait");
+            assert_eq!(drain(&mut near, &mut Context::from_waker(&read)), 0);
+            assert_eq!(writer.woken(), 0);
+            let woken = becomes(|| writer.woken() > 0).await;
+            assert!(woken, "{what} would sleep for ever");
+            let done = becomes(|| !waits(&mut near, &mut write)).await;
+            assert!(done, "{what} still has to wait");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_writer_does_not_take_the_readers_wakeup() {
+        let (mut near, mut far, _links) = pair().await;
+        // The other end sends all it may before it hears that some was read.
+        const WINDOW: usize = 256 * 1024;
+        let nobody = &mut Context::from_waker(Waker::noop());
+        let mut sent = 0;
+        let all = || {
+            sent += fill(&mut far, nobody);
+            sent == WINDOW
+        };
+        assert!(becomes(all).await);
+        sleep(Duration::from_millis(500)).await;
+        let ((reader, read), (_, write)) = (Task::new(), Task::new());
+        let mut read = Context::from_waker(&read);
+        let mut write = Context::from_waker(&write);
+        // Leave the reader no room to say so, and then ask for more room.
+        while fill(&mut near, &mut write) > 0 {}
+        assert_eq!(drain(&mut near, &mut read), WINDOW);
+        assert_eq!(fill(&mut near, &mut write), 0);
+        let more = || {
+            if reader.woken() > 0 {
+                drain(&mut near, &mut read);
+            }
+            fill(&mut far, nobody) > 0
+        };
+        assert!(becomes(more).await, "the other end was never told");
+    }
+
+    #[tokio::test]
+    async fn everything_arrives_with_a_task_for_each_half() {
+        const MESSAGES: u32 = 5000;
+        let (near, far, _links) = pair().await;
+        let mut tasks = JoinSet::new();
+        for stream in [near, far] {
+            let (mut read, mut write) = split(stream);
+            tasks.spawn(async move {
+                for n in 0..MESSAGES {
+                    write.write_u32(n).await.unwrap();
+                    write.flush().await.unwrap();
+                }
+                write.shutdown().await.unwrap();
+            });
+            tasks.spawn(async move {
+                for n in 0..MESSAGES {
+                    assert_eq!(read.read_u32().await.unwrap(), n);
+                }
+                assert_eq!(read.read(&mut [0]).await.unwrap(), 0);
+            });
+        }
+        let done = timeout(Duration::from_secs(20), tasks.join_all()).await;
+        assert!(done.is_ok(), "it stopped halfway");
+    }
+}
