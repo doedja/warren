@@ -1,16 +1,23 @@
-use crate::peers;
+use crate::peers::{self, DeviceRef};
 use crate::upstream::UpstreamSpec;
 use anyhow::Result;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior};
+use std::collections::HashMap;
 use std::fmt;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
 
 /// Persistent hub state. Upstream credentials are plaintext, like proxy-user
 /// passwords, so operators must protect `warren.db` from untrusted readers.
 pub struct Store {
     conn: Mutex<Connection>,
+    /// The devices as last read, and the state of the database they were read in.
+    devices: Mutex<Option<(Version, Arc<Devices>)>>,
 }
+
+/// Changes with every write to the database: the rows this connection has
+/// changed, and SQLite's count of commits by others (`warren approve`).
+type Version = (u64, i64);
 
 #[derive(Clone, PartialEq, Eq)]
 pub struct StoredUpstream {
@@ -47,6 +54,50 @@ pub struct StoredNode {
     pub access: bool,
     /// Host part of the device's address on the network, once it has one.
     pub addr: Option<u16>,
+}
+
+/// The approved devices, and quick ways to find one.
+#[derive(Default)]
+pub struct Devices {
+    pub all: Vec<StoredNode>,
+    by_label: HashMap<String, usize>,
+    by_addr: HashMap<u16, usize>,
+}
+
+impl Devices {
+    fn new(all: Vec<StoredNode>) -> Self {
+        let (mut by_label, mut by_addr) = (HashMap::new(), HashMap::new());
+        for (at, node) in all.iter().enumerate() {
+            // Before 0.6 two could join with names that differ too little. The
+            // first one has the name then, also while it is offline.
+            let since = |at: usize| (all[at].approved_at, all[at].addr);
+            let earlier = |has: &mut usize| {
+                if since(at) < since(*has) {
+                    *has = at;
+                }
+            };
+            by_label
+                .entry(peers::label(&node.name))
+                .and_modify(earlier)
+                .or_insert(at);
+            if let Some(addr) = node.addr {
+                by_addr.entry(addr).and_modify(earlier).or_insert(at);
+            }
+        }
+        Devices {
+            all,
+            by_label,
+            by_addr,
+        }
+    }
+
+    pub fn find(&self, device: &DeviceRef) -> Option<&StoredNode> {
+        let at = match device {
+            DeviceRef::Label(label) => self.by_label.get(label),
+            DeviceRef::Addr(addr) => self.by_addr.get(addr),
+        };
+        at.map(|at| &self.all[*at])
+    }
 }
 
 /// First device address handed out. Lower ones are reserved: 0 is the network,
@@ -120,6 +171,21 @@ fn upstream_id(conn: &Connection, spec: &UpstreamSpec) -> Result<Option<i64>> {
             |row| row.get(0),
         )
         .optional()?)
+}
+
+fn read_nodes(conn: &Connection) -> Result<Vec<StoredNode>> {
+    let mut stmt =
+        conn.prepare("SELECT pubkey, name, approved_at, COALESCE(access, 0), addr FROM node_keys")?;
+    let rows = stmt.query_map([], |row| {
+        Ok(StoredNode {
+            pubkey: row.get(0)?,
+            name: row.get(1)?,
+            approved_at: row.get(2)?,
+            access: row.get(3)?,
+            addr: row.get(4)?,
+        })
+    })?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
 /// Both exit kinds share a routing selector, including approved offline nodes.
@@ -271,6 +337,7 @@ impl Store {
         }
         Ok(Store {
             conn: Mutex::new(conn),
+            devices: Mutex::new(None),
         })
     }
 
@@ -855,21 +922,25 @@ impl Store {
         device_name_taken(&conn, name, pubkey)
     }
 
-    pub fn list_nodes(&self) -> Result<Vec<StoredNode>> {
+    /// The approved devices, read again only after something was written.
+    pub fn devices(&self) -> Result<Arc<Devices>> {
         let conn = self.conn.lock().unwrap();
-        let mut stmt = conn.prepare(
-            "SELECT pubkey, name, approved_at, COALESCE(access, 0), addr FROM node_keys",
-        )?;
-        let rows = stmt.query_map([], |row| {
-            Ok(StoredNode {
-                pubkey: row.get(0)?,
-                name: row.get(1)?,
-                approved_at: row.get(2)?,
-                access: row.get(3)?,
-                addr: row.get(4)?,
-            })
-        })?;
-        Ok(rows.collect::<rusqlite::Result<_>>()?)
+        // First, so that a change during the reading is noticed next time.
+        let others = conn
+            .prepare_cached("PRAGMA data_version")?
+            .query_row([], |row| row.get(0))?;
+        let version = (conn.total_changes(), others);
+        let mut kept = self.devices.lock().unwrap();
+        if let Some((_, devices)) = kept.as_ref().filter(|(at, _)| *at == version) {
+            return Ok(devices.clone());
+        }
+        let devices = Arc::new(Devices::new(read_nodes(&conn)?));
+        *kept = Some((version, devices.clone()));
+        Ok(devices)
+    }
+
+    pub fn list_nodes(&self) -> Result<Vec<StoredNode>> {
+        read_nodes(&self.conn.lock().unwrap())
     }
 
     /// May this device use the network? False for an unknown key.
@@ -1334,6 +1405,36 @@ mod tests {
     }
 
     #[test]
+    fn devices_are_read_again_after_every_change() -> Result<()> {
+        let path = std::env::temp_dir().join(format!("warren-dev-{}.db", rand::random::<u64>()));
+        let path = path.to_str().unwrap();
+        let store = Store::open(path)?;
+        let label = |name: &str| DeviceRef::Label(name.into());
+        assert!(store.devices()?.find(&label("home-pc")).is_none());
+        store.approve_node("a", "Home PC", true)?;
+        let addr = store.node_addr("a")?.unwrap();
+        let known = store.devices()?;
+        assert_eq!(known.find(&label("home-pc")).unwrap().pubkey, "a");
+        assert_eq!(known.find(&DeviceRef::Addr(addr)).unwrap().pubkey, "a");
+        assert!(Arc::ptr_eq(&known, &store.devices()?), "read again");
+
+        // By another process, like `warren approve`.
+        let other = Store::open(path)?;
+        other.approve_node("b", "phone", false)?;
+        let known = store.devices()?;
+        assert!(!known.find(&label("phone")).unwrap().access);
+        other.set_node_access("b", true)?;
+        assert!(store.devices()?.find(&label("phone")).unwrap().access);
+        assert!(store.rename_node("a", "attic")?);
+        assert!(store.devices()?.find(&label("home-pc")).is_none());
+        assert!(store.delete_node("b")?);
+        assert_eq!(store.devices()?.all, store.list_nodes()?);
+        assert!(store.devices()?.find(&label("phone")).is_none());
+        std::fs::remove_file(path)?;
+        Ok(())
+    }
+
+    #[test]
     fn devices_that_arrive_together_share_no_name_or_address() -> Result<()> {
         use std::collections::HashSet;
         let store = Store::open(":memory:")?;
@@ -1356,6 +1457,25 @@ mod tests {
         let addrs: HashSet<_> = nodes.iter().map(|n| n.addr.unwrap()).collect();
         assert_eq!((nodes.len(), labels.len(), addrs.len()), (100, 100, 100));
         Ok(())
+    }
+
+    #[test]
+    fn of_two_devices_with_one_label_the_first_has_it() {
+        let node = |pubkey: &str, name: &str, approved_at| StoredNode {
+            pubkey: pubkey.into(),
+            name: name.into(),
+            approved_at,
+            access: true,
+            addr: None,
+        };
+        let nodes = vec![
+            node("later", "home-pc", 2),
+            node("first", "home_pc", 1),
+            node("latest", "Home PC", 3),
+        ];
+        let found = Devices::new(nodes);
+        let found = found.find(&DeviceRef::Label("home-pc".into())).unwrap();
+        assert_eq!(found.pubkey, "first");
     }
 
     #[test]

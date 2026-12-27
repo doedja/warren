@@ -1,6 +1,7 @@
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-const MAX_FRAME: usize = 1 << 20;
+/// The longest message either side accepts, in bytes.
+pub const MAX_FRAME: usize = 1 << 20;
 
 pub async fn write_msg<W, T>(w: &mut W, msg: &T) -> std::io::Result<()>
 where

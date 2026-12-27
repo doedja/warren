@@ -487,6 +487,9 @@ fn render(status: &Status) -> String {
                 );
                 line(row.trim_end().to_string());
             }
+            if network.left_out > 0 {
+                line(format!("  and {} more, too many to list", network.left_out));
+            }
             line(String::new());
         }
         // An older hub, or one that was slow to answer.
@@ -578,6 +581,7 @@ mod tests {
                 hub_version: "0".into(),
                 dashboard_url: None,
                 dashboard_port: None,
+                left_out: 0,
                 me: Me {
                     name: "laptop".into(),
                     ip: Some([198, 19, 0, 2].into()),
