@@ -168,13 +168,16 @@ impl LinkConfig {
 /// Why the link ended or never came up.
 #[derive(Debug)]
 pub enum LinkEnd {
-    /// It worked and then closed, or we were asked to stop.
+    /// We were asked to stop.
     Closed,
     /// The hub is waiting for someone to approve this device.
     Waiting,
     /// Another device already uses this name.
     NameTaken,
+    /// It never came up.
     Failed(anyhow::Error),
+    /// It was up for this long and then broke.
+    Lost(anyhow::Error, Duration),
 }
 
 /// What the link learned that its owner should remember.
@@ -259,9 +262,9 @@ pub async fn run_agent(args: RunArgs) -> Result<()> {
                 backoff = Backoff::default();
             }
             end => {
-                let sleep = backoff.next_delay();
+                let sleep = backoff.after(&end);
                 let error = match end {
-                    LinkEnd::Failed(error) => format!("{error:#}"),
+                    LinkEnd::Failed(error) | LinkEnd::Lost(error, _) => format!("{error:#}"),
                     LinkEnd::NameTaken => format!(
                         "node name '{}' is already in use by another device; pass a unique --name",
                         config.name
@@ -619,13 +622,28 @@ fn spawn_signal_handler(tx: watch::Sender<bool>) {
 pub struct Backoff(Option<Instant>);
 
 impl Backoff {
-    pub fn next_delay(&mut self) -> Duration {
+    /// The longest wait, without the jitter.
+    const MOST: Duration = Duration::from_secs(30);
+
+    /// How long to wait now that a link has ended or didn't come up.
+    ///
+    /// The trouble of before is over if the link held for longer than anyone ever
+    /// waits. A shorter one doesn't count: a hub that lets a device in and breaks
+    /// right after would be asked again and again without a pause.
+    pub fn after(&mut self, end: &LinkEnd) -> Duration {
+        if matches!(end, LinkEnd::Lost(_, held) if *held >= Self::MOST) {
+            *self = Backoff::default();
+        }
+        self.next_delay()
+    }
+
+    fn next_delay(&mut self) -> Duration {
         let Some(since) = self.0 else {
             self.0 = Some(Instant::now());
             return Duration::ZERO;
         };
         let wait = since.elapsed() / 20;
-        let wait = wait.clamp(Duration::from_secs(1), Duration::from_secs(30));
+        let wait = wait.clamp(Duration::from_secs(1), Self::MOST);
         wait + wait.mul_f64(rand::thread_rng().gen_range(0.0..0.25))
     }
 
@@ -801,12 +819,13 @@ impl Agent {
                     if version > SHARE_ONLY_VERSION {
                         events.welcomed();
                     }
+                    let up = Instant::now();
                     return match self
                         .serve(config, version, (opener, ctrl, driver), way, shutdown)
                         .await
                     {
                         Ok(()) => LinkEnd::Closed,
-                        Err(error) => LinkEnd::Failed(error),
+                        Err(error) => LinkEnd::Lost(error, up.elapsed()),
                     };
                 }
                 Ok(Greeted::TooNew) if version > SHARE_ONLY_VERSION => {
@@ -1342,7 +1361,7 @@ fn current_platform() -> Platform {
 mod tests {
     use super::{
         drain_in_flight, node_run_argv, should_schedule_update, split_host_port, version_gt,
-        Backoff, RunArgs, DRAIN_BUDGET,
+        Backoff, LinkEnd, RunArgs, DRAIN_BUDGET,
     };
     #[cfg(unix)]
     use super::{sh_single_quote, unix_update_cmd, LinkConfig, Policy};
@@ -1511,9 +1530,54 @@ mod tests {
             let ms = backoff.next_delay().as_millis() as u64;
             assert!((base..=base + base / 4).contains(&ms), "{ms} at {at} s");
         }
-        // A new trouble starts from the beginning.
-        backoff = Backoff::default();
-        assert_eq!(backoff.next_delay(), Duration::ZERO);
+    }
+
+    /// How a device fares: each time a link comes up, or doesn't after some
+    /// seconds, holds for some more, and ends. The waits after each, in seconds.
+    async fn waits(attempts: impl Iterator<Item = (u64, Option<u64>)>) -> Vec<u64> {
+        let mut backoff = Backoff::default();
+        let mut waits = Vec::new();
+        for (takes, held) in attempts {
+            let lasted = takes + held.unwrap_or(0);
+            tokio::time::advance(Duration::from_secs(lasted)).await;
+            let error = anyhow::anyhow!("trouble");
+            let wait = backoff.after(&match held {
+                Some(held) => LinkEnd::Lost(error, Duration::from_secs(held)),
+                None => LinkEnd::Failed(error),
+            });
+            tokio::time::advance(wait).await;
+            waits.push(wait.as_secs());
+        }
+        waits
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_link_that_held_is_replaced_at_once_however_often_it_is_lost() {
+        let hourly = std::iter::repeat_n((0, Some(3600)), 10);
+        assert_eq!(waits(hourly).await, [0; 10]);
+        // Also after a long outage: 200 attempts of 10 s without an answer.
+        let outage = std::iter::repeat_n((10, None), 200);
+        let waits = waits(outage.chain([(0, Some(30)), (0, None)])).await;
+        assert!(waits[199] >= 30, "{waits:?}");
+        assert_eq!(waits[200..], [0, 1]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_hub_that_lets_a_device_in_and_cuts_it_off_is_asked_less_and_less() {
+        let mut backoff = Backoff::default();
+        let start = tokio::time::Instant::now();
+        let mut times = Vec::new();
+        while start.elapsed() < Duration::from_secs(3600) {
+            let cut = LinkEnd::Lost(anyhow::anyhow!("early eof"), Duration::from_millis(20));
+            tokio::time::advance(Duration::from_millis(20)).await;
+            tokio::time::advance(backoff.after(&cut)).await;
+            times.push(start.elapsed().as_secs());
+        }
+        // As often as one that refuses: about every second at first, then less.
+        let within = |from, to| times.iter().filter(|at| (from..to).contains(*at)).count();
+        assert!((25..=45).contains(&within(0, 60)), "{times:?}");
+        assert!((30..=48).contains(&within(60, 600)), "{times:?}");
+        assert!((75..=101).contains(&within(600, 3600)), "{times:?}");
     }
 
     #[tokio::test(start_paused = true)]

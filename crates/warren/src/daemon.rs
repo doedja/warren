@@ -208,11 +208,11 @@ impl Daemon {
 
     /// React to the end of a link, and say how long to wait before the next.
     fn after(&self, end: LinkEnd, config: &LinkConfig, backoff: &mut Backoff) -> Duration {
-        let reason = match end {
+        let reason = match &end {
             LinkEnd::Closed => {
                 self.link.set_state(LinkState::Connecting);
                 *backoff = Backoff::default();
-                return backoff.next_delay();
+                return Duration::ZERO;
             }
             LinkEnd::Waiting => return APPROVAL_POLL,
             LinkEnd::NameTaken if self.settings.borrow().auto_name => {
@@ -229,11 +229,11 @@ impl Daemon {
                 self.link.set_state(LinkState::Failed { reason });
                 return NAME_TAKEN_RETRY;
             }
-            LinkEnd::Failed(error) => explain(&error, config),
+            LinkEnd::Failed(error) | LinkEnd::Lost(error, _) => explain(error, config),
         };
         tracing::warn!(%reason, "not connected");
         self.link.set_state(LinkState::Failed { reason });
-        backoff.next_delay()
+        backoff.after(&end)
     }
 
     async fn serve_commands(self: &Arc<Self>, listener: &Arc<Listener>) -> Result<()> {
