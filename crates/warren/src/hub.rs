@@ -112,8 +112,10 @@ const GEO_PATIENCE: Duration = Duration::from_secs(2);
 /// An external proxy that passed a check at most this long (in seconds) before
 /// the hub started is used at once. It's checked again right away all the same.
 const RECENT_CHECK: i64 = 3600;
-/// How often passed checks are noted for the next start.
-const SAVE_CHECKS_EVERY: Duration = Duration::from_secs(300);
+/// How often it's noted for the next start which proxies have begun to work, and
+/// (every so many times) what else has changed about them.
+const SAVE_CHECKS_EVERY: Duration = Duration::from_secs(60);
+const SAVE_CHANGES_EVERY: u32 = 5;
 /// A note about a proxy on which nothing has changed gets this old, in seconds.
 const CHECK_NOTE_AGE: i64 = 900;
 
@@ -987,8 +989,13 @@ impl Hub {
         Ok(checks)
     }
 
-    /// Note which proxies pass their checks. `saved` is what the store has.
-    async fn save_checks(&self, saved: &mut HashMap<i64, UpstreamCheck>) -> Result<()> {
+    /// Note which proxies pass their checks. `saved` is what the store has. Without
+    /// `with_changes`, only those that have no note yet get one.
+    async fn save_checks(
+        &self,
+        saved: &mut HashMap<i64, UpstreamCheck>,
+        with_changes: bool,
+    ) -> Result<()> {
         let mut changes = Vec::new();
         {
             let upstreams = self.upstreams.lock().await;
@@ -1012,12 +1019,14 @@ impl Hub {
                 });
                 let changed = match (&passed, saved.get(id)) {
                     (None, None) => false,
+                    (Some(_), None) => true,
+                    (None, Some(_)) => with_changes,
                     (Some(now), Some(then)) => {
-                        now.exit_ip != then.exit_ip
-                            || now.country != then.country
-                            || now.checked - then.checked >= CHECK_NOTE_AGE
+                        with_changes
+                            && (now.exit_ip != then.exit_ip
+                                || now.country != then.country
+                                || now.checked - then.checked >= CHECK_NOTE_AGE)
                     }
-                    _ => true,
                 };
                 if changed {
                     changes.push((stored, passed));
@@ -2144,9 +2153,11 @@ async fn serve(
     });
     let save_hub = hub.clone();
     tokio::spawn(async move {
+        let mut turn = 0;
         loop {
             tokio::time::sleep(SAVE_CHECKS_EVERY).await;
-            if let Err(error) = save_hub.save_checks(&mut saved).await {
+            turn = (turn + 1) % SAVE_CHANGES_EVERY;
+            if let Err(error) = save_hub.save_checks(&mut saved, turn == 0).await {
                 tracing::warn!(%error, "could not note which proxies work");
             }
         }
@@ -5949,7 +5960,7 @@ mod tests {
         }
         tokio::time::sleep(std::time::Duration::from_secs(61)).await;
         let mut saved = HashMap::new();
-        hub.save_checks(&mut saved).await.unwrap();
+        hub.save_checks(&mut saved, true).await.unwrap();
         assert_eq!(saved, store.upstream_checks().unwrap());
         assert_eq!(saved.len(), 5);
         let spec = crate::upstream::parse_line("127.0.0.1:9", crate::upstream::Scheme::Http);
@@ -5988,7 +5999,7 @@ mod tests {
         assert_eq!(used(hub.snapshot_region("newland").await), ["works"]);
         // From now on it takes three failures again. Until then the note about the
         // last check it passed stays as it is.
-        hub.save_checks(&mut saved).await.unwrap();
+        hub.save_checks(&mut saved, true).await.unwrap();
         let note = store.upstream_checks().unwrap()[&ids[0]].clone();
         assert_eq!(note.country.as_deref(), Some("Newland"));
         let runtime = hub.upstreams.lock().await[&ids[0]].clone();
@@ -5998,13 +6009,13 @@ mod tests {
             if left == 1 {
                 let later = unix_now() + 2 * super::CHECK_NOTE_AGE;
                 runtime.last_checked.store(later, Ordering::Relaxed);
-                hub.save_checks(&mut saved).await.unwrap();
+                hub.save_checks(&mut saved, true).await.unwrap();
                 assert_eq!(store.upstream_checks().unwrap()[&ids[0]], note);
             }
         }
 
         // One that no longer passes is not in use after the next start.
-        hub.save_checks(&mut saved).await.unwrap();
+        hub.save_checks(&mut saved, true).await.unwrap();
         assert!(store.upstream_checks().unwrap().is_empty());
     }
 
@@ -6015,7 +6026,7 @@ mod tests {
         let id = add_test_upstream(&store, "exit", 8080);
         let hub = restarted_hub(&store, "Land").await;
         hub.record_probe(id, passed()).await;
-        hub.save_checks(&mut HashMap::new()).await.unwrap();
+        hub.save_checks(&mut HashMap::new(), false).await.unwrap();
         let hub = restarted_hub(&store, "Land").await;
         hub.recall_checks().await.unwrap();
         assert_eq!(hub.snapshot().await.len(), 1);
@@ -6032,11 +6043,17 @@ mod tests {
         let runtime = hub.upstreams.lock().await[&id].clone();
         let mut saved = HashMap::new();
         hub.record_probe(id, passed()).await;
-        for (later, written) in [(0, true), (300, false), (600, false), (900, true)] {
+        let seen = [
+            (0, false, true),
+            (300, true, false),
+            (900, false, false),
+            (900, true, true),
+        ];
+        for (later, changes, written) in seen {
             hub.record_probe(id, passed()).await;
             let checked = unix_now() + later;
             runtime.last_checked.store(checked, Ordering::Relaxed);
-            hub.save_checks(&mut saved).await.unwrap();
+            hub.save_checks(&mut saved, changes).await.unwrap();
             let note = &store.upstream_checks().unwrap()[&id];
             assert_eq!(note.checked == checked, written, "{later}");
         }
