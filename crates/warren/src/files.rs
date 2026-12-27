@@ -8,12 +8,12 @@ use std::process::Command;
 #[cfg(unix)]
 const MOST: [libc::rlim_t; 2] = [16_384, 10_240];
 
-/// Connections may take a quarter of the computer's memory, and one takes up to
-/// about 32 KB. With 512 MB that makes 4,096: it's better to turn some away than
-/// to be stopped for the memory they take.
+/// One for every 256 KB of memory, so 2,048 with 512 MB: it's better to turn some
+/// away than to be stopped for the memory they take. An open connection needs
+/// about 25 KB, but 200 if the client doesn't read what it asked for.
 #[cfg(unix)]
 fn that_fit_in(memory: u64) -> libc::rlim_t {
-    (memory / 4 / (32 << 10)) as libc::rlim_t
+    (memory / (256 << 10)) as libc::rlim_t
 }
 
 /// The computer's memory, or what a container may use of it.
@@ -132,8 +132,8 @@ mod tests {
 
     #[test]
     fn a_small_computer_gets_a_smaller_limit() {
-        assert_eq!(that_fit_in(512 << 20), 4096);
-        assert!(that_fit_in(4 << 30) > MOST[0]);
+        assert_eq!(that_fit_in(512 << 20), 2048);
+        assert_eq!(that_fit_in(4 << 30), MOST[0]);
         assert!(memory().unwrap() > 64 << 20, "it's known");
     }
 }
