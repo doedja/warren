@@ -30,6 +30,10 @@ use super::packet::Flow;
 /// microseconds away, so this is plenty for any speed.
 const BUFFER: usize = 128 * 1024;
 
+/// How often to ask a program for room that doesn't answer. It is on this computer,
+/// so once is nearly always enough.
+const ASK_AGAIN: smoltcp::time::Duration = smoltcp::time::Duration::from_secs(1);
+
 pub struct Tcp {
     inner: Mutex<Inner>,
     /// Something changed that may need packets sent.
@@ -244,6 +248,9 @@ impl Inner {
         if connection.rests() {
             return;
         }
+        if !connection.incoming.is_empty() {
+            connection.socket().set_keep_alive(None);
+        }
         std::mem::swap(&mut wire.incoming, &mut connection.incoming);
         connection.say_goodbye();
         iface.poll(now, wire, &mut connection.sockets);
@@ -252,7 +259,11 @@ impl Inner {
         }
         std::mem::swap(&mut wire.incoming, &mut connection.incoming);
         // At once if there was no room for all of it.
-        let next = iface.poll_at(now, &connection.sockets);
+        let mut next = iface.poll_at(now, &connection.sockets);
+        if next.is_none() && connection.waits_for_room() {
+            connection.socket().set_keep_alive(Some(ASK_AGAIN));
+            next = iface.poll_at(now, &connection.sockets);
+        }
         if let Some(at) = connection.timer.take() {
             self.timers.remove(&(at, id));
         }
@@ -278,6 +289,21 @@ impl Connection {
     fn rests(&mut self) -> bool {
         let over = self.socket().state() == tcp::State::TimeWait;
         over && !self.closing && self.incoming.is_empty()
+    }
+
+    /// There is something to send, but the program has no room. If smoltcp has no time
+    /// either at which to try again, both sides would wait for ever:
+    ///
+    /// Linux drops what doesn't fit and answers that there is no room. It doesn't note
+    /// that, and says nothing once there is. smoltcp 0.14.0 plans to ask again only if
+    /// nothing was under way when it heard. If something was, that is what it waits
+    /// for, and when it was lost, it finds that there is no room and plans nothing.
+    ///
+    /// Asking to keep the connection alive always gets an answer, with the room there
+    /// really is. After that, smoltcp goes on by itself.
+    fn waits_for_room(&mut self) -> bool {
+        let socket = self.socket();
+        socket.is_active() && socket.send_queue() > 0
     }
 
     /// Send the goodbye once it is time for it. True if that was now.
@@ -458,6 +484,7 @@ mod tests {
 
     use rand::rngs::StdRng;
     use rand::{Rng, SeedableRng};
+    use smoltcp::wire::{Ipv4Packet, TcpPacket};
     use tokio::io::{split, AsyncReadExt, AsyncWriteExt};
     use tokio::task::{yield_now, JoinHandle};
     use tokio::time::{advance, sleep, timeout};
@@ -636,6 +663,96 @@ mod tests {
         assert_eq!(kernel.socket(handle).recv_slice(&mut got), Ok(5));
     }
 
+    /// Linux drops what doesn't fit into a program's buffer and answers that there is
+    /// no room. It doesn't note that it said so, and says nothing more once there is.
+    fn no_room(packet: &[u8]) -> Vec<u8> {
+        let ip = Ipv4Packet::new_checked(packet).unwrap();
+        let sent = TcpPacket::new_checked(ip.payload()).unwrap();
+        let (from, to) = (ip.dst_addr(), ip.src_addr());
+        let length = ip.header_len() + sent.header_len();
+        let mut answer = packet[..length.into()].to_vec();
+        let mut ip = Ipv4Packet::new_unchecked(&mut answer);
+        ip.set_total_len(length.into());
+        ip.set_src_addr(from);
+        ip.set_dst_addr(to);
+        ip.fill_checksum();
+        let mut tcp = TcpPacket::new_unchecked(ip.payload_mut());
+        tcp.set_src_port(sent.dst_port());
+        tcp.set_dst_port(sent.src_port());
+        tcp.set_seq_number(sent.ack_number());
+        tcp.set_ack_number(sent.seq_number());
+        tcp.set_psh(false);
+        tcp.set_window_len(0);
+        tcp.fill_checksum(&from.into(), &to.into());
+        answer
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_program_that_had_no_room_is_asked_again() {
+        // Says so once or more often, still has none for a while, and with a goodbye
+        // to come after the data, from this side or from both.
+        for (answers, full_for, goodbyes) in [
+            (1, 0, 0),
+            (2, 0, 0),
+            (5, 0, 0),
+            (1, 10, 0),
+            (3, 0, 1),
+            (1, 3, 1),
+            (1, 0, 2),
+        ] {
+            let (mut kernel, tcp) = (Kernel::new(), Tcp::new(1500));
+            let (handle, mut stream) = connect(&mut kernel, &tcp, 1000);
+            // How long a packet takes is known by now.
+            stream.write_all(&[7; 1000]).await.unwrap();
+            carry(&mut kernel, &tcp);
+            if goodbyes == 2 {
+                kernel.socket(handle).close();
+                carry(&mut kernel, &tcp);
+            }
+            stream.write_all(&[7; 20_000]).await.unwrap();
+            let dropped = tcp.poll();
+            for _ in 0..answers {
+                let answer = no_room(&dropped[0]);
+                assert!(tcp.receive(&flow(&answer), &answer));
+            }
+            if goodbyes > 0 {
+                stream.shutdown().await.unwrap();
+            }
+            let room = Instant::now() + Duration::from_secs(full_for);
+            let mut got = 0;
+            let all = async {
+                while got < 21_000 {
+                    tcp.ready().await;
+                    for packet in tcp.poll() {
+                        if Instant::now() < room {
+                            let answer = no_room(&dropped[0]);
+                            assert!(tcp.receive(&flow(&answer), &answer));
+                        } else {
+                            kernel.wire.incoming.push_back(packet);
+                        }
+                    }
+                    if Instant::now() >= room {
+                        carry(&mut kernel, &tcp);
+                        let socket = kernel.socket(handle);
+                        got += socket.recv(|data| (data.len(), data.len())).unwrap();
+                    }
+                }
+            };
+            let began = Instant::now();
+            let arrived = timeout(Duration::from_secs(300), all).await.is_ok();
+            let case = format!("{answers} answers, full for {full_for} s, {goodbyes} goodbyes");
+            assert!(arrived, "stuck after {got} bytes: {case}");
+            // Not much later than there was room.
+            let late = began.elapsed().as_secs() - full_for;
+            assert!(late <= full_for + 1, "{late} s late: {case}");
+            // And then nobody is busy any more.
+            carry(&mut kernel, &tcp);
+            if goodbyes == 0 {
+                assert_eq!(remembered(&tcp)[2..], [0, 0], "{case}");
+            }
+        }
+    }
+
     #[tokio::test]
     async fn what_ends_badly_is_told_and_forgotten() {
         let (mut kernel, tcp) = (Kernel::new(), Tcp::new(1500));
@@ -773,7 +890,9 @@ mod tests {
             if connection.rests() {
                 continue;
             }
-            if let Some(at) = iface.poll_at(now, &connection.sockets) {
+            let next = iface.poll_at(now, &connection.sockets);
+            assert!(next.is_some() || !connection.waits_for_room());
+            if let Some(at) = next {
                 let timer = connection.timer.expect("no timer");
                 assert!(timer <= at, "{id} is late: {timer} instead of {at}");
                 assert!(timers.contains(&(timer, *id)));
