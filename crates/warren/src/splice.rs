@@ -14,8 +14,8 @@ use std::sync::{Arc, Mutex};
 use std::task::{ready, Context, Poll};
 
 use tokio::io::{copy_bidirectional, AsyncRead, AsyncWrite, ReadBuf};
-use tokio::sync::oneshot;
-use tokio::time::{sleep, Duration, Sleep};
+use tokio::sync::{oneshot, watch};
+use tokio::time::{sleep, Duration, Instant, Sleep};
 
 use crate::mux::MuxStream;
 
@@ -101,9 +101,38 @@ pub async fn serve<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin + ?Sized,
 {
+    carry(asks, answers, paused, None).await
+}
+
+/// The same, but once `stop` is true this also ends when nobody uses it.
+pub async fn serve_until<S>(
+    asks: &mut MuxStream,
+    answers: &mut S,
+    paused: &Paused,
+    stop: watch::Receiver<bool>,
+) where
+    S: AsyncRead + AsyncWrite + Unpin + ?Sized,
+{
+    let used = Used::default();
+    tokio::select! {
+        _ = carry(asks, answers, paused, Some(&used)) => {}
+        () = used.no_more(stop) => {}
+    }
+}
+
+async fn carry<S>(
+    asks: &mut MuxStream,
+    answers: &mut S,
+    paused: &Paused,
+    used: Option<&Used>,
+) -> io::Result<(u64, u64)>
+where
+    S: AsyncRead + AsyncWrite + Unpin + ?Sized,
+{
     let gone = AtomicBool::new(false);
     let mut asks = Asks {
         stream: asks,
+        used,
         gone: &gone,
         listens: true,
         finished: false,
@@ -117,8 +146,83 @@ where
     copy_bidirectional(&mut asks, &mut answers).await
 }
 
+/// Nobody uses a connection that got its answer and was silent for so long since.
+const SILENT: Duration = Duration::from_secs(5);
+/// So long if that was too little to be sure that it was the answer: a server also
+/// says something of its own when an encrypted connection begins, for example.
+const SILENT_IF_UNSURE: Duration = Duration::from_secs(20);
+const SURELY_AN_ANSWER: usize = 1024;
+
+/// What tells whether somebody uses a connection.
+pub struct Used(Mutex<LastUse>);
+
+struct LastUse {
+    /// When the last of an answer had been sent on.
+    at: Instant,
+    /// How much was answered since something was last asked.
+    answered: usize,
+    /// Part of it hasn't been sent on yet.
+    moving: bool,
+}
+
+impl Default for Used {
+    fn default() -> Self {
+        Used(Mutex::new(LastUse::now()))
+    }
+}
+
+impl LastUse {
+    fn now() -> LastUse {
+        LastUse {
+            at: Instant::now(),
+            answered: SURELY_AN_ANSWER,
+            moving: false,
+        }
+    }
+}
+
+impl Used {
+    /// Something moved, and that doesn't mean that something else is still to come.
+    pub fn now(&self) {
+        self.note(|last| *last = LastUse::now());
+    }
+
+    fn note(&self, change: impl FnOnce(&mut LastUse)) {
+        change(&mut self.0.lock().unwrap());
+    }
+
+    /// How long until nobody uses it, if nothing moves. `None` while an answer is
+    /// on its way.
+    fn left(&self) -> Option<Duration> {
+        let last = self.0.lock().unwrap();
+        let silent = match last.answered {
+            _ if last.moving => return None,
+            0 => return None,
+            SURELY_AN_ANSWER.. => SILENT,
+            _ => SILENT_IF_UNSURE,
+        };
+        Some(silent.saturating_sub(last.at.elapsed()))
+    }
+
+    /// Wait until `stop` is true and nobody uses the connection.
+    pub async fn no_more(&self, mut stop: watch::Receiver<bool>) {
+        if stop.wait_for(|stop| *stop).await.is_err() {
+            // It can't come any more.
+            std::future::pending::<()>().await;
+        }
+        loop {
+            match self.left() {
+                Some(Duration::ZERO) => return,
+                Some(left) => sleep(left).await,
+                None => sleep(SILENT).await,
+            }
+        }
+    }
+}
+
 struct Asks<'a> {
     stream: &'a mut MuxStream,
+    used: Option<&'a Used>,
     gone: &'a AtomicBool,
     /// Its side is still open.
     listens: bool,
@@ -143,6 +247,8 @@ impl AsyncRead for Asks<'_> {
             if !self.finished && self.stream.get_ref().is_closed() {
                 self.gone.store(true, Ordering::Relaxed);
             }
+        } else if let Some(used) = self.used {
+            used.note(|last| last.answered = 0);
         }
         Poll::Ready(Ok(()))
     }
@@ -154,7 +260,18 @@ impl AsyncWrite for Asks<'_> {
         cx: &mut Context<'_>,
         data: &[u8],
     ) -> Poll<io::Result<usize>> {
-        if let Poll::Ready(done) = Pin::new(&mut *self.stream).poll_write(cx, data) {
+        let written = Pin::new(&mut *self.stream).poll_write(cx, data);
+        if let Some(used) = self.used {
+            let size = match written {
+                Poll::Ready(Ok(size)) => size,
+                _ => 0,
+            };
+            used.note(|last| {
+                last.answered = last.answered.saturating_add(size);
+                last.moving = true;
+            });
+        }
+        if let Poll::Ready(done) = written {
             self.pause = None;
             return Poll::Ready(done);
         }
@@ -168,7 +285,11 @@ impl AsyncWrite for Asks<'_> {
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut *self.stream).poll_flush(cx)
+        ready!(Pin::new(&mut *self.stream).poll_flush(cx))?;
+        if let Some(used) = self.used {
+            used.note(|last| (last.at, last.moving) = (Instant::now(), false));
+        }
+        Poll::Ready(Ok(()))
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -278,6 +399,72 @@ mod tests {
         let served = timeout(PATIENCE, serving).await.unwrap().unwrap();
         let error = served.unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::ConnectionReset);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn when_told_to_stop_it_ends_as_soon_as_nobody_uses_it() {
+        let second = Duration::from_secs(1);
+        // What was asked and answered in bytes, how long before the stop, and how
+        // long it goes on after it. `None`: until the stop is over.
+        for (asked, answered, before, after) in [
+            // A browser's connection that isn't used, or was a moment ago.
+            (300, 5000, 6, Some(0)),
+            (300, 5000, 2, Some(3)),
+            // Nobody has asked for anything yet.
+            (0, 0, 60, Some(0)),
+            // A slow page, or a request that waits for news.
+            (300, 0, 0, None),
+            (300, 0, 60, None),
+            // The server may have said something before the answer, but not for ever.
+            (300, 500, 6, Some(14)),
+            (300, 500, 60, Some(0)),
+        ] {
+            let case = (asked, answered, before);
+            let (mut near, mut far, _link) = pair().await;
+            let (mut target, mut answers) = duplex(16 * 1024);
+            let (stop, told) = watch::channel(false);
+            let serving = tokio::spawn(async move {
+                serve_until(&mut far, &mut answers, &Paused::default(), told).await
+            });
+            if asked > 0 {
+                near.write_all(&vec![1; asked]).await.unwrap();
+                target.read_exact(&mut vec![0; asked]).await.unwrap();
+            }
+            if answered > 0 {
+                target.write_all(&vec![2; answered]).await.unwrap();
+                near.read_exact(&mut vec![0; answered]).await.unwrap();
+            }
+            sleep(second * before).await;
+            assert!(!serving.is_finished(), "{case:?} ended without a stop");
+            let start = Instant::now();
+            stop.send_replace(true);
+            let ended = timeout(second * 30, serving).await;
+            let took = ended.is_ok().then(|| start.elapsed().as_millis() / 1000);
+            assert_eq!(took, after, "{case:?}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_download_goes_on_after_the_stop_however_slowly_it_is_read() {
+        let (mut near, mut far, _link) = pair().await;
+        let (mut target, mut answers) = duplex(16 * 1024);
+        let (_stop, told) = watch::channel(true);
+        let serving = tokio::spawn(async move {
+            serve_until(&mut far, &mut answers, &Paused::default(), told).await
+        });
+        const SIZE: usize = 2_000_000;
+        tokio::spawn(async move {
+            target.write_all(&vec![7; SIZE]).await.unwrap();
+            target.shutdown().await.unwrap();
+        });
+        // More than fits on the way, and nobody reads for longer than the silence.
+        for _ in 0..4 {
+            sleep(SILENT * 3).await;
+            near.read_exact(&mut vec![0; SIZE / 4]).await.unwrap();
+        }
+        assert_eq!(near.read(&mut [0]).await.unwrap(), 0);
+        drop(near);
+        timeout(PATIENCE, serving).await.unwrap().unwrap();
     }
 
     #[tokio::test]

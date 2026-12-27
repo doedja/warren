@@ -40,14 +40,14 @@ use crate::mux;
 use crate::peers::dashboard;
 #[cfg(windows)]
 use crate::service::ps_single_quote;
-use crate::splice;
+use crate::splice::{self, Used};
 use crate::tls;
 use crate::udp_names::{Heard, Names};
 use crate::wire::{read_msg, write_msg};
 
 /// On SIGTERM/SIGINT the node stops taking new dials and waits up to this long
 /// for in-flight splices to finish before exiting, so a redeploy does not cut
-/// live requests.
+/// live requests. Those that nobody uses at the moment end at once.
 const DRAIN_BUDGET: Duration = Duration::from_secs(20);
 /// Window over which an auto-update is randomly delayed. A hub redeploy announces
 /// the new version to every auto-update node at once; without a stagger they would
@@ -1011,20 +1011,22 @@ impl Agent {
                             // RAII guard so the count is decremented even if the
                             // dial task panics; drain accounting relies on it.
                             let guard = mux::InFlightGuard::new(in_flight.clone());
+                            let stop = shutdown_rx.clone();
                             let paused = paused.clone();
                             tokio::spawn(async move {
                                 let _g = guard;
                                 let dial = (conn_id, nonce, host, port);
-                                handle_dial(opener, dial, policy, ntx2, &paused).await;
+                                handle_dial(opener, dial, policy, ntx2, &paused, stop).await;
                             });
                         }
                         HubToNode::UdpOpen { conn_id, nonce } => {
                             let opener = opener.clone();
                             let ntx2 = ntx.clone();
                             let guard = mux::InFlightGuard::new(in_flight.clone());
+                            let stop = shutdown_rx.clone();
                             tokio::spawn(async move {
                                 let _g = guard;
-                                handle_udp(opener, conn_id, nonce, policy, ntx2).await;
+                                handle_udp(opener, conn_id, nonce, policy, ntx2, stop).await;
                             });
                         }
                         HubToNode::HubVersion { version } => {
@@ -1113,6 +1115,7 @@ async fn handle_dial(
     policy: Policy,
     ntx: mpsc::UnboundedSender<NodeToHub>,
     paused: &splice::Paused,
+    stop: watch::Receiver<bool>,
 ) {
     // Dial the target from this node: this is the residential egress. Bounded:
     // the hub gives up at 15s, and a black-holed target would otherwise sit in
@@ -1161,7 +1164,7 @@ async fn handle_dial(
         return;
     }
 
-    let _ = splice::serve(&mut data, &mut target, paused).await;
+    splice::serve_until(&mut data, &mut target, paused, stop).await;
 }
 
 /// Serve a UDP relay for a SOCKS5 UDP ASSOCIATE: open the relay stream, then
@@ -1175,6 +1178,7 @@ async fn handle_udp(
     nonce: u64,
     policy: Policy,
     ntx: mpsc::UnboundedSender<NodeToHub>,
+    stop: watch::Receiver<bool>,
 ) {
     let mut stream = match mux::open(&opener).await {
         Ok(s) => s,
@@ -1216,11 +1220,15 @@ async fn handle_udp(
     // Both egress sockets funnel replies through one channel to a single writer,
     // so the stream's write half is never touched from two tasks at once.
     let (reply_tx, mut reply_rx) = mpsc::unbounded_channel::<UdpDatagram>();
+    // Who sent the last datagram doesn't tell whether another one is to come.
+    let used = Arc::new(Used::default());
+    let replied = used.clone();
     let writer = tokio::spawn(async move {
         while let Some(dg) = reply_rx.recv().await {
             if write_msg(&mut swr, &dg).await.is_err() {
                 break;
             }
+            replied.now();
         }
     });
     let lookup = |host: String| async move { egress::resolve(&host, 0).await };
@@ -1242,18 +1250,22 @@ async fn handle_udp(
             let _ = socket.send_to(&datagram.data, to).await;
         }
     };
+    let no_more = used.no_more(stop);
+    tokio::pin!(no_more);
     loop {
         let next = read_msg::<_, UdpDatagram>(&mut srd);
         tokio::pin!(next);
         let datagram = loop {
             tokio::select! {
                 datagram = &mut next => break datagram,
+                () = &mut no_more => break Err(std::io::ErrorKind::ConnectionAborted.into()),
                 waited = names.found() => for datagram in waited {
                     send(datagram).await;
                 },
             }
         };
         let Ok(datagram) = datagram else { break };
+        used.now();
         if let Some(datagram) = names.send(datagram) {
             send(datagram).await;
         }
@@ -1362,11 +1374,12 @@ fn current_platform() -> Platform {
 #[cfg(test)]
 mod tests {
     use super::{
-        drain_in_flight, node_run_argv, should_schedule_update, split_host_port, version_gt,
-        Backoff, LinkEnd, RunArgs, DRAIN_BUDGET,
+        drain_in_flight, handle_udp, mpsc, node_run_argv, read_msg, should_schedule_update,
+        split_host_port, version_gt, watch, write_msg, Backoff, DataHello, Greeting, LinkEnd,
+        Policy, RunArgs, UdpDatagram, DRAIN_BUDGET,
     };
     #[cfg(unix)]
-    use super::{sh_single_quote, unix_update_cmd, LinkConfig, Policy};
+    use super::{sh_single_quote, unix_update_cmd, LinkConfig};
     use std::sync::atomic::{AtomicU32, Ordering};
     use std::sync::Arc;
     use std::time::Duration;
@@ -1466,6 +1479,40 @@ mod tests {
         // Cleared at ~1s, well under the budget, and not instant.
         assert!(waited >= Duration::from_secs(1));
         assert!(waited < DRAIN_BUDGET);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_silent_udp_conversation_does_not_hold_up_a_stop() {
+        let second = Duration::from_secs(1);
+        // How long it was silent before the stop, and how long it goes on after.
+        for (silent, after) in [(60, 0), (2, 3)] {
+            let (opener, mut streams, _link) = crate::mux::tests::link().await;
+            let (ntx, _told) = mpsc::unbounded_channel();
+            let (stop, stopped) = watch::channel(false);
+            let policy = Policy::default();
+            let relay = tokio::spawn(handle_udp(opener, 1, 2, policy, ntx, stopped));
+            let mut hub = streams.recv().await.unwrap();
+            let hello = read_msg::<_, Greeting>(&mut hub).await.unwrap();
+            assert!(matches!(
+                hello,
+                Greeting::Data(DataHello { conn_id: 1, .. })
+            ));
+
+            // It was silent for long before, too.
+            tokio::time::sleep(second * 60).await;
+            let datagram = UdpDatagram {
+                host: "127.0.0.1".into(),
+                port: 9,
+                data: b"hello".to_vec(),
+            };
+            write_msg(&mut hub, &datagram).await.unwrap();
+            tokio::time::sleep(second * silent).await;
+            assert!(!relay.is_finished());
+            let start = tokio::time::Instant::now();
+            stop.send_replace(true);
+            relay.await.unwrap();
+            assert_eq!(start.elapsed().as_millis() / 1000, after);
+        }
     }
 
     // In-flight never clears: drain gives up after the budget elapses.
