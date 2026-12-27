@@ -14,7 +14,6 @@ use std::io;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::task::{Context, Poll};
-use std::time::Instant;
 
 use smoltcp::iface::{Config, Interface, SocketHandle, SocketSet};
 use smoltcp::phy::{self, Device, DeviceCapabilities, Medium};
@@ -23,7 +22,7 @@ use smoltcp::time::Instant as Time;
 use smoltcp::wire::{HardwareAddress, IpAddress, IpCidr, IpEndpoint, Ipv4Address};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::Notify;
-use tokio::time::Duration;
+use tokio::time::{Duration, Instant};
 
 use super::packet::Flow;
 
@@ -62,6 +61,8 @@ struct Connection {
     /// Is it among those that are `due`?
     due: bool,
     timer: Option<Time>,
+    /// Nothing more will be written; a goodbye is still to be sent.
+    finished: bool,
     /// The stream is gone; what is left is to say goodbye.
     closing: bool,
 }
@@ -140,6 +141,7 @@ impl Tcp {
             incoming: VecDeque::from([syn]),
             due: false,
             timer: None,
+            finished: false,
             closing: false,
         };
         inner.connections.insert(id, connection);
@@ -239,8 +241,15 @@ impl Inner {
             return;
         };
         connection.due = false;
+        if connection.rests() {
+            return;
+        }
         std::mem::swap(&mut wire.incoming, &mut connection.incoming);
+        connection.say_goodbye();
         iface.poll(now, wire, &mut connection.sockets);
+        if connection.say_goodbye() {
+            iface.poll(now, wire, &mut connection.sockets);
+        }
         std::mem::swap(&mut wire.incoming, &mut connection.incoming);
         // At once if there was no room for all of it.
         let next = iface.poll_at(now, &connection.sockets);
@@ -262,6 +271,35 @@ impl Inner {
 impl Connection {
     fn socket(&mut self) -> &mut tcp::Socket<'static> {
         self.sockets.get_mut(self.handle)
+    }
+
+    /// Said goodbye on both sides, but someone may still want to read. After ten
+    /// seconds smoltcp would throw away what they haven't.
+    fn rests(&mut self) -> bool {
+        let over = self.socket().state() == tcp::State::TimeWait;
+        over && !self.closing && self.incoming.is_empty()
+    }
+
+    /// Send the goodbye once it is time for it. True if that was now.
+    ///
+    /// Usually that is at once, behind the last data. But when the program said
+    /// goodbye first, smoltcp would from then on not hear that the program has room
+    /// again, and what is left to send could wait for seconds. So all of it has to
+    /// have arrived before.
+    fn say_goodbye(&mut self) -> bool {
+        let socket = self.socket();
+        let early = match socket.state() {
+            // The handshake comes first.
+            tcp::State::Listen | tcp::State::SynReceived => true,
+            tcp::State::CloseWait => socket.send_queue() > 0,
+            _ => false,
+        };
+        let now = self.finished && !early;
+        if now {
+            self.finished = false;
+            self.socket().close();
+        }
+        now
     }
 }
 
@@ -293,10 +331,14 @@ impl AsyncRead for TcpStream {
         match socket.state() {
             // Before the handshake is done there is nothing to read yet.
             tcp::State::SynReceived | tcp::State::Listen => {}
-            // Closed without a proper goodbye.
-            tcp::State::Closed => return Poll::Ready(Err(io::ErrorKind::ConnectionReset.into())),
-            _ if !socket.may_recv() => return Poll::Ready(Ok(())),
-            _ => {}
+            _ if socket.may_recv() => {}
+            _ => {
+                return Poll::Ready(match socket.peek(1) {
+                    // The program said goodbye, however long ago.
+                    Err(tcp::RecvError::Finished) => Ok(()),
+                    _ => Err(io::ErrorKind::ConnectionReset.into()),
+                });
+            }
         }
         socket.register_recv_waker(cx.waker());
         Poll::Pending
@@ -310,6 +352,9 @@ impl AsyncWrite for TcpStream {
         data: &[u8],
     ) -> Poll<io::Result<usize>> {
         let mut inner = self.tcp.lock();
+        if inner.connection(self.id).finished {
+            return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
+        }
         let socket = inner.socket(self.id);
         if socket.can_send() {
             let sent = socket
@@ -335,8 +380,7 @@ impl AsyncWrite for TcpStream {
 
     fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
         let mut inner = self.tcp.lock();
-        inner.socket(self.id).close();
-        inner.wake(self.id);
+        inner.wake(self.id).finished = true;
         drop(inner);
         self.tcp.changed.notify_one();
         Poll::Ready(Ok(()))
@@ -346,11 +390,12 @@ impl AsyncWrite for TcpStream {
 impl Drop for TcpStream {
     fn drop(&mut self) {
         let mut inner = self.tcp.lock();
+        let finished = inner.connection(self.id).finished;
         let socket = inner.socket(self.id);
         let new = matches!(socket.state(), tcp::State::Listen | tcp::State::SynReceived);
         // After a goodbye in both directions this lets it finish; otherwise the
         // other side has to learn that data was lost.
-        if new || socket.may_recv() || socket.may_send() {
+        if new || socket.may_recv() || (socket.may_send() && !finished) {
             socket.abort();
         }
         inner.wake(self.id).closing = true;
@@ -411,8 +456,11 @@ impl phy::TxToken for Tx<'_> {
 mod tests {
     use std::net::Ipv4Addr;
 
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use tokio::time::timeout;
+    use rand::rngs::StdRng;
+    use rand::{Rng, SeedableRng};
+    use tokio::io::{split, AsyncReadExt, AsyncWriteExt};
+    use tokio::task::{yield_now, JoinHandle};
+    use tokio::time::{advance, timeout};
 
     use super::super::packet::Packet;
     use super::*;
@@ -616,6 +664,84 @@ mod tests {
         assert_eq!(remembered(&tcp), [0; 4]);
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn a_program_that_said_goodbye_can_read_the_answer_late() {
+        let (mut kernel, tcp) = (Kernel::new(), Tcp::new(1500));
+        let (handle, mut stream) = connect(&mut kernel, &tcp, 1000);
+        kernel.socket(handle).close();
+        carry(&mut kernel, &tcp);
+        assert_eq!(stream.read(&mut [0]).await.unwrap(), 0);
+        // More than the program has room for.
+        stream.write_all(&[7; 100_000]).await.unwrap();
+        stream.shutdown().await.unwrap();
+        assert!(stream.write(&[7]).await.is_err());
+        drop(stream);
+        for _ in 0..20 {
+            advance(Duration::from_secs(1)).await;
+            carry(&mut kernel, &tcp);
+        }
+        // Once it reads, everything comes without another wait.
+        let mut got = 0;
+        while kernel.socket(handle).may_recv() {
+            got += kernel
+                .socket(handle)
+                .recv(|data| (data.len(), data.len()))
+                .unwrap();
+            carry(&mut kernel, &tcp);
+            assert!(
+                got == 100_000 || kernel.socket(handle).can_recv(),
+                "stuck at {got}"
+            );
+        }
+        assert_eq!(got, 100_000);
+        assert_eq!(remembered(&tcp), [0; 4]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn what_is_read_late_ends_as_it_was_sent() {
+        for goodbye in [true, false] {
+            let (mut kernel, tcp) = (Kernel::new(), Tcp::new(1500));
+            let (handle, mut stream) = connect(&mut kernel, &tcp, 1000);
+            stream.shutdown().await.unwrap();
+            carry(&mut kernel, &tcp);
+            kernel.socket(handle).send_slice(b"hello").unwrap();
+            if goodbye {
+                kernel.socket(handle).close();
+            }
+            carry(&mut kernel, &tcp);
+            if !goodbye {
+                kernel.socket(handle).abort();
+                carry(&mut kernel, &tcp);
+            }
+            // Long enough for smoltcp to forget it.
+            for _ in 0..30 {
+                advance(Duration::from_secs(1)).await;
+                tcp.poll();
+            }
+            let mut all = Vec::new();
+            let read = stream.read_to_end(&mut all).await;
+            assert_eq!(read.is_ok(), goodbye, "{read:?}");
+            assert!(!goodbye || all == b"hello");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_goodbye_at_once_is_no_refusal() {
+        let (mut kernel, tcp) = (Kernel::new(), Tcp::new(1500));
+        let handle = kernel.connect(1000);
+        let syn = carry(&mut kernel, &tcp).pop().unwrap();
+        let mut stream = tcp.accept(flow(&syn), syn).unwrap();
+        stream.shutdown().await.unwrap();
+        carry(&mut kernel, &tcp);
+        assert_eq!(kernel.socket(handle).state(), tcp::State::CloseWait);
+        kernel.socket(handle).send_slice(b"hello").unwrap();
+        kernel.socket(handle).close();
+        carry(&mut kernel, &tcp);
+        let mut all = Vec::new();
+        stream.read_to_end(&mut all).await.unwrap();
+        assert_eq!(all, b"hello");
+    }
+
     #[tokio::test]
     async fn an_idle_connection_costs_the_others_nothing() {
         let (mut kernel, tcp) = (Kernel::new(), Tcp::new(1500));
@@ -625,4 +751,233 @@ mod tests {
         stream.write_all(b"hello").await.unwrap();
         assert_eq!(remembered(&tcp)[2..], [1, 0]);
     }
+
+    /// Nobody may have something to do and neither a turn nor a timer for it.
+    fn check_turns(tcp: &Tcp) {
+        let mut inner = tcp.lock();
+        let now = inner.now();
+        let Inner {
+            iface,
+            connections,
+            due,
+            timers,
+            ..
+        } = &mut *inner;
+        let waiting = connections.values().filter(|c| c.due).count();
+        assert_eq!(due.len(), waiting);
+        assert!(due.iter().all(|id| connections[id].due));
+        let timed = connections.values().filter(|c| c.timer.is_some()).count();
+        assert_eq!(timers.len(), timed);
+        for (id, connection) in connections.iter_mut().filter(|(_, c)| !c.due) {
+            assert!(connection.incoming.is_empty(), "{id} has packets waiting");
+            if connection.rests() {
+                continue;
+            }
+            if let Some(at) = iface.poll_at(now, &connection.sockets) {
+                let timer = connection.timer.expect("no timer");
+                assert!(timer <= at, "{id} is late: {timer} instead of {at}");
+                assert!(timers.contains(&(timer, *id)));
+            }
+        }
+    }
+
+    /// The nth byte of what a connection carries.
+    fn byte(port: u16, n: usize) -> u8 {
+        (n as u32 * 31 + n as u32 / 251 + u32::from(port)) as u8
+    }
+
+    fn bytes(port: u16, from: usize, to: usize) -> Vec<u8> {
+        (from..to).map(|n| byte(port, n)).collect()
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Ending {
+        /// The program closes its side first, and is answered after that.
+        Program,
+        /// The other end does, and the program goes on sending.
+        Server,
+        Both,
+        /// This end is dropped with data under way.
+        Dropped,
+        /// The program gives up with data under way.
+        Reset,
+    }
+
+    /// What is behind an accepted connection: sends and reads `size` bytes.
+    async fn server(stream: TcpStream, port: u16, size: usize, ending: Ending) -> bool {
+        let (mut from, mut to) = split(stream);
+        let answer = bytes(port, 0, size);
+        let send = async {
+            let sent = to.write_all(&answer).await;
+            sent.and(to.shutdown().await).is_ok()
+        };
+        let mut all = Vec::new();
+        match ending {
+            Ending::Program => {
+                from.read_to_end(&mut all).await.is_ok() && send.await && all == answer
+            }
+            Ending::Server => {
+                send.await && from.read_to_end(&mut all).await.is_ok() && all == answer
+            }
+            Ending::Both => {
+                let (sent, read) = tokio::join!(send, from.read_to_end(&mut all));
+                sent && read.is_ok() && all == answer
+            }
+            Ending::Dropped => from.read_exact(&mut vec![0; size / 2]).await.is_ok(),
+            Ending::Reset => {
+                let (_, read) = tokio::join!(send, from.read_to_end(&mut all));
+                read.is_err()
+            }
+        }
+    }
+
+    /// A program with a connection.
+    struct Program {
+        handle: SocketHandle,
+        port: u16,
+        size: usize,
+        ending: Ending,
+        sent: usize,
+        got: usize,
+        done: bool,
+    }
+
+    impl Program {
+        /// Send or read a little, as much as `n`.
+        fn go_on(&mut self, socket: &mut tcp::Socket<'static>, n: usize) {
+            let &mut Program { port, size, .. } = self;
+            if self.ending == Ending::Reset && self.got > size / 2 {
+                socket.abort();
+                self.done = true;
+            }
+            if self.done || socket.state() == tcp::State::SynSent {
+                return;
+            }
+            if socket.can_recv() {
+                let mut data = vec![0; n];
+                let read = socket.recv_slice(&mut data).unwrap();
+                assert_eq!(data[..read], bytes(port, self.got, self.got + read));
+                self.got += read;
+            }
+            let answered = self.got == size && !socket.may_recv();
+            let waits = self.ending == Ending::Server && !answered;
+            // One that will reset never gets to say goodbye.
+            let all = size - usize::from(self.ending == Ending::Reset);
+            if !waits && self.sent < all && socket.can_send() {
+                let data = bytes(port, self.sent, all.min(self.sent + n));
+                self.sent += socket.send_slice(&data).unwrap();
+                if self.sent == size {
+                    socket.close();
+                }
+            }
+            let cut = self.ending == Ending::Dropped && !socket.is_open();
+            self.done = cut || (self.sent == size && answered);
+        }
+    }
+
+    /// Many connections at once, with packets, reads, writes, endings and time in
+    /// random order, and some packets lost.
+    async fn in_random_order(seed: u64) {
+        let mut rng = StdRng::seed_from_u64(seed);
+        let (mut kernel, tcp) = (Kernel::new(), Tcp::new(1500));
+        let mut programs: Vec<Program> = Vec::new();
+        let mut servers: HashMap<u16, JoinHandle<bool>> = HashMap::new();
+        let mut last = 0;
+        let (mut there, mut back) = (VecDeque::new(), VecDeque::new());
+        const ENDINGS: [Ending; 5] = [
+            Ending::Program,
+            Ending::Server,
+            Ending::Both,
+            Ending::Dropped,
+            Ending::Reset,
+        ];
+        const ALL: u16 = 40;
+        for step in 0.. {
+            assert!(step < 2_000_000, "seed {seed}: never done");
+            match rng.gen_range(0..9) {
+                0 if last < ALL => {
+                    last += 1;
+                    let size = rng.gen_range(1..if last % 7 == 0 { 400_000 } else { 9000 });
+                    programs.push(Program {
+                        handle: kernel.connect(last),
+                        port: last,
+                        size,
+                        ending: ENDINGS[last as usize % 5],
+                        sent: 0,
+                        got: 0,
+                        done: false,
+                    });
+                }
+                0 | 1 => there.extend(kernel.poll()),
+                2 | 3 => back.extend(tcp.poll()),
+                4 | 5 => {
+                    let forth = rng.gen();
+                    let queue = if forth { &mut there } else { &mut back };
+                    for _ in 0..rng.gen_range(0..50) {
+                        let Some(packet) = queue.pop_front() else {
+                            break;
+                        };
+                        // Only data, and not where goodbyes are said: smoltcp 0.14.0 may
+                        // not repeat one when packets are lost around it.
+                        let flow = flow(&packet);
+                        let port = if forth { flow.src } else { flow.dst }.port();
+                        let Program { size, ending, .. } = programs[port as usize - 1];
+                        let resets = matches!(ending, Ending::Dropped | Ending::Reset);
+                        let goodbye = packet[33] & 0b101 != 0;
+                        let data = packet.len() > 20 + usize::from(packet[32] >> 4) * 4;
+                        if resets && data && !goodbye && rng.gen_ratio(1, 50) {
+                            continue; // lost
+                        }
+                        if !forth {
+                            kernel.wire.incoming.push_back(packet);
+                            continue;
+                        }
+                        let new = !tcp.receive(&flow, &packet);
+                        if new && Packet::parse(&packet).unwrap().opens_tcp() {
+                            let stream = tcp.accept(flow, packet).unwrap();
+                            let server = tokio::spawn(server(stream, port, size, ending));
+                            // One that was accepted can't come again.
+                            assert!(servers.insert(port, server).is_none());
+                        }
+                    }
+                }
+                6 | 7 if !programs.is_empty() => {
+                    let program = rng.gen_range(0..programs.len());
+                    let n = rng.gen_range(1..20_000);
+                    let program = &mut programs[program];
+                    program.go_on(kernel.sockets.get_mut(program.handle), n);
+                }
+                8 => {
+                    // A real kernel would keep what a program hasn't read.
+                    for program in &mut programs {
+                        let socket = kernel.sockets.get_mut::<tcp::Socket>(program.handle);
+                        if socket.state() == tcp::State::TimeWait {
+                            program.go_on(socket, 1 << 20);
+                        }
+                    }
+                    let ms = if rng.gen_ratio(1, 50) { 2000 } else { 5 };
+                    advance(Duration::from_millis(rng.gen_range(0..ms))).await;
+                }
+                _ => yield_now().await,
+            }
+            check_turns(&tcp);
+            let done = || programs.iter().all(|p| p.done);
+            if last == ALL && remembered(&tcp)[0] == 0 && step % 100 == 0 && done() {
+                break;
+            }
+        }
+        assert_eq!(remembered(&tcp), [0; 4]);
+        assert_eq!(servers.len(), ALL as usize);
+        for (port, server) in servers {
+            assert!(server.await.unwrap(), "seed {seed}, {port}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn nobody_is_left_without_a_turn_whatever_the_order() {
+        for seed in 0..SEEDS {
+            in_random_order(seed).await;
+        }
+    }
+    const SEEDS: u64 = 10;
 }
