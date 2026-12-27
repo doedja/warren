@@ -141,7 +141,14 @@ pub async fn lost(local: SocketAddr, remote: SocketAddr, silence: Duration) -> &
 async fn has_moved(local: SocketAddr, remote: SocketAddr) -> bool {
     let mut own = local;
     own.set_port(0);
-    std::net::UdpSocket::bind(own).is_err() && way(remote).await.is_some()
+    let bound = std::net::UdpSocket::bind(own);
+    is_gone(bound.err().map(|e| e.kind())) && way(remote).await.is_some()
+}
+
+/// Does this answer to using an address say that this computer doesn't have it?
+/// It can also fail with too many files open, and then the link is still fine.
+fn is_gone(error: Option<io::ErrorKind>) -> bool {
+    error == Some(io::ErrorKind::AddrNotAvailable)
 }
 
 /// Wait until this computer gets a way to `remote`, or another one than it has
@@ -616,6 +623,24 @@ mod tests {
         assert!(!slept_through(secs(75), &mut slept, secs(2200)));
         // The two clocks are read one after the other.
         assert!(!slept_through(secs(75), &mut slept, secs(2199)));
+    }
+
+    /// What the system itself says, on every one this is tested on.
+    #[test]
+    fn only_a_missing_address_means_that_it_is_gone() {
+        let bind = |ip: &str| {
+            let ip: IpAddr = ip.parse().unwrap();
+            std::net::UdpSocket::bind((ip, 0)).err().map(|e| e.kind())
+        };
+        assert!(!is_gone(bind("127.0.0.1")));
+        assert!(is_gone(bind("198.51.100.1")), "nobody has this one");
+        if bind("::1").is_none() {
+            assert!(is_gone(bind("2001:db8::1")));
+        }
+        // Too many open files, in the numbers of Unix and of Windows.
+        for number in [24, 10024] {
+            assert!(!is_gone(Some(io::Error::from_raw_os_error(number).kind())));
+        }
     }
 
     /// For real, on every system this is tested on: the clock and the sockets are
