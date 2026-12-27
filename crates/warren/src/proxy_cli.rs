@@ -5,6 +5,7 @@ use crate::upstream::{parse_list, ParseError, Scheme, UpstreamSpec};
 use anyhow::{Context, Result};
 use std::collections::{HashMap, HashSet};
 use std::io::{self, Read};
+use std::time::{Duration, Instant};
 
 /// Import proxies from a file or stdin.
 pub fn import_proxies(
@@ -35,9 +36,15 @@ pub fn import_proxies(
     let mut imported = 0;
     let mut duplicates = 0;
     let mut errors = 0;
+    let mut pause = Duration::ZERO;
 
-    for lines in parsed.chunks(BATCH) {
+    for (i, lines) in parsed.chunks(BATCH).enumerate() {
+        if i > 0 {
+            std::thread::sleep(pause);
+        }
+        let started = Instant::now();
         let outcomes = import_batch(&store, lines, group.as_deref())?;
+        pause = pause_after(started.elapsed());
         for ((line_num, _), outcome) in lines.iter().zip(outcomes) {
             match outcome {
                 Outcome::Imported(name, id) => {
@@ -70,6 +77,20 @@ pub fn import_proxies(
 /// How many proxies to add at a time. All of them are written to the disk once,
 /// and only for so long does everyone else wait for the database.
 const BATCH: usize = 1000;
+
+/// How long to leave the database alone after a write that took so long. Who finds
+/// it locked asks again every 100 ms (SQLite's busy handler), and gives up after
+/// five seconds. So on a slow disk one write right after the other could keep the
+/// hub from checking a login until it refuses it.
+fn pause_after(write: Duration) -> Duration {
+    const NOTICEABLE: Duration = Duration::from_millis(40);
+    const LONG_ENOUGH: Duration = Duration::from_millis(110);
+    if write < NOTICEABLE {
+        Duration::ZERO
+    } else {
+        LONG_ENOUGH
+    }
+}
 
 type Line = (usize, std::result::Result<UpstreamSpec, ParseError>);
 
@@ -302,15 +323,19 @@ async fn import_from_file(
     let mut errors = 0;
 
     for lines in parsed.chunks(BATCH) {
-        for outcome in import_batch(store, lines, None).map_err(io::Error::other)? {
+        let started = Instant::now();
+        let outcomes = import_batch(store, lines, None).map_err(io::Error::other)?;
+        let took = started.elapsed();
+        for outcome in outcomes {
             match outcome {
                 Outcome::Imported(..) => imported += 1,
                 Outcome::Duplicate(..) => duplicates += 1,
                 Outcome::Error(_) => errors += 1,
             }
         }
-        // Let the hub do other things on this thread too.
+        // Let the hub do other things, on this thread and with the database.
         tokio::task::yield_now().await;
+        tokio::time::sleep(pause_after(took)).await;
     }
 
     Ok((imported, duplicates, errors))
@@ -325,6 +350,15 @@ fn get_mtime(path: &str) -> io::Result<std::time::SystemTime> {
 mod tests {
     use super::*;
     use crate::upstream::Scheme;
+
+    #[test]
+    fn a_slow_write_leaves_time_for_others() {
+        // SQLite's busy handler asks every 100 ms at the latest.
+        let every = Duration::from_millis(100);
+        assert!(pause_after(Duration::from_millis(80)) > every);
+        assert!(pause_after(Duration::from_secs(3)) > every);
+        assert!(pause_after(Duration::from_millis(10)).is_zero());
+    }
 
     #[test]
     fn test_import_and_list() -> Result<()> {
