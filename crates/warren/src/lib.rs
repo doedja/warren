@@ -11,6 +11,7 @@ pub mod conn;
 pub mod daemon;
 pub mod dns;
 pub mod egress;
+mod files;
 pub mod hub;
 pub mod identity;
 pub mod ipc;

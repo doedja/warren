@@ -52,6 +52,7 @@ use warren_proto::{
 use self::address::PublicIp;
 use self::pool::Live;
 use crate::conn::Conn;
+use crate::files;
 use crate::identity;
 use crate::mux::{self, MuxStream};
 use crate::peers;
@@ -2028,6 +2029,7 @@ pub async fn run(mut args: HubArgs) -> Result<()> {
         geo_lookup: None,
         probe_target,
     };
+    files::allow_many();
     serve(node_listener, proxy_listener, cfg, public_ip, announced).await
 }
 
@@ -2347,8 +2349,17 @@ async fn serve(
 
     let h2 = hub.clone();
     let proxy_task = tokio::spawn(async move {
+        let mut warned = None::<Instant>;
         loop {
             match proxy_listener.accept().await {
+                // Hanging up is an answer; a client that isn't let in waits for one.
+                // Devices and the dashboard need what is left.
+                Ok((stream, _)) if files::few_left(&stream) => {
+                    if warned.is_none_or(|at| at.elapsed() > Duration::from_secs(60)) {
+                        warned = Some(Instant::now());
+                        tracing::warn!("too many files open: turning proxy clients away");
+                    }
+                }
                 Ok((stream, peer)) => {
                     let _ = stream.set_nodelay(true); // proxied splice: no Nagle stalls
                     let h = h2.clone();

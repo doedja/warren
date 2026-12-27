@@ -33,6 +33,7 @@ use warren_proto::{
 
 use crate::conn::Conn;
 use crate::egress::{self, Policy};
+use crate::files;
 use crate::identity::Identity;
 use crate::link::{Link, LinkState};
 use crate::mux;
@@ -235,6 +236,7 @@ fn resolve(args: &RunArgs) -> Result<LinkConfig> {
 }
 
 pub async fn run_agent(args: RunArgs) -> Result<()> {
+    files::allow_many();
     let config = resolve(&args)?;
     // Fail on a bad fingerprint now rather than retrying it forever.
     config.connector()?;
@@ -320,7 +322,7 @@ fn termux_wakelock(acquire: bool) {
     } else {
         "termux-wake-unlock"
     };
-    let _ = std::process::Command::new(cmd).spawn();
+    let _ = files::command(cmd).spawn();
 }
 
 /// Wait up to DRAIN_BUDGET for in-flight dials to finish, then return so the
@@ -552,15 +554,14 @@ fn unix_update_cmd(r: &LinkConfig) -> String {
 /// new session (setsid) escapes the service's process-group teardown.
 #[cfg(unix)]
 fn spawn_detached_unix(script: &str) -> bool {
-    use std::process::Command;
     if unix_command_exists("systemd-run") {
-        return Command::new("systemd-run")
+        return files::command("systemd-run")
             .args(["--collect", "--quiet", "sh", "-c", script])
             .status()
             .map(|s| s.success())
             .unwrap_or(false);
     }
-    let mut cmd = Command::new("sh");
+    let mut cmd = files::command("sh");
     cmd.arg("-c").arg(script);
     // SAFETY: the only work in the child between fork and exec is setsid(), which
     // is async-signal-safe. It detaches the child into a new session so a service
@@ -577,7 +578,7 @@ fn spawn_detached_unix(script: &str) -> bool {
 
 #[cfg(unix)]
 fn unix_command_exists(name: &str) -> bool {
-    std::process::Command::new("sh")
+    files::command("sh")
         .arg("-c")
         .arg(format!("command -v {name} >/dev/null 2>&1"))
         .status()

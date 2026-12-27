@@ -670,7 +670,7 @@ fn run_cmd(cmd: &str, args: &[&str]) -> Result<()> {
 }
 
 pub(crate) fn run_cmd_quiet(cmd: &str, args: &[&str]) -> bool {
-    Command::new(cmd)
+    crate::files::command(cmd)
         .args(args)
         .stdout(Stdio::null())
         .stderr(Stdio::null())

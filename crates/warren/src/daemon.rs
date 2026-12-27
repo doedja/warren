@@ -9,6 +9,7 @@ use tokio::sync::watch;
 use tokio::time::{sleep, timeout, Duration};
 use warren_proto::Exit;
 
+use crate::files;
 use crate::identity::Identity;
 use crate::ipc::{self, Interface, Listener, Request, Response, Status};
 use crate::link::{Link, LinkState};
@@ -49,6 +50,7 @@ pub enum Stop {
 
 /// Run the service until `shutdown` flips.
 pub async fn run(paths: Paths, mut shutdown: watch::Receiver<bool>, stop: Stop) -> Result<()> {
+    files::allow_many();
     if paths.system {
         service::protect(&paths.dir)?;
         tray::prepare();

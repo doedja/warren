@@ -481,3 +481,79 @@ fn info_flag_reports_custom_admin_listen_and_disabled_dashboard() {
         "expected --info to report dashboard disabled:\n{stdout_off}"
     );
 }
+
+/// Clients can use up the files a hub may have open. What it needs to be reached
+/// is kept, and a client that is too many hears so at once.
+#[cfg(unix)]
+#[test]
+fn a_hub_with_no_room_for_clients_stays_within_reach() {
+    use std::io::{Read, Write};
+    use std::net::TcpStream;
+
+    const FILES: usize = 120;
+    let dir = TestDir::new();
+    let mut hub = Command::new("sh");
+    // This lowers what it may ask for too.
+    hub.args(["-c", &format!("ulimit -n {FILES}; exec \"$0\" \"$@\"")])
+        .arg(env!("CARGO_BIN_EXE_warren"))
+        .args(["hub", "--listen", "127.0.0.1:0"])
+        .args(["--proxy-listen", "127.0.0.1:0"])
+        .args(["--admin-listen", "127.0.0.1:0", "--db", &db_path(&dir)])
+        .env("RUST_LOG", "info")
+        .env("NO_COLOR", "1")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit());
+    let mut hub = Hub(hub.spawn().unwrap());
+    let mut said = String::new();
+    let mut lines = BufReader::new(hub.0.stdout.take().unwrap()).lines();
+    while !(said.contains("warren hub up") && said.contains("dashboard up")) {
+        said.push_str(&lines.next().expect("the hub stopped").unwrap());
+        said.push('\n');
+    }
+    let port = |after: &str| -> u16 {
+        let rest = said.split_once(after).unwrap().1;
+        let end = rest.find(|c: char| !c.is_ascii_digit()).unwrap();
+        rest[..end].parse().unwrap()
+    };
+    let connect = |port: u16| {
+        let stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        stream
+    };
+    // Has the hub hung up? One that is let in hears nothing until it asks.
+    let refused = |client: &mut TcpStream| {
+        let wait = Some(Duration::from_millis(300));
+        client.set_read_timeout(wait).unwrap();
+        match client.read(&mut [0]) {
+            Ok(0) => true,
+            Ok(_) => panic!("it spoke first"),
+            Err(error) => error.kind() == std::io::ErrorKind::ConnectionReset,
+        }
+    };
+
+    let proxy = port("proxy_listen=Some(127.0.0.1:");
+    let mut clients: Vec<_> = (0..FILES * 2).map(|_| connect(proxy)).collect();
+    std::thread::sleep(Duration::from_millis(500));
+    let last = clients.last_mut().unwrap();
+    assert!(refused(last), "one too many has to wait");
+    assert!(!refused(&mut clients[FILES / 2]), "there was room for this");
+
+    let mut dashboard = connect(port("dashboard up port="));
+    dashboard
+        .write_all(b"GET / HTTP/1.0\r\nHost: 127.0.0.1\r\n\r\n")
+        .unwrap();
+    let mut answer = String::new();
+    dashboard.read_to_string(&mut answer).unwrap();
+    assert!(answer.contains("<html"), "no sign-in page: {answer}");
+    // A device would start with a TLS handshake. This isn't one, and hears so.
+    let mut device = connect(port("node_listen=Some(127.0.0.1:"));
+    device.write_all(b"not a handshake").unwrap();
+    device.read(&mut [0]).expect("devices have to wait");
+
+    // As soon as clients leave, there is room for others.
+    clients.truncate(10);
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(!refused(&mut connect(proxy)));
+}
