@@ -12,7 +12,7 @@ use std::sync::Arc;
 
 use anyhow::Result;
 use serde::ser::{Serialize, SerializeMap, Serializer};
-use tokio::io::{copy_bidirectional, AsyncReadExt};
+use tokio::io::AsyncReadExt;
 use tokio::time::{timeout, Duration};
 use warren_proto::{ClientReply, ClientReq, Exit, NodeId, SELF_HOST};
 
@@ -22,6 +22,7 @@ use super::{
 };
 use crate::mux::{MuxStream, Places};
 use crate::peers::{self, addr_ip, device_ref, DeviceRef, Me, Network, Peer};
+use crate::splice;
 use crate::wire::{write_msg, MAX_FRAME};
 
 /// Give up on the reply to a device after this long, so one that stopped reading
@@ -130,7 +131,7 @@ async fn tcp(
         Err(reason) => return reply(&mut stream, ClientReply::Err { reason }).await,
     };
     reply(&mut stream, ClientReply::Ok).await?;
-    if let Ok((a, b)) = copy_bidirectional(&mut stream, &mut connected.stream).await {
+    if let Ok((a, b)) = splice::serve(&mut stream, &mut connected.stream).await {
         hub.add_exit_bytes(&connected.exit, "", a + b).await;
     }
     Ok(())
@@ -149,7 +150,7 @@ async fn udp(exit: Exit, mut stream: MuxStream, caller: &Caller, hub: &Arc<Hub>)
         Ok(mut relay) => {
             reply(&mut stream, ClientReply::Ok).await?;
             // Both ends speak UdpDatagram frames, so the hub only copies.
-            if let Ok((a, b)) = copy_bidirectional(&mut stream, &mut relay.stream).await {
+            if let Ok((a, b)) = splice::serve(&mut stream, &mut relay.stream).await {
                 hub.add_exit_bytes(&relay.exit, "", a + b).await;
             }
             Ok(())

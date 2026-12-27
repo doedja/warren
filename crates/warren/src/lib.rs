@@ -29,6 +29,7 @@ pub mod router;
 pub mod service;
 pub mod settings;
 pub mod socks5;
+mod splice;
 pub mod store;
 pub mod tls;
 pub mod tray;

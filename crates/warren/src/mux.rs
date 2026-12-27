@@ -222,7 +222,7 @@ pub fn client(conn: Conn) -> (Opener, DriverHandle) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::sync::atomic::AtomicUsize;
     use std::task::{Context, Wake, Waker};
 
@@ -256,7 +256,7 @@ mod tests {
 
     /// Where a device opens streams, where the hub gets them, and what keeps the
     /// connection between them going.
-    async fn link() -> (Opener, mpsc::Receiver<MuxStream>, impl Sized) {
+    pub(crate) async fn link() -> (Opener, mpsc::Receiver<MuxStream>, impl Sized) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let near = TcpStream::connect(listener.local_addr().unwrap());
         let (near, far) = tokio::join!(near, listener.accept());
@@ -271,7 +271,7 @@ mod tests {
 
     /// A stream and its other end. Tasks of this test's only thread drive the
     /// connection beneath, so nothing moves until the test waits.
-    async fn pair() -> (MuxStream, MuxStream, impl Sized) {
+    pub(crate) async fn pair() -> (MuxStream, MuxStream, impl Sized) {
         let (opener, mut streams, link) = link().await;
         let mut near = open(&opener).await.unwrap();
         near.write_all(b"!").await.unwrap();
@@ -281,7 +281,7 @@ mod tests {
     }
 
     /// Let the connection work until this is so. False if that never happens.
-    async fn becomes(mut so: impl FnMut() -> bool) -> bool {
+    pub(crate) async fn becomes(mut so: impl FnMut() -> bool) -> bool {
         for _ in 0..200 {
             if so() {
                 return true;

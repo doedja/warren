@@ -18,7 +18,7 @@ use std::time::Duration;
 use anyhow::{anyhow, Context, Result};
 use clap::{Args, Subcommand};
 use rand::Rng;
-use tokio::io::{copy_bidirectional, split};
+use tokio::io::split;
 use tokio::net::TcpStream;
 use tokio::net::UdpSocket;
 use tokio::sync::{mpsc, watch};
@@ -40,6 +40,7 @@ use crate::mux;
 use crate::peers::dashboard;
 #[cfg(windows)]
 use crate::service::ps_single_quote;
+use crate::splice;
 use crate::tls;
 use crate::udp_names::{Heard, Names};
 use crate::wire::{read_msg, write_msg};
@@ -1160,7 +1161,7 @@ async fn handle_dial(
         return;
     }
 
-    let _ = copy_bidirectional(&mut data, &mut target).await;
+    let _ = splice::serve(&mut data, &mut target).await;
 }
 
 /// Serve a UDP relay for a SOCKS5 UDP ASSOCIATE: open the relay stream, then
