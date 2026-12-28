@@ -680,7 +680,10 @@ mod tests {
         sleep(second * 4).await;
         assert_eq!(known(), 6);
         watch.abort();
-        std::fs::remove_dir_all(dir)?;
+        let _ = watch.await;
+        // Windows deletes no file that is still open.
+        drop(store);
+        let _ = std::fs::remove_dir_all(dir);
         Ok(())
     }
 

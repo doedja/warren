@@ -1888,7 +1888,9 @@ mod tests {
         assert!(store.delete_node("b")?);
         assert_eq!(store.devices()?.all, store.list_nodes()?);
         assert!(store.devices()?.find(&label("phone")).is_none());
-        std::fs::remove_file(path)?;
+        // Windows deletes no file that is still open.
+        drop((store, other));
+        let _ = std::fs::remove_file(path);
         Ok(())
     }
 

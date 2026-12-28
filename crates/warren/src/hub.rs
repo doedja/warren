@@ -6659,7 +6659,7 @@ mod tests {
         let (store, elsewhere) = (Arc::new(open()), open());
         store.add_user("u", "p").unwrap();
         let hub = test_hub(store, Arc::new(|_| Box::pin(async { Err("dead".into()) })));
-        tokio::spawn(hub.clone().follow_database(true));
+        let follow = tokio::spawn(hub.clone().follow_database(true));
         tokio::time::sleep(second * 5).await;
         let known = |hub: Arc<Hub>, id: i64| async move {
             let current = hub.upstreams.lock().await;
@@ -6699,7 +6699,11 @@ mod tests {
         assert_eq!(hub.store.writes_elsewhere().unwrap(), before);
         elsewhere.add_user("w", "p").unwrap();
         assert_ne!(hub.store.writes_elsewhere().unwrap(), before);
-        std::fs::remove_dir_all(dir).unwrap();
+        follow.abort();
+        let _ = follow.await;
+        // Windows deletes no file that is still open.
+        drop((hub, elsewhere));
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[tokio::test]
