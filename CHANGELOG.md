@@ -5,7 +5,7 @@ workflow publishes each version's section here as its GitHub release notes.
 
 [Keep a Changelog]: https://keepachangelog.com/en/1.1.0/
 
-## [0.8.0] - 2026-12-27
+## [0.8.0] - 2026-12-28
 
 warren gets faster and steadier, most of all on slow or bad lines and with many
 devices or exits. Update the hub first, then the exits, then the other devices.
