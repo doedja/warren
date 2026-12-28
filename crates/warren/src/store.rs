@@ -1,11 +1,11 @@
 use crate::peers::{self, DeviceRef};
 use crate::upstream::UpstreamSpec;
 use anyhow::Result;
-use rusqlite::{Connection, OptionalExtension, TransactionBehavior};
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior};
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::sync::{Arc, Mutex};
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 /// Persistent hub state. Upstream credentials are plaintext, like proxy-user
 /// passwords, so operators must protect `warren.db` from untrusted readers.
@@ -117,24 +117,25 @@ const FIRST_NODE_ADDR: u16 = 2;
 /// Last usable device address (65535 is the broadcast address).
 const LAST_NODE_ADDR: u16 = u16::MAX - 1;
 
+/// How long to wait for another program that writes to the same database.
+const BUSY: Duration = Duration::from_secs(5);
+/// And how long when opening it. A disk can stand still for seconds, and a hub
+/// that gives up then doesn't start.
+const BUSY_OPENING: Duration = Duration::from_secs(30);
+
 /// Add a column to a table created by an older version. SQLite has no
-/// `ADD COLUMN IF NOT EXISTS`, and another warren program that opens the same
-/// database at this moment may be the one that adds it.
-fn add_column(conn: &Connection, table: &str, column: &str, decl: &str) -> Result<()> {
-    let exists = || {
-        conn.query_row(
-            "SELECT EXISTS (SELECT 1 FROM pragma_table_info(?1) WHERE name = ?2)",
-            rusqlite::params![table, column],
-            |row| row.get::<_, bool>(0),
-        )
-    };
-    if exists()? {
-        return Ok(());
+/// `ADD COLUMN IF NOT EXISTS`, so this belongs in a transaction that keeps other
+/// programs from adding it in between.
+fn add_column(tx: &Transaction, table: &str, column: &str, decl: &str) -> Result<()> {
+    let exists: bool = tx.query_row(
+        "SELECT EXISTS (SELECT 1 FROM pragma_table_info(?1) WHERE name = ?2)",
+        rusqlite::params![table, column],
+        |row| row.get(0),
+    )?;
+    if !exists {
+        tx.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {column} {decl}"))?;
     }
-    match conn.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {column} {decl}")) {
-        Err(_) if exists()? => Ok(()),
-        added => Ok(added?),
-    }
+    Ok(())
 }
 
 /// Error returned when importing external proxies while no proxy users exist.
@@ -394,8 +395,11 @@ pub enum Joined {
 
 impl Store {
     pub fn open(path: &str) -> Result<Store> {
-        let conn = Connection::open(path)?;
-        conn.execute_batch(
+        let mut conn = Connection::open(path)?;
+        conn.busy_timeout(BUSY_OPENING)?;
+        // All at once: each write by itself takes a slow disk many times as long.
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute_batch(
             "CREATE TABLE IF NOT EXISTS enroll_tokens (
                 token TEXT PRIMARY KEY,
                 name TEXT NOT NULL,
@@ -455,20 +459,15 @@ impl Store {
         // upgrading never lets an already-enrolled device (or a join code already
         // handed out) reach the others; new rows say what was decided.
         // (On devices, NULL means nobody has decided yet.)
-        add_column(&conn, "node_keys", "access", "INTEGER")?;
-        add_column(&conn, "node_keys", "addr", "INTEGER")?;
+        add_column(&tx, "node_keys", "access", "INTEGER")?;
+        add_column(&tx, "node_keys", "addr", "INTEGER")?;
         // The token a device joined with; its name is the device's group.
-        add_column(&conn, "node_keys", "token", "TEXT")?;
-        add_column(
-            &conn,
-            "enroll_tokens",
-            "access",
-            "INTEGER NOT NULL DEFAULT 0",
-        )?;
+        add_column(&tx, "node_keys", "token", "TEXT")?;
+        add_column(&tx, "enroll_tokens", "access", "INTEGER NOT NULL DEFAULT 0")?;
         // Older hubs stored a blank `WARREN_ENROLL_TOKEN` (Compose's default) as a
         // real token, which auto-approved any node that sent an empty one. Drop
         // such rows; devices already approved keep their keys.
-        let purged = conn.execute(
+        let purged = tx.execute(
             "DELETE FROM enroll_tokens WHERE trim(token, ' ' || char(9, 10, 13)) = ''",
             [],
         )?;
@@ -478,6 +477,8 @@ impl Store {
                 "removed blank enrollment token(s) left by an older version"
             );
         }
+        tx.commit()?;
+        conn.busy_timeout(BUSY)?;
         Ok(Store {
             conn: Mutex::new(conn),
             devices: Mutex::new(None),
