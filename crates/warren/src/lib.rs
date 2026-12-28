@@ -8,6 +8,7 @@ pub mod cli;
 #[cfg(windows)]
 mod closed_dir;
 pub mod conn;
+mod countries;
 pub mod daemon;
 pub mod dns;
 pub mod egress;

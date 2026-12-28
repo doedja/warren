@@ -2920,8 +2920,8 @@ enum Route {
     Device(String),
     /// `user-session-KEY`: stick to one device for this session key.
     Session(String),
-    /// `user-region-COUNTRY`: route through a device whose reported geo country
-    /// matches (case-insensitive). No fallback to other regions if none match.
+    /// `user-region-COUNTRY`: route through a device whose reported geo country is
+    /// that one, by its name or code. No fallback to other regions if none match.
     Region(String),
     /// `user-group-NAME`: route through any node that joined with the enroll token
     /// named NAME (case-insensitive). No fallback if none match.
@@ -5739,7 +5739,10 @@ mod tests {
         };
         hub.record_probe(id, Ok(probe.clone())).await;
         assert_eq!(*runtime.status.lock().unwrap(), "healthy");
-        assert_eq!(hub.snapshot_region("united states").await.len(), 1);
+        for country in ["united states", "US", "usa"] {
+            assert_eq!(hub.snapshot_region(country).await.len(), 1, "{country}");
+        }
+        assert!(hub.snapshot_region("UM").await.is_empty());
         assert_eq!(
             runtime.exit.lock().unwrap().city.as_deref(),
             Some("New York")

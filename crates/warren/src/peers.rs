@@ -7,6 +7,8 @@ use std::net::Ipv4Addr;
 use serde::{Deserialize, Serialize};
 use warren_proto::{Exit, DEVICE_DOMAIN};
 
+use crate::countries::Country;
+
 /// First two octets of every device address. 198.18.0.0/15 is reserved for
 /// benchmarking (RFC 2544), so it is not routed on the internet and rarely used
 /// at home. Tailscale's 100.64.0.0/10 is avoided so both can run side by side.
@@ -168,6 +170,13 @@ impl Network {
         {
             return Ok(Exit::Group(group.to_string()));
         }
+        let meant = Country::new(want);
+        if let Some(name) = exits()
+            .filter_map(|p| p.country.as_deref())
+            .find(|name| meant.is(name))
+        {
+            return Ok(Exit::Region(name.to_string()));
+        }
         match countries[..] {
             [one] if want.len() >= 3 => Ok(Exit::Region(one.to_string())),
             _ if countries.len() < 2 && self.left_out > 0 => Err(format!(
@@ -277,6 +286,10 @@ mod tests {
         assert_eq!(net.find_exit("India"), Ok(Exit::Name("india".into())));
         assert_eq!(net.find_exit("any"), Ok(Exit::Any));
         assert!(net.find_exit("ind").unwrap_err().contains("could be"));
+        assert_eq!(net.find_exit("jp"), Ok(Exit::Region("Japan".into())));
+        assert!(net.find_exit("nl").is_err(), "no exit there");
+        net.peers[1].group = Some("jp".into());
+        assert_eq!(net.find_exit("JP"), Ok(Exit::Group("jp".into())));
         assert!(net.find_exit("laptop").unwrap_err().contains("share"));
         assert!(net.find_exit("me").unwrap_err().contains("this device"));
         assert!(net.find_exit("mars").is_err());

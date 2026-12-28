@@ -78,7 +78,7 @@ it also puts [its menu](#the-menu) on the screen.
 |---------|--------------|
 | `warren` or `warren status` | this device, the others, and what is in use |
 | `warren use home-pc` | send all of this computer's traffic through a device |
-| `warren use japan` | ...or through any exit in a country, or in a group (`warren use mobile`) |
+| `warren use japan` | ...or through any exit in a country (also `jp`), or in a group (`warren use mobile`) |
 | `warren use off` | back to this computer's own connection |
 | `warren ssh me@home-pc` | ssh by name, also where there is no network interface |
 | `warren down`, `warren up` | disconnect, and come back |
@@ -152,7 +152,7 @@ proxy) handles the request:
 | `user` | Round-robin across the entire pool (devices + external proxies), biased toward healthy, low-latency exits. Automatic failover. |
 | `user+name` | Pin one named exit. No fallback if it is down. |
 | `user-session-KEY` | Sticky session: re-use the same exit for all requests with the same KEY while it stays healthy. Use any key (session ID, user ID, etc). |
-| `user-region-COUNTRY` | Route through any exit whose detected country matches. No fallback to other regions. Case-insensitive, accepts full names like `Indonesia` or ISO-2 codes like `US`. |
+| `user-region-COUNTRY` | Route through any exit whose detected country matches. No fallback to other regions. Accepts names like `Indonesia` or ISO-2 codes like `US`; case and accents don't matter. |
 | `user-group-NAME` | Route through any exit in the named group. Groups are enrollment token names (for devices) or the group assigned on import (for external proxies). |
 | `user-type-device` | Use only your own devices. Exclude external proxies from the pool. |
 | `user-type-external` | Use only external proxies. Exclude devices from the pool. |

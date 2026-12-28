@@ -13,6 +13,7 @@ use super::{
     effective_fails, host_fail_count, mesh, route_rank, unix_now, upstream_snap, ExitId, ExitSnap,
     For, Hub, Load, NodeEntry, Route, UpstreamRuntime, UNHEALTHY_AT,
 };
+use crate::countries::Country;
 
 /// The exits a request may use.
 #[derive(Clone, Debug, PartialEq)]
@@ -33,7 +34,7 @@ pub(super) enum Which {
     Named(String),
     /// The one with this name, which a session used before, or any if it is gone.
     Again(String),
-    Region(String),
+    Region(Country),
     Group(String),
 }
 
@@ -56,7 +57,8 @@ impl Wanted {
                 Which::Any | Which::Again(_) => true,
                 Which::Named(name) => same(Some(&node.name), name),
                 Which::Region(country) => {
-                    same(node.info.lock().unwrap().country.as_deref(), country)
+                    let place = node.info.lock().unwrap();
+                    place.country.as_deref().is_some_and(|it| country.is(it))
                 }
                 Which::Group(group) => same(node.group.as_deref(), group),
             }
@@ -77,7 +79,8 @@ impl Wanted {
             "healthy" | "degraded"
         ) && match &self.which {
             Which::Region(country) => {
-                same(runtime.exit.lock().unwrap().country.as_deref(), country)
+                let place = runtime.exit.lock().unwrap();
+                place.country.as_deref().is_some_and(|it| country.is(it))
             }
             Which::Group(group) => same(runtime.stored.lock().unwrap().group.as_deref(), group),
             Which::Any | Which::Again(_) | Which::Named(_) => true,
@@ -297,7 +300,7 @@ impl Hub {
         let which = match route {
             Route::Pool | Route::ExitType(_) => Which::Any,
             Route::Device(name) => Which::Named(name),
-            Route::Region(country) => Which::Region(country),
+            Route::Region(country) => Which::Region(Country::new(&country)),
             Route::Group(group) => Which::Group(group),
             Route::Session(key) => {
                 let before = self.session_node(&key).await;
@@ -366,7 +369,7 @@ impl Hub {
     }
 
     pub(super) async fn snapshot_region(&self, country: &str) -> Vec<ExitSnap> {
-        self.every(Which::Region(country.into())).await
+        self.every(Which::Region(Country::new(country))).await
     }
 
     pub(super) async fn snapshot_group(&self, group: &str) -> Vec<ExitSnap> {
