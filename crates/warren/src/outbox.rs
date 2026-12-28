@@ -15,8 +15,9 @@ use std::time::{Duration, Instant};
 
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
-/// The most that is collected. As much as rustls takes at once.
-const ROOM: usize = 64 * 1024;
+/// The most that is collected: one TLS record. What is written at once can leave as
+/// one packet, and a provider that limits a server's bandwidth may drop it whole.
+const ROOM: usize = 16 * 1024;
 /// Room for more than this is given back once it hasn't been needed for a while.
 const KEEP: usize = 4 * 1024;
 const KEEP_FOR: Duration = Duration::from_secs(5);
@@ -305,7 +306,7 @@ mod tests {
             }
             Poll::Pending
         });
-        assert_eq!(far.writes(), [ROOM, ROOM, 4 * 8192]);
+        assert_eq!(far.writes(), [ROOM; 10]);
     }
 
     #[test]
@@ -396,11 +397,11 @@ mod tests {
                 &vec![0; bytes]
             ));
         };
-        speak(20_000);
+        speak(ROOM);
         rest(&outbox, cx);
         speak(20);
         rest(&outbox, cx);
-        assert!(outbox.out().waiting.capacity() >= 20_000, "it's in use");
+        assert!(outbox.out().waiting.capacity() >= ROOM, "it's in use");
         outbox.out().busy -= KEEP_FOR;
         // The next ping, for instance.
         speak(20);
