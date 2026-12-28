@@ -5,6 +5,24 @@ workflow publishes each version's section here as its GitHub release notes.
 
 [Keep a Changelog]: https://keepachangelog.com/en/1.1.0/
 
+## [0.8.1] - 2026-12-28
+
+### Fixed
+
+- **Country codes work**, as the README has long said: `user-region-US`, and now
+  also `warren use us`. Before, only the full name did.
+- A country is found under each of its names. The service that says where an exit
+  is calls some countries by two, so `user-region-Turkey` missed the exits in
+  "Türkiye", and `user-region-Netherlands` those in "The Netherlands".
+
+### Added
+
+- **`WARREN_BBR=1`** for lines that lose packets, such as weak wireless ones. In
+  simulations, one device then downloaded 3 to 10 times as fast on most of them, and
+  no faster on some. It is off by default, because on a line that is merely full and
+  shared by many devices, others can get less. The README says how to switch it on.
+  Linux only.
+
 ## [0.8.0] - 2026-12-28
 
 warren gets faster and steadier, most of all on slow or bad lines and with many
