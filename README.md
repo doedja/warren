@@ -385,6 +385,18 @@ the dashboard.
   UDP; one association per client IP.
 - **On a Mac using an exit**, connections that come in from the internet to that
   Mac may not get their replies. Ones from its own network are fine.
+- **Lines that lose packets**, such as weak wireless ones, can be several times
+  faster with BBR. It is off by default: warren can't always tell such a line from
+  one that is merely full, and then others on it get less. Switch it on where the
+  line has room and few devices share it. It counts for what that computer sends:
+  on a device (Linux), for downloads through it, and on the hub, for uploads. Run
+  `sudo systemctl edit warren` (`warren-hub` on the hub), add these lines, and
+  restart the service. `ss -ti` shows `bbr` while it is in use.
+
+  ```ini
+  [Service]
+  Environment=WARREN_BBR=1
+  ```
 - **While a computer starts**, programs that run before warren does still use its
   own connection, exit or not.
 - **Use one at a time:** an exit, or another VPN that takes all traffic.

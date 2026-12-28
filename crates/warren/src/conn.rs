@@ -69,6 +69,73 @@ impl AsyncWrite for Conn {
     }
 }
 
+#[cfg(target_os = "linux")]
+impl Conn {
+    fn tcp(&self) -> &TcpStream {
+        match self {
+            Conn::Plain(s) => s,
+            Conn::ServerTls(s) => s.get_ref().0,
+            Conn::ClientTls(s) => s.get_ref().0,
+        }
+    }
+}
+
+/// A connection between a device and the hub, which adapts to a line that loses
+/// packets, see `congestion.rs`. Only Linux lets a program choose how.
+pub struct LinkConn {
+    conn: Conn,
+    #[cfg(target_os = "linux")]
+    control: Option<crate::congestion::Control>,
+}
+
+impl LinkConn {
+    pub fn new(conn: Conn) -> LinkConn {
+        LinkConn {
+            #[cfg(target_os = "linux")]
+            control: crate::congestion::Control::new(conn.tcp()),
+            conn,
+        }
+    }
+}
+
+impl AsyncRead for LinkConn {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.get_mut().conn).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for LinkConn {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        let this = self.get_mut();
+        let result = Pin::new(&mut this.conn).poll_write(cx, buf);
+        #[cfg(target_os = "linux")]
+        if result.is_ready() {
+            if let Some(control) = &mut this.control {
+                if !control.sent(this.conn.tcp()) {
+                    this.control = None;
+                }
+            }
+        }
+        result
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.get_mut().conn).poll_flush(cx)
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.get_mut().conn).poll_shutdown(cx)
+    }
+}
+
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;

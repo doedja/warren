@@ -7,6 +7,8 @@ pub mod admin_ui;
 pub mod cli;
 #[cfg(windows)]
 mod closed_dir;
+#[cfg(target_os = "linux")]
+mod congestion;
 pub mod conn;
 mod countries;
 pub mod daemon;
