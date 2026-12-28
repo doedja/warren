@@ -71,6 +71,8 @@ pub struct Network {
     pub hub_version: String,
     pub me: Me,
     pub peers: Vec<Peer>,
+    /// How many more there are than the hub could list in one message.
+    pub left_out: usize,
     /// Where the hub's dashboard is, see [`dashboard`].
     pub dashboard_url: Option<String>,
     pub dashboard_port: Option<u16>,
@@ -168,6 +170,10 @@ impl Network {
         }
         match countries[..] {
             [one] if want.len() >= 3 => Ok(Exit::Region(one.to_string())),
+            _ if countries.len() < 2 && self.left_out > 0 => Err(format!(
+                "'{want}' isn't on the hub's list, which is too long to have all; \
+                 a country or group works"
+            )),
             [] | [_] => Err(format!("no device, proxy or country called '{want}'")),
             _ => Err(format!("'{want}' could be {}", countries.join(" or "))),
         }

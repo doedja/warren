@@ -42,9 +42,11 @@ socket2 = { version = "0.6", features = ["all"] }
 # Persistence + admin surface.
 rusqlite = { version = "0.43", features = ["bundled"] }
 axum = "0.7"
+# What the dashboard downloads. Only the Rust implementation, so no C compiler.
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 # Stream multiplexing on the node<->hub link: one connection carries the control
 # channel plus one logical stream per proxied request (replaces conn-per-request).
-yamux = "0.13"
+yamux = "0.14.1"
 futures = "0.3"
 tokio-util = { version = "0.7", features = ["compat"] }
 
@@ -59,7 +61,7 @@ libc = "0.2"
 # ksni's own way to have it.
 [target.'cfg(target_os = "linux")'.dependencies]
 ksni = "0.4"
-zbus = { version = "5", default-features = false, features = ["tokio"] }
+zbus = { version = "6.9", default-features = false, features = ["proxy", "tokio"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"

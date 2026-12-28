@@ -5,6 +5,7 @@
 //! network interface and `warren status` all go through [`Link`], so none of
 //! them need to know about reconnects.
 
+use std::future::Future;
 use std::io;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
@@ -13,11 +14,11 @@ use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
-use tokio::sync::{watch, OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{watch, OwnedSemaphorePermit};
 use tokio::time::{timeout, Duration};
 use warren_proto::{ClientReply, ClientReq, Exit, Greeting};
 
-use crate::mux::{self, MuxStream, Opener};
+use crate::mux::{self, MuxStream, Opener, Places};
 use crate::peers::Network;
 use crate::wire::{read_msg, write_msg};
 
@@ -88,7 +89,7 @@ struct Inner {
     state: watch::Sender<LinkState>,
     /// The live connection. `Some(None)` is a hub too old to serve devices.
     opener: watch::Sender<Option<Option<Opener>>>,
-    slots: Arc<Semaphore>,
+    slots: Places,
     peers: Mutex<Option<(Instant, Arc<Network>)>>,
 }
 
@@ -97,10 +98,43 @@ impl Default for Link {
         Link(Arc::new(Inner {
             state: watch::Sender::new(LinkState::Off),
             opener: watch::Sender::new(None),
-            slots: Arc::new(Semaphore::new(mux::MAX_CLIENT_STREAMS)),
+            slots: Places::new(mux::MAX_CLIENT_STREAMS),
             peers: Mutex::new(None),
         }))
     }
+}
+
+async fn request(
+    (opener, slot): (Opener, OwnedSemaphorePermit),
+    req: ClientReq,
+) -> anyhow::Result<Tunnel> {
+    let mut stream = mux::open(&opener).await?;
+    write_msg(&mut stream, &Greeting::Client(req)).await?;
+    Ok(Tunnel {
+        stream,
+        _slot: slot,
+    })
+}
+
+async fn in_time<T>(asked: impl Future<Output = anyhow::Result<T>>) -> Result<T, String> {
+    match timeout(REPLY_TIMEOUT, asked).await {
+        Ok(Ok(answer)) => Ok(answer),
+        Ok(Err(_)) => Err("lost the connection to the hub".into()),
+        Err(_) => Err("the hub did not answer".into()),
+    }
+}
+
+fn accepted(reply: ClientReply) -> Result<(), String> {
+    match reply {
+        ClientReply::Ok => Ok(()),
+        ClientReply::Err { reason } => Err(reason),
+        ClientReply::Peers { .. } => Err("unexpected answer from the hub".into()),
+    }
+}
+
+/// Whether the hub does what was asked for.
+pub async fn answer(from: &mut (impl AsyncRead + Unpin)) -> Result<(), String> {
+    accepted(in_time(async { Ok(read_msg(from).await?) }).await?)
 }
 
 /// Withdraws the connection when it ends, however it ends.
@@ -157,56 +191,47 @@ impl Link {
         }
     }
 
-    /// Ask the hub something and return its answer with the stream it came on.
-    async fn ask(&self, req: ClientReq) -> Result<(ClientReply, Tunnel), String> {
+    /// The connection, and a place for one more stream on it. `port` is the one it
+    /// is about, 0 when it is about the network itself.
+    async fn ready(&self, port: u16) -> Result<(Opener, OwnedSemaphorePermit), String> {
         let opener = self.opener().await?;
-        let slot = self
-            .0
-            .slots
-            .clone()
-            .try_acquire_owned()
-            .map_err(|_| "too many open connections".to_string())?;
-        let exchange = async {
-            let mut stream = mux::open(&opener).await?;
-            write_msg(&mut stream, &Greeting::Client(req)).await?;
-            let reply: ClientReply = read_msg(&mut stream).await?;
-            Ok::<_, anyhow::Error>((reply, stream))
-        };
-        match timeout(REPLY_TIMEOUT, exchange).await {
-            Ok(Ok((reply, stream))) => Ok((
-                reply,
-                Tunnel {
-                    stream,
-                    _slot: slot,
-                },
-            )),
-            Ok(Err(_)) => Err("lost the connection to the hub".into()),
-            Err(_) => Err("the hub did not answer".into()),
-        }
+        let slot = self.0.slots.take(port).ok_or("too many open connections")?;
+        Ok((opener, slot))
     }
 
-    async fn open(&self, req: ClientReq) -> Result<Tunnel, String> {
-        match self.ask(req).await? {
-            (ClientReply::Ok, tunnel) => Ok(tunnel),
-            (ClientReply::Err { reason }, _) => Err(reason),
-            (ClientReply::Peers { .. }, _) => Err("unexpected answer from the hub".into()),
-        }
+    /// Ask the hub something and return its answer with the stream it came on.
+    async fn ask(&self, req: ClientReq, port: u16) -> Result<(ClientReply, Tunnel), String> {
+        let ready = self.ready(port).await?;
+        in_time(async {
+            let mut tunnel = request(ready, req).await?;
+            Ok((read_msg(&mut tunnel).await?, tunnel))
+        })
+        .await
+    }
+
+    async fn open(&self, req: ClientReq, port: u16) -> Result<Tunnel, String> {
+        let (reply, tunnel) = self.ask(req, port).await?;
+        accepted(reply).map(|()| tunnel)
     }
 
     /// Connect to `host:port` through `exit`, or to a device by its name or address.
     pub async fn tcp(&self, host: &str, port: u16, exit: Exit) -> Result<Tunnel, String> {
         let host = host.to_string();
-        self.open(ClientReq::Tcp { host, port, exit }).await
+        self.open(ClientReq::Tcp { host, port, exit }, port).await
     }
 
-    /// Open a UDP relay: a stream of `UdpDatagram` frames both ways.
-    pub async fn udp(&self, exit: Exit) -> Result<Tunnel, String> {
-        self.open(ClientReq::Udp { exit }).await
+    /// Ask for a UDP relay, a stream of `UdpDatagram` frames both ways, to talk to
+    /// `port` in the first place. The hub's [`answer`] comes before the first of
+    /// them, but datagrams needn't wait for it: that would cost each conversation a
+    /// round trip to the hub.
+    pub async fn udp(&self, exit: Exit, port: u16) -> Result<Tunnel, String> {
+        let ready = self.ready(port).await?;
+        in_time(request(ready, ClientReq::Udp { exit })).await
     }
 
     /// Ask who is on the network right now.
     pub async fn peers(&self) -> Result<Arc<Network>, String> {
-        match self.ask(ClientReq::Peers).await? {
+        match self.ask(ClientReq::Peers, 0).await? {
             (ClientReply::Peers { json }, _) => {
                 let network: Network =
                     serde_json::from_str(&json).map_err(|e| format!("bad peer list: {e}"))?;
@@ -251,6 +276,6 @@ impl Link {
 
     /// Have the hub forget this device.
     pub async fn leave(&self) -> Result<(), String> {
-        self.open(ClientReq::Leave).await.map(drop)
+        self.open(ClientReq::Leave, 0).await.map(drop)
     }
 }

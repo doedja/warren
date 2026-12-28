@@ -1,16 +1,23 @@
-use crate::peers;
+use crate::peers::{self, DeviceRef};
 use crate::upstream::UpstreamSpec;
 use anyhow::Result;
-use rusqlite::{Connection, OptionalExtension, TransactionBehavior};
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior};
+use std::collections::{HashMap, HashSet};
 use std::fmt;
-use std::sync::Mutex;
-use std::time::SystemTime;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime};
 
 /// Persistent hub state. Upstream credentials are plaintext, like proxy-user
 /// passwords, so operators must protect `warren.db` from untrusted readers.
 pub struct Store {
     conn: Mutex<Connection>,
+    /// The devices as last read, and the state of the database they were read in.
+    devices: Mutex<Option<(Version, Arc<Devices>)>>,
 }
+
+/// Changes with every write to the database: the rows this connection has
+/// changed, and SQLite's count of commits by others (`warren approve`).
+type Version = (u64, i64);
 
 #[derive(Clone, PartialEq, Eq)]
 pub struct StoredUpstream {
@@ -35,6 +42,17 @@ impl fmt::Debug for StoredUpstream {
     }
 }
 
+/// The last check that an external proxy passed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UpstreamCheck {
+    pub exit_ip: Option<String>,
+    pub country: Option<String>,
+    pub city: Option<String>,
+    pub latency_ms: Option<u32>,
+    /// When, in Unix seconds.
+    pub checked: i64,
+}
+
 /// An approved device.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StoredNode {
@@ -49,22 +67,73 @@ pub struct StoredNode {
     pub addr: Option<u16>,
 }
 
+/// The approved devices, and quick ways to find one.
+#[derive(Default)]
+pub struct Devices {
+    pub all: Vec<StoredNode>,
+    by_label: HashMap<String, usize>,
+    by_addr: HashMap<u16, usize>,
+}
+
+impl Devices {
+    fn new(all: Vec<StoredNode>) -> Self {
+        let (mut by_label, mut by_addr) = (HashMap::new(), HashMap::new());
+        for (at, node) in all.iter().enumerate() {
+            // Before 0.6 two could join with names that differ too little. The
+            // first one has the name then, also while it is offline.
+            let since = |at: usize| (all[at].approved_at, all[at].addr);
+            let earlier = |has: &mut usize| {
+                if since(at) < since(*has) {
+                    *has = at;
+                }
+            };
+            by_label
+                .entry(peers::label(&node.name))
+                .and_modify(earlier)
+                .or_insert(at);
+            if let Some(addr) = node.addr {
+                by_addr.entry(addr).and_modify(earlier).or_insert(at);
+            }
+        }
+        Devices {
+            all,
+            by_label,
+            by_addr,
+        }
+    }
+
+    pub fn find(&self, device: &DeviceRef) -> Option<&StoredNode> {
+        let at = match device {
+            DeviceRef::Label(label) => self.by_label.get(label),
+            DeviceRef::Addr(addr) => self.by_addr.get(addr),
+        };
+        at.map(|at| &self.all[*at])
+    }
+}
+
 /// First device address handed out. Lower ones are reserved: 0 is the network,
 /// 1 is the resolver every device runs for itself.
 const FIRST_NODE_ADDR: u16 = 2;
 /// Last usable device address (65535 is the broadcast address).
 const LAST_NODE_ADDR: u16 = u16::MAX - 1;
 
+/// How long to wait for another program that writes to the same database.
+const BUSY: Duration = Duration::from_secs(5);
+/// And how long when opening it. A disk can stand still for seconds, and a hub
+/// that gives up then doesn't start.
+const BUSY_OPENING: Duration = Duration::from_secs(30);
+
 /// Add a column to a table created by an older version. SQLite has no
-/// `ADD COLUMN IF NOT EXISTS`.
-fn add_column(conn: &Connection, table: &str, column: &str, decl: &str) -> Result<()> {
-    let exists: bool = conn.query_row(
+/// `ADD COLUMN IF NOT EXISTS`, so this belongs in a transaction that keeps other
+/// programs from adding it in between.
+fn add_column(tx: &Transaction, table: &str, column: &str, decl: &str) -> Result<()> {
+    let exists: bool = tx.query_row(
         "SELECT EXISTS (SELECT 1 FROM pragma_table_info(?1) WHERE name = ?2)",
         rusqlite::params![table, column],
         |row| row.get(0),
     )?;
     if !exists {
-        conn.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {column} {decl}"))?;
+        tx.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {column} {decl}"))?;
     }
     Ok(())
 }
@@ -110,6 +179,26 @@ fn upstream_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<StoredUpstream
     })
 }
 
+fn read_upstreams(conn: &Connection) -> Result<Vec<StoredUpstream>> {
+    let mut stmt = conn.prepare(
+        "SELECT id, name, scheme, host, port, username, password, group_name, enabled, created
+         FROM upstreams ORDER BY id",
+    )?;
+    let rows = stmt.query_map([], upstream_from_row)?;
+    rows.collect::<rusqlite::Result<Vec<_>>>()
+        .map_err(Into::into)
+}
+
+/// The names of both exit kinds in lowercase, for many questions at once. See
+/// [`name_taken`].
+fn names(conn: &Connection) -> Result<HashSet<String>> {
+    let mut stmt =
+        conn.prepare("SELECT name FROM upstreams UNION ALL SELECT name FROM node_keys")?;
+    let names = stmt.query_map([], |row| row.get::<_, String>(0))?;
+    let names = names.map(|name| Ok(name?.to_ascii_lowercase()));
+    names.collect()
+}
+
 fn upstream_id(conn: &Connection, spec: &UpstreamSpec) -> Result<Option<i64>> {
     Ok(conn
         .query_row(
@@ -122,6 +211,21 @@ fn upstream_id(conn: &Connection, spec: &UpstreamSpec) -> Result<Option<i64>> {
         .optional()?)
 }
 
+fn read_nodes(conn: &Connection) -> Result<Vec<StoredNode>> {
+    let mut stmt =
+        conn.prepare("SELECT pubkey, name, approved_at, COALESCE(access, 0), addr FROM node_keys")?;
+    let rows = stmt.query_map([], |row| {
+        Ok(StoredNode {
+            pubkey: row.get(0)?,
+            name: row.get(1)?,
+            approved_at: row.get(2)?,
+            access: row.get(3)?,
+            addr: row.get(4)?,
+        })
+    })?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
 /// Both exit kinds share a routing selector, including approved offline nodes.
 fn name_taken(
     conn: &Connection,
@@ -129,12 +233,14 @@ fn name_taken(
     except_upstream: Option<i64>,
     except_node: Option<&str>,
 ) -> Result<bool> {
-    Ok(conn.query_row(
+    let mut stmt = conn.prepare_cached(
         "SELECT EXISTS (
             SELECT 1 FROM upstreams WHERE name = ?1 COLLATE NOCASE AND (?2 IS NULL OR id != ?2)
             UNION ALL
             SELECT 1 FROM node_keys WHERE name = ?1 COLLATE NOCASE AND (?3 IS NULL OR pubkey != ?3)
         )",
+    )?;
+    Ok(stmt.query_row(
         rusqlite::params![name, except_upstream, except_node],
         |row| row.get(0),
     )?)
@@ -147,16 +253,110 @@ fn device_name_taken(conn: &Connection, name: &str, pubkey: &str) -> Result<bool
     if name_taken(conn, name, None, Some(pubkey))? {
         return Ok(true);
     }
+    // Nearly every question is about a device that is back under the name it has,
+    // so don't read all the others for those.
     let label = peers::label(name);
-    let mut stmt = conn.prepare("SELECT pubkey, name FROM node_keys")?;
-    let devices = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
-    let devices: Vec<(String, String)> = devices.collect::<rusqlite::Result<_>>()?;
-    let its_own = devices.iter().any(|(pk, n)| pk == pubkey && n == name);
-    Ok(!its_own
-        && !label.is_empty()
-        && devices
-            .iter()
-            .any(|(pk, n)| pk != pubkey && peers::label(n) == label))
+    if label.is_empty() || is_called(conn, pubkey, name)? {
+        return Ok(false);
+    }
+    let mut stmt = conn.prepare_cached("SELECT name FROM node_keys WHERE pubkey != ?1")?;
+    let mut others = stmt.query([pubkey])?;
+    while let Some(other) = others.next()? {
+        if peers::label(&other.get::<_, String>(0)?) == label {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Is this device approved under exactly this name?
+fn is_called(conn: &Connection, pubkey: &str, name: &str) -> Result<bool> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT EXISTS (SELECT 1 FROM node_keys WHERE pubkey = ?1 AND name = ?2)",
+    )?;
+    Ok(stmt.query_row([pubkey, name], |row| row.get(0))?)
+}
+
+/// What is settled about a device's address: the one it has, or that it gets none
+/// because it isn't approved. None if it is still to be given one.
+fn settled_addr(conn: &Connection, pubkey: &str) -> Result<Option<Option<u16>>> {
+    let mut stmt = conn.prepare_cached("SELECT addr FROM node_keys WHERE pubkey = ?1")?;
+    let device: Option<Option<u16>> = stmt.query_row([pubkey], |row| row.get(0)).optional()?;
+    Ok(match device {
+        None => Some(None),
+        Some(None) => None,
+        Some(addr) => Some(addr),
+    })
+}
+
+/// What the approved devices are called in the network, which no two may share.
+fn device_labels(conn: &Connection) -> Result<HashSet<String>> {
+    let mut stmt = conn.prepare_cached("SELECT name FROM node_keys")?;
+    let mut names = stmt.query([])?;
+    let mut labels = HashSet::new();
+    while let Some(row) = names.next()? {
+        labels.insert(peers::label(&row.get::<_, String>(0)?));
+    }
+    labels.remove("");
+    Ok(labels)
+}
+
+/// The addresses that devices can still get.
+struct FreeAddrs {
+    taken: HashSet<u16>,
+    /// The last one given, and what the database has.
+    last: u16,
+    written: u16,
+}
+
+impl FreeAddrs {
+    fn read(conn: &Connection) -> Result<Self> {
+        let mut stmt = conn.prepare_cached("SELECT addr FROM node_keys WHERE addr IS NOT NULL")?;
+        let taken = stmt
+            .query_map([], |row| row.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        let last = conn
+            .query_row(
+                "SELECT value FROM settings WHERE key = 'last_addr'",
+                [],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(0);
+        Ok(FreeAddrs {
+            taken,
+            last,
+            written: last,
+        })
+    }
+
+    /// Give a device the next one. None if there is none left.
+    fn give(&mut self, conn: &Connection, pubkey: &str) -> Result<Option<u16>> {
+        let mut onwards =
+            (self.last.saturating_add(1)..=LAST_NODE_ADDR).chain(FIRST_NODE_ADDR..=LAST_NODE_ADDR);
+        let free = |a: &u16| *a >= FIRST_NODE_ADDR && !self.taken.contains(a);
+        let Some(addr) = onwards.find(free) else {
+            return Ok(None);
+        };
+        conn.prepare_cached("UPDATE node_keys SET addr = ?2 WHERE pubkey = ?1")?
+            .execute(rusqlite::params![pubkey, addr])?;
+        self.taken.insert(addr);
+        self.last = addr;
+        Ok(Some(addr))
+    }
+
+    /// Remember where to go on.
+    fn write(&self, conn: &Connection) -> Result<()> {
+        if self.last != self.written {
+            conn.execute(
+                "INSERT INTO settings (key, value) VALUES ('last_addr', ?1)
+                 ON CONFLICT (key) DO UPDATE SET value = ?1",
+                [self.last.to_string()],
+            )?;
+        }
+        Ok(())
+    }
 }
 
 fn validate_upstream_name(name: &str) -> Result<()> {
@@ -177,10 +377,29 @@ fn validate_upstream_name(name: &str) -> Result<()> {
     Ok(())
 }
 
+/// A device that wants to join, and the code it has.
+pub struct Joining {
+    pub pubkey: String,
+    pub name: String,
+    pub token: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Joined {
+    Yes,
+    /// The name is in use, or too close to another one.
+    NameTaken,
+    /// There is no such code any more.
+    CodeGone,
+}
+
 impl Store {
     pub fn open(path: &str) -> Result<Store> {
-        let conn = Connection::open(path)?;
-        conn.execute_batch(
+        let mut conn = Connection::open(path)?;
+        conn.busy_timeout(BUSY_OPENING)?;
+        // All at once: each write by itself takes a slow disk many times as long.
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute_batch(
             "CREATE TABLE IF NOT EXISTS enroll_tokens (
                 token TEXT PRIMARY KEY,
                 name TEXT NOT NULL,
@@ -195,6 +414,7 @@ impl Store {
                 name TEXT NOT NULL,
                 approved_at INTEGER NOT NULL
             );
+            CREATE INDEX IF NOT EXISTS node_keys_name ON node_keys (name COLLATE NOCASE);
             CREATE TABLE IF NOT EXISTS pending_nodes (
                 pubkey TEXT PRIMARY KEY,
                 name TEXT NOT NULL,
@@ -213,26 +433,41 @@ impl Store {
                 enabled INTEGER NOT NULL DEFAULT 1,
                 created INTEGER NOT NULL
             );
-            CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);",
+            CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS upstream_checks (
+                id INTEGER PRIMARY KEY,
+                exit_ip TEXT,
+                country TEXT,
+                city TEXT,
+                latency_ms INTEGER,
+                checked INTEGER NOT NULL
+            );
+            -- What a check found out ends with the proxy it was about, whoever
+            -- changes that: also the command line, or an older version.
+            CREATE TRIGGER IF NOT EXISTS upstream_gone AFTER DELETE ON upstreams BEGIN
+                DELETE FROM upstream_checks WHERE id = OLD.id;
+            END;
+            CREATE TRIGGER IF NOT EXISTS upstream_edited
+            AFTER UPDATE OF scheme, host, port, username, password, enabled ON upstreams
+            WHEN (OLD.scheme, OLD.host, OLD.port, OLD.username, OLD.password, OLD.enabled)
+                IS NOT (NEW.scheme, NEW.host, NEW.port, NEW.username, NEW.password, NEW.enabled)
+            BEGIN
+                DELETE FROM upstream_checks WHERE id = OLD.id;
+            END;",
         )?;
         // 0.6: devices can use the network, not just share. Default 0 so that
         // upgrading never lets an already-enrolled device (or a join code already
         // handed out) reach the others; new rows say what was decided.
         // (On devices, NULL means nobody has decided yet.)
-        add_column(&conn, "node_keys", "access", "INTEGER")?;
-        add_column(&conn, "node_keys", "addr", "INTEGER")?;
+        add_column(&tx, "node_keys", "access", "INTEGER")?;
+        add_column(&tx, "node_keys", "addr", "INTEGER")?;
         // The token a device joined with; its name is the device's group.
-        add_column(&conn, "node_keys", "token", "TEXT")?;
-        add_column(
-            &conn,
-            "enroll_tokens",
-            "access",
-            "INTEGER NOT NULL DEFAULT 0",
-        )?;
+        add_column(&tx, "node_keys", "token", "TEXT")?;
+        add_column(&tx, "enroll_tokens", "access", "INTEGER NOT NULL DEFAULT 0")?;
         // Older hubs stored a blank `WARREN_ENROLL_TOKEN` (Compose's default) as a
         // real token, which auto-approved any node that sent an empty one. Drop
         // such rows; devices already approved keep their keys.
-        let purged = conn.execute(
+        let purged = tx.execute(
             "DELETE FROM enroll_tokens WHERE trim(token, ' ' || char(9, 10, 13)) = ''",
             [],
         )?;
@@ -242,8 +477,11 @@ impl Store {
                 "removed blank enrollment token(s) left by an older version"
             );
         }
+        tx.commit()?;
+        conn.busy_timeout(BUSY)?;
         Ok(Store {
             conn: Mutex::new(conn),
+            devices: Mutex::new(None),
         })
     }
 
@@ -607,14 +845,7 @@ impl Store {
     }
 
     pub fn list_upstreams(&self) -> Result<Vec<StoredUpstream>> {
-        let conn = self.conn.lock().unwrap();
-        let mut stmt = conn.prepare(
-            "SELECT id, name, scheme, host, port, username, password, group_name, enabled, created
-             FROM upstreams ORDER BY id",
-        )?;
-        let rows = stmt.query_map([], upstream_from_row)?;
-        rows.collect::<rusqlite::Result<Vec<_>>>()
-            .map_err(Into::into)
+        read_upstreams(&self.conn.lock().unwrap())
     }
 
     pub fn get_upstream(&self, id: i64) -> Result<Option<StoredUpstream>> {
@@ -693,6 +924,8 @@ impl Store {
     }
 
     /// Import valid proxy rows atomically after the API has checked parser-level errors.
+    /// What is there already is read once, not for each row: everyone who needs the
+    /// database waits for this.
     pub fn add_upstreams(
         &self,
         rows: &[(String, UpstreamSpec, Option<String>)],
@@ -703,10 +936,20 @@ impl Store {
         if users == 0 {
             anyhow::bail!("{NO_PROXY_USERS_ERR}");
         }
+        let mut known = HashMap::new();
+        for row in read_upstreams(&tx)? {
+            known.entry(row.spec.endpoint()).or_insert(row.id);
+        }
+        let mut names = names(&tx)?;
+        let mut insert = tx.prepare(
+            "INSERT INTO upstreams
+             (name, scheme, host, port, username, password, group_name, enabled, created)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 1, ?8)",
+        )?;
         let mut outcomes = Vec::with_capacity(rows.len());
         for (name, spec, group) in rows {
-            if let Some(id) = upstream_id(&tx, spec)? {
-                outcomes.push(Ok(AddUpstream::Duplicate(id)));
+            if let Some(id) = known.get(&spec.endpoint()) {
+                outcomes.push(Ok(AddUpstream::Duplicate(*id)));
                 continue;
             }
             if let Err(error) = validate_upstream_name(name) {
@@ -719,29 +962,87 @@ impl Store {
                     continue;
                 }
             }
-            if name_taken(&tx, name, None, None)? {
+            if names.contains(&name.to_ascii_lowercase()) {
                 outcomes.push(Err("exit name is already in use".to_string()));
                 continue;
             }
-            tx.execute(
-                "INSERT INTO upstreams
-                 (name, scheme, host, port, username, password, group_name, enabled, created)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 1, ?8)",
-                rusqlite::params![
-                    name,
-                    spec.scheme.as_str(),
-                    spec.host,
-                    spec.port,
-                    spec.username,
-                    spec.password,
-                    group,
-                    Self::now()
-                ],
-            )?;
-            outcomes.push(Ok(AddUpstream::Inserted(tx.last_insert_rowid())));
+            let id = insert.insert(rusqlite::params![
+                name,
+                spec.scheme.as_str(),
+                spec.host,
+                spec.port,
+                spec.username,
+                spec.password,
+                group,
+                Self::now()
+            ])?;
+            known.insert(spec.endpoint(), id);
+            names.insert(name.to_ascii_lowercase());
+            outcomes.push(Ok(AddUpstream::Inserted(id)));
         }
+        drop(insert);
         tx.commit()?;
         Ok(outcomes)
+    }
+
+    /// The checks that external proxies passed, by proxy.
+    pub fn upstream_checks(&self) -> Result<HashMap<i64, UpstreamCheck>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, exit_ip, country, city, latency_ms, checked FROM upstream_checks",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            let check = UpstreamCheck {
+                exit_ip: row.get(1)?,
+                country: row.get(2)?,
+                city: row.get(3)?,
+                latency_ms: row.get(4)?,
+                checked: row.get(5)?,
+            };
+            Ok((row.get(0)?, check))
+        })?;
+        rows.collect::<rusqlite::Result<_>>().map_err(Into::into)
+    }
+
+    /// Note which checks these proxies passed, `None` for one that no longer
+    /// passes. One that was edited or switched off meanwhile is left out.
+    pub fn save_upstream_checks(
+        &self,
+        checks: &[(StoredUpstream, Option<UpstreamCheck>)],
+    ) -> Result<()> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        {
+            let mut passed = tx.prepare_cached(
+                "INSERT OR REPLACE INTO upstream_checks
+                 (id, exit_ip, country, city, latency_ms, checked)
+                 SELECT id, ?2, ?3, ?4, ?5, ?6 FROM upstreams WHERE id = ?1
+                 AND (scheme, host, port, username, password) IS (?7, ?8, ?9, ?10, ?11)
+                 AND enabled",
+            )?;
+            let mut failed = tx.prepare_cached("DELETE FROM upstream_checks WHERE id = ?1")?;
+            for (upstream, check) in checks {
+                let Some(check) = check else {
+                    failed.execute([upstream.id])?;
+                    continue;
+                };
+                passed.execute(rusqlite::params![
+                    upstream.id,
+                    check.exit_ip,
+                    check.country,
+                    check.city,
+                    check.latency_ms,
+                    check.checked,
+                    upstream.spec.scheme.as_str(),
+                    upstream.spec.host,
+                    upstream.spec.port,
+                    upstream.spec.username,
+                    upstream.spec.password,
+                ])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
     }
 
     pub fn delete_upstream(&self, id: i64) -> Result<bool> {
@@ -753,6 +1054,18 @@ impl Store {
     pub fn name_taken(&self, name: &str) -> Result<bool> {
         let conn = self.conn.lock().unwrap();
         name_taken(&conn, name, None, None)
+    }
+
+    /// The names [`Store::name_taken`] is true for, in lowercase.
+    pub fn names(&self) -> Result<HashSet<String>> {
+        names(&self.conn.lock().unwrap())
+    }
+
+    /// A number that is another one after someone else has written to the database,
+    /// in this program or another. What this `Store` writes doesn't count.
+    pub fn writes_elsewhere(&self) -> Result<i64> {
+        let conn = self.conn.lock().unwrap();
+        Ok(conn.query_row("PRAGMA data_version", [], |row| row.get(0))?)
     }
 
     pub fn auth_required(&self) -> Result<bool> {
@@ -808,6 +1121,71 @@ impl Store {
         Ok(true)
     }
 
+    #[cfg(test)]
+    pub fn execute_for_tests(&self, sql: &str) {
+        self.conn.lock().unwrap().execute_batch(sql).unwrap();
+    }
+
+    /// Let devices in that have a code, with an address for each, and write them down
+    /// together. The outcome is the same as for one after the other.
+    pub fn join(&self, devices: &[Joining]) -> Result<Vec<Joined>> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut labels = device_labels(&tx)?;
+        let mut free = FreeAddrs::read(&tx)?;
+        let mut outcomes = Vec::with_capacity(devices.len());
+        for Joining {
+            pubkey,
+            name,
+            token,
+        } in devices
+        {
+            let access: Option<bool> = tx
+                .prepare_cached("SELECT access FROM enroll_tokens WHERE token = ?1")?
+                .query_row([token], |row| row.get(0))
+                .optional()?;
+            let Some(access) = access else {
+                outcomes.push(Joined::CodeGone);
+                continue;
+            };
+            let known: bool = tx
+                .prepare_cached("SELECT EXISTS (SELECT 1 FROM node_keys WHERE pubkey = ?1)")?
+                .query_row([pubkey], |row| row.get(0))?;
+            let label = peers::label(name);
+            let taken = match known {
+                true => device_name_taken(&tx, name, pubkey)?,
+                false => labels.contains(&label) || name_taken(&tx, name, None, Some(pubkey))?,
+            };
+            if taken {
+                outcomes.push(Joined::NameTaken);
+                continue;
+            }
+            // Keep the address of a device that is approved again.
+            tx.prepare_cached(
+                "INSERT INTO node_keys (pubkey, name, approved_at, access, token)
+                 VALUES (?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT (pubkey) DO UPDATE
+                 SET name = ?2, approved_at = ?3, access = ?4, token = ?5",
+            )?
+            .execute(rusqlite::params![pubkey, name, Self::now(), access, token])?;
+            tx.prepare_cached("DELETE FROM pending_nodes WHERE pubkey = ?1")?
+                .execute([pubkey])?;
+            if known {
+                // It may have given a name back.
+                labels = device_labels(&tx)?;
+            } else if !label.is_empty() {
+                labels.insert(label);
+            }
+            if settled_addr(&tx, pubkey)?.is_none() {
+                free.give(&tx, pubkey)?;
+            }
+            outcomes.push(Joined::Yes);
+        }
+        free.write(&tx)?;
+        tx.commit()?;
+        Ok(outcomes)
+    }
+
     pub fn is_node_approved(&self, pubkey: &str) -> Result<bool> {
         let conn = self.conn.lock().unwrap();
         match conn.query_row(
@@ -828,21 +1206,25 @@ impl Store {
         device_name_taken(&conn, name, pubkey)
     }
 
-    pub fn list_nodes(&self) -> Result<Vec<StoredNode>> {
+    /// The approved devices, read again only after something was written.
+    pub fn devices(&self) -> Result<Arc<Devices>> {
         let conn = self.conn.lock().unwrap();
-        let mut stmt = conn.prepare(
-            "SELECT pubkey, name, approved_at, COALESCE(access, 0), addr FROM node_keys",
-        )?;
-        let rows = stmt.query_map([], |row| {
-            Ok(StoredNode {
-                pubkey: row.get(0)?,
-                name: row.get(1)?,
-                approved_at: row.get(2)?,
-                access: row.get(3)?,
-                addr: row.get(4)?,
-            })
-        })?;
-        Ok(rows.collect::<rusqlite::Result<_>>()?)
+        // First, so that a change during the reading is noticed next time.
+        let others = conn
+            .prepare_cached("PRAGMA data_version")?
+            .query_row([], |row| row.get(0))?;
+        let version = (conn.total_changes(), others);
+        let mut kept = self.devices.lock().unwrap();
+        if let Some((_, devices)) = kept.as_ref().filter(|(at, _)| *at == version) {
+            return Ok(devices.clone());
+        }
+        let devices = Arc::new(Devices::new(read_nodes(&conn)?));
+        *kept = Some((version, devices.clone()));
+        Ok(devices)
+    }
+
+    pub fn list_nodes(&self) -> Result<Vec<StoredNode>> {
+        read_nodes(&self.conn.lock().unwrap())
     }
 
     /// May this device use the network? False for an unknown key.
@@ -910,12 +1292,15 @@ impl Store {
     /// again. Returns false (and changes nothing) if another exit has the name.
     pub fn rename_node(&self, pubkey: &str, name: &str) -> Result<bool> {
         let mut conn = self.conn.lock().unwrap();
+        if is_called(&conn, pubkey, name)? {
+            return Ok(true);
+        }
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         if device_name_taken(&tx, name, pubkey)? {
             return Ok(false);
         }
         tx.execute(
-            "UPDATE node_keys SET name = ?2 WHERE pubkey = ?1 AND name != ?2",
+            "UPDATE node_keys SET name = ?2 WHERE pubkey = ?1",
             rusqlite::params![pubkey, name],
         )?;
         tx.commit()?;
@@ -929,49 +1314,19 @@ impl Store {
     /// every address is taken.
     pub fn node_addr(&self, pubkey: &str) -> Result<Option<u16>> {
         let mut conn = self.conn.lock().unwrap();
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let current: Option<Option<u16>> = tx
-            .query_row(
-                "SELECT addr FROM node_keys WHERE pubkey = ?1",
-                rusqlite::params![pubkey],
-                |row| row.get(0),
-            )
-            .optional()?;
-        match current {
-            None => return Ok(None),
-            Some(Some(addr)) => return Ok(Some(addr)),
-            Some(None) => {}
+        // It never changes once it is there, so most need no transaction.
+        if let Some(settled) = settled_addr(&conn, pubkey)? {
+            return Ok(settled);
         }
-        let taken: std::collections::HashSet<u16> = {
-            let mut stmt = tx.prepare("SELECT addr FROM node_keys WHERE addr IS NOT NULL")?;
-            let rows = stmt.query_map([], |row| row.get(0))?;
-            rows.collect::<rusqlite::Result<_>>()?
-        };
-        let last: u16 = tx
-            .query_row(
-                "SELECT value FROM settings WHERE key = 'last_addr'",
-                [],
-                |row| row.get::<_, String>(0),
-            )
-            .optional()?
-            .and_then(|value| value.parse().ok())
-            .unwrap_or(0);
-        let mut onwards =
-            (last.saturating_add(1)..=LAST_NODE_ADDR).chain(FIRST_NODE_ADDR..=LAST_NODE_ADDR);
-        let Some(addr) = onwards.find(|a| *a >= FIRST_NODE_ADDR && !taken.contains(a)) else {
-            return Ok(None);
-        };
-        tx.execute(
-            "INSERT INTO settings (key, value) VALUES ('last_addr', ?1)
-             ON CONFLICT (key) DO UPDATE SET value = ?1",
-            rusqlite::params![addr.to_string()],
-        )?;
-        tx.execute(
-            "UPDATE node_keys SET addr = ?2 WHERE pubkey = ?1",
-            rusqlite::params![pubkey, addr],
-        )?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if let Some(settled) = settled_addr(&tx, pubkey)? {
+            return Ok(settled);
+        }
+        let mut free = FreeAddrs::read(&tx)?;
+        let addr = free.give(&tx, pubkey)?;
+        free.write(&tx)?;
         tx.commit()?;
-        Ok(Some(addr))
+        Ok(addr)
     }
 
     pub fn delete_node(&self, pubkey: &str) -> Result<bool> {
@@ -1045,6 +1400,45 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_passed_check_ends_with_the_proxy_it_was_about() {
+        let store = Store::open(":memory:").unwrap();
+        store.add_user("u", "p").unwrap();
+        let spec = crate::upstream::parse_line("10.0.0.1:1:u:p", crate::upstream::Scheme::Http);
+        let spec = spec.unwrap();
+        store.add_upstream("exit", &spec, None).unwrap();
+        let row = store.list_upstreams().unwrap().remove(0);
+        let check = UpstreamCheck {
+            exit_ip: Some("198.51.100.1".into()),
+            country: None,
+            city: None,
+            latency_ms: Some(7),
+            checked: 5,
+        };
+        let known = |store: &Store| store.upstream_checks().unwrap().remove(&row.id);
+        // Whoever changes the proxy, also without this code.
+        for (change, kept) in [
+            ("UPDATE upstreams SET name = 'x', group_name = 'g'", true),
+            ("UPDATE upstreams SET port = port", true),
+            ("UPDATE upstreams SET port = 2", false),
+            ("UPDATE upstreams SET password = NULL", false),
+            ("UPDATE upstreams SET enabled = 0", false),
+            ("DELETE FROM upstreams", false),
+        ] {
+            let before = store.list_upstreams().unwrap().remove(0);
+            let enabled = "UPDATE upstreams SET enabled = 1";
+            store.conn.lock().unwrap().execute_batch(enabled).unwrap();
+            let save = [(before, Some(check.clone()))];
+            store.save_upstream_checks(&save).unwrap();
+            assert_eq!(known(&store), Some(check.clone()));
+            store.conn.lock().unwrap().execute_batch(change).unwrap();
+            assert_eq!(known(&store).is_some(), kept, "{change}");
+            // A check of the proxy as it was before says nothing about it now.
+            store.save_upstream_checks(&save).unwrap();
+            assert_eq!(known(&store).is_some(), kept, "{change}");
+        }
+    }
 
     #[test]
     fn upstream_crud_dedupes_and_preserves_updates() -> Result<()> {
@@ -1147,6 +1541,67 @@ mod tests {
             store.list_upstreams()?.is_empty(),
             "the first row must roll back when the batch fails"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn many_upstreams_at_once_are_added_like_one_by_one() -> Result<()> {
+        use rand::{seq::SliceRandom, Rng, SeedableRng};
+        for seed in 0..100 {
+            let mut rng = rand::rngs::StdRng::seed_from_u64(seed);
+            let mut rows = Vec::new();
+            for _ in 0..30 {
+                // Few of each, so that they meet in all ways.
+                let mut any = |of: &[&str]| of.choose(&mut rng).unwrap().to_string();
+                let name = any(&[
+                    "a",
+                    "A",
+                    "b",
+                    "c",
+                    "d",
+                    "e",
+                    "Phone",
+                    "not valid",
+                    "x-type-y",
+                ]);
+                let group = any(&["", "", "g", "no good"]);
+                let url = format!(
+                    "{}://{}{}:{}",
+                    any(&["http", "socks5"]),
+                    any(&["", "u:1@", "u:2@", "U:1@"]),
+                    any(&["host", "Host", "other"]),
+                    any(&["1", "2"]),
+                );
+                let spec = crate::upstream::parse_line(&url, crate::upstream::Scheme::Http);
+                rows.push((name, spec.unwrap(), Some(group).filter(|g| !g.is_empty())));
+            }
+            let new = || -> Result<Store> {
+                let store = Store::open(":memory:")?;
+                store.add_user("u", "p")?;
+                store.approve_node("key", "phone", true)?;
+                store.add_upstream("b", &rows[0].1, None)?;
+                Ok(store)
+            };
+            let (one_by_one, at_once) = (new()?, new()?);
+            let expected: Vec<_> = rows
+                .iter()
+                .map(|(name, spec, group)| {
+                    let added = one_by_one.add_upstream(name, spec, group.as_deref());
+                    added.map_err(|error| error.to_string())
+                })
+                .collect();
+            let (first, second) = rows.split_at(rng.gen_range(0..30));
+            let mut outcomes = at_once.add_upstreams(first)?;
+            outcomes.extend(at_once.add_upstreams(second)?);
+            assert_eq!(outcomes, expected);
+            let list = |store: &Store| -> Result<Vec<_>> {
+                let rows = store.list_upstreams()?.into_iter();
+                Ok(rows
+                    .map(|row| (row.id, row.name, row.spec, row.group))
+                    .collect())
+            };
+            assert_eq!(list(&at_once)?, list(&one_by_one)?);
+        }
         Ok(())
     }
 
@@ -1264,6 +1719,25 @@ mod tests {
         Ok(())
     }
 
+    /// A hub that starts for the first time, and a command beside it.
+    #[test]
+    fn programs_that_make_the_database_together_all_open_it() {
+        let path = std::env::temp_dir().join(format!("warren-together-{}.db", std::process::id()));
+        for _ in 0..20 {
+            let _ = std::fs::remove_file(&path);
+            let start = std::sync::Barrier::new(4);
+            std::thread::scope(|s| {
+                for _ in 0..4 {
+                    s.spawn(|| {
+                        start.wait();
+                        Store::open(path.to_str().unwrap()).unwrap();
+                    });
+                }
+            });
+        }
+        let _ = std::fs::remove_file(path);
+    }
+
     #[test]
     fn two_devices_never_answer_to_one_name() -> Result<()> {
         let store = Store::open(":memory:")?;
@@ -1289,6 +1763,179 @@ mod tests {
         assert!(store.approve_node_if_name_free("d", "电视", true)?);
         assert!(store.approve_node_if_name_free("e", "手机", true)?);
         Ok(())
+    }
+
+    #[test]
+    fn a_device_that_comes_back_writes_nothing() -> Result<()> {
+        let store = Store::open(":memory:")?;
+        assert!(store.approve_node_if_name_free("a", "laptop", true)?);
+        let addr = store.node_addr("a")?;
+        let writes = || store.conn.lock().unwrap().total_changes();
+        let before = writes();
+        assert!(!store.node_name_taken_by_other("laptop", "a")?);
+        assert!(store.rename_node("a", "laptop")?);
+        assert_eq!(store.node_addr("a")?, addr);
+        assert_eq!(writes(), before);
+        // A new name is still written down, if only the case differs.
+        assert!(store.rename_node("a", "Laptop")?);
+        assert_eq!(store.list_nodes()?[0].name, "Laptop");
+        Ok(())
+    }
+
+    /// Joining together against one after the other as before: random devices, names
+    /// that clash in every way, codes that are gone, and devices that are known.
+    #[test]
+    fn joining_together_is_like_joining_one_after_the_other() -> Result<()> {
+        use rand::{rngs::StdRng, Rng, SeedableRng};
+        let names = [
+            "nas", "NAS", "n-a-s", "home_pc", "home-pc", "Home PC", "exit", "EXIT", "电视", "手机",
+            "", "a", "b", "c", "d", "e",
+        ];
+        let mut seen = HashSet::new();
+        for seed in 0..300 {
+            let mut random = StdRng::seed_from_u64(seed);
+            let stores = [Store::open(":memory:")?, Store::open(":memory:")?];
+            for store in &stores {
+                store.add_user("u", "p")?;
+                let spec = crate::upstream::parse_line("1.2.3.4:80", crate::upstream::Scheme::Http);
+                store.add_upstream("Exit", &spec.unwrap(), None)?;
+                store.add_token("one", "first")?;
+                store.add_token("two", "second")?;
+                store.set_token_access("two", false)?;
+            }
+            let [together, single] = &stores;
+            for _ in 0..4 {
+                let devices: Vec<_> = (0..random.gen_range(1..8))
+                    .map(|_| Joining {
+                        pubkey: format!("key-{}", random.gen_range(0..12)),
+                        name: names[random.gen_range(0..names.len())].into(),
+                        token: ["one", "two", "gone"][random.gen_range(0..3)].into(),
+                    })
+                    .collect();
+                for store in &stores {
+                    store.add_pending(&devices[0].pubkey, "waiting", "code")?;
+                }
+                let outcomes = together.join(&devices)?;
+                for (device, outcome) in devices.iter().zip(outcomes) {
+                    let Joining {
+                        pubkey,
+                        name,
+                        token,
+                    } = device;
+                    let expected = if !single.token_valid(token)? {
+                        Joined::CodeGone
+                    } else if single.approve_node_if_name_free(
+                        pubkey,
+                        name,
+                        single.token_access(token)?,
+                    )? {
+                        single.set_node_token(pubkey, token)?;
+                        single.node_addr(pubkey)?;
+                        Joined::Yes
+                    } else {
+                        Joined::NameTaken
+                    };
+                    assert_eq!(outcome, expected, "seed {seed}, {name:?}");
+                    seen.insert(format!("{outcome:?}"));
+                }
+                let all = |store: &Store| -> Result<Vec<String>> {
+                    let conn = store.conn.lock().unwrap();
+                    let mut rows = Vec::new();
+                    for sql in [
+                        "SELECT pubkey || name || coalesce(token, '-') || access || addr
+                         FROM node_keys ORDER BY pubkey",
+                        "SELECT pubkey || name FROM pending_nodes ORDER BY pubkey",
+                        "SELECT key || value FROM settings ORDER BY key",
+                    ] {
+                        let mut stmt = conn.prepare(sql)?;
+                        let found = stmt.query_map([], |row| row.get(0))?;
+                        rows.extend(found.collect::<rusqlite::Result<Vec<String>>>()?);
+                    }
+                    Ok(rows)
+                };
+                assert_eq!(all(together)?, all(single)?, "seed {seed}");
+                // One leaves again, and its address is not the next one given.
+                let gone = format!("key-{}", random.gen_range(0..12));
+                assert_eq!(together.delete_node(&gone)?, single.delete_node(&gone)?);
+            }
+        }
+        assert_eq!(seen.len(), 3);
+        Ok(())
+    }
+
+    #[test]
+    fn devices_are_read_again_after_every_change() -> Result<()> {
+        let path = std::env::temp_dir().join(format!("warren-dev-{}.db", rand::random::<u64>()));
+        let path = path.to_str().unwrap();
+        let store = Store::open(path)?;
+        let label = |name: &str| DeviceRef::Label(name.into());
+        assert!(store.devices()?.find(&label("home-pc")).is_none());
+        store.approve_node("a", "Home PC", true)?;
+        let addr = store.node_addr("a")?.unwrap();
+        let known = store.devices()?;
+        assert_eq!(known.find(&label("home-pc")).unwrap().pubkey, "a");
+        assert_eq!(known.find(&DeviceRef::Addr(addr)).unwrap().pubkey, "a");
+        assert!(Arc::ptr_eq(&known, &store.devices()?), "read again");
+
+        // By another process, like `warren approve`.
+        let other = Store::open(path)?;
+        other.approve_node("b", "phone", false)?;
+        let known = store.devices()?;
+        assert!(!known.find(&label("phone")).unwrap().access);
+        other.set_node_access("b", true)?;
+        assert!(store.devices()?.find(&label("phone")).unwrap().access);
+        assert!(store.rename_node("a", "attic")?);
+        assert!(store.devices()?.find(&label("home-pc")).is_none());
+        assert!(store.delete_node("b")?);
+        assert_eq!(store.devices()?.all, store.list_nodes()?);
+        assert!(store.devices()?.find(&label("phone")).is_none());
+        // Windows deletes no file that is still open.
+        drop((store, other));
+        let _ = std::fs::remove_file(path);
+        Ok(())
+    }
+
+    #[test]
+    fn devices_that_arrive_together_share_no_name_or_address() -> Result<()> {
+        let store = Store::open(":memory:")?;
+        std::thread::scope(|threads| {
+            for thread in 0..4 {
+                let store = &store;
+                threads.spawn(move || {
+                    for n in 0..100 {
+                        // Each name is wanted by all four, spelled in two ways.
+                        let name = format!("{}{n}", ["dev-", "Dev_"][thread % 2]);
+                        let key = format!("{thread}/{n}");
+                        let got = store.approve_node_if_name_free(&key, &name, true).unwrap();
+                        assert_eq!(store.node_addr(&key).unwrap().is_some(), got);
+                    }
+                });
+            }
+        });
+        let nodes = store.list_nodes()?;
+        let labels: HashSet<_> = nodes.iter().map(|n| peers::label(&n.name)).collect();
+        let addrs: HashSet<_> = nodes.iter().map(|n| n.addr.unwrap()).collect();
+        assert_eq!((nodes.len(), labels.len(), addrs.len()), (100, 100, 100));
+        Ok(())
+    }
+
+    #[test]
+    fn of_two_devices_with_one_label_the_first_has_it() {
+        let node = |pubkey: &str, name: &str, approved_at| StoredNode {
+            pubkey: pubkey.into(),
+            name: name.into(),
+            approved_at,
+            access: true,
+            addr: None,
+        };
+        let nodes = vec![
+            node("later", "home-pc", 2),
+            node("first", "home_pc", 1),
+            node("latest", "Home PC", 3),
+        ];
+        let found = Devices::new(nodes);
+        let found = found.find(&DeviceRef::Label("home-pc".into())).unwrap();
+        assert_eq!(found.pubkey, "first");
     }
 
     #[test]

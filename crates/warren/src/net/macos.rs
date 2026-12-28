@@ -5,7 +5,7 @@ use std::ffi::CString;
 use std::io::{self, Write};
 use std::net::{IpAddr, Ipv4Addr};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 
 use anyhow::{Context, Result};
 use tokio::io::unix::AsyncFd;
@@ -13,6 +13,7 @@ use tokio::io::Interest;
 use warren_proto::DEVICE_DOMAIN as DOMAIN;
 
 use super::{MTU, PREFIX};
+use crate::files;
 use crate::peers::RESOLVER;
 use crate::service::run_cmd_quiet;
 
@@ -270,7 +271,7 @@ fn add_route(family: &str, network: &str, interface: &str, flags: &[&str]) -> Re
 /// Run a command that has to work, with what it said if it doesn't. (`route`
 /// reports success either way, so what it said decides.)
 fn run(command: &str, args: &[&str]) -> Result<()> {
-    let output = Command::new(command)
+    let output = files::command(command)
         .args(args)
         .output()
         .with_context(|| format!("run {command}"))?;
@@ -284,7 +285,7 @@ fn run(command: &str, args: &[&str]) -> Result<()> {
 
 /// Feed commands to scutil and return what it prints.
 fn scutil(commands: &str) -> io::Result<String> {
-    let mut child = Command::new("scutil")
+    let mut child = files::command("scutil")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())

@@ -4,11 +4,12 @@
 use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result};
-use tokio::io::{copy_bidirectional, AsyncReadExt};
+use tokio::io::AsyncReadExt;
 use tokio::sync::watch;
 use tokio::time::{sleep, timeout, Duration};
 use warren_proto::Exit;
 
+use crate::files;
 use crate::identity::Identity;
 use crate::ipc::{self, Interface, Listener, Request, Response, Status};
 use crate::link::{Link, LinkState};
@@ -16,7 +17,7 @@ use crate::node::{Agent, Backoff, LinkConfig, LinkEnd, LinkEvents};
 use crate::peers::{dashboard, device_ref, label};
 use crate::router::{Router, Stream};
 use crate::settings::{Paths, Settings};
-use crate::{localproxy, net, service, tray};
+use crate::{localproxy, net, service, splice, tray};
 
 /// How often a device asks whether it has been approved. The hub refuses two
 /// handshakes in the same second.
@@ -49,6 +50,7 @@ pub enum Stop {
 
 /// Run the service until `shutdown` flips.
 pub async fn run(paths: Paths, mut shutdown: watch::Receiver<bool>, stop: Stop) -> Result<()> {
+    files::allow_many();
     if paths.system {
         service::protect(&paths.dir)?;
         tray::prepare();
@@ -199,7 +201,7 @@ impl Daemon {
             };
             let wait = self.after(end, &config, &mut backoff);
             tokio::select! {
-                () = sleep(wait) => {}
+                () = agent.pause(wait, &mut backoff) => {}
                 _ = restart.changed() => {}
                 _ = shutdown.changed() => {}
             }
@@ -208,11 +210,11 @@ impl Daemon {
 
     /// React to the end of a link, and say how long to wait before the next.
     fn after(&self, end: LinkEnd, config: &LinkConfig, backoff: &mut Backoff) -> Duration {
-        let reason = match end {
+        let reason = match &end {
             LinkEnd::Closed => {
                 self.link.set_state(LinkState::Connecting);
                 *backoff = Backoff::default();
-                return backoff.next_delay();
+                return Duration::ZERO;
             }
             LinkEnd::Waiting => return APPROVAL_POLL,
             LinkEnd::NameTaken if self.settings.borrow().auto_name => {
@@ -229,11 +231,11 @@ impl Daemon {
                 self.link.set_state(LinkState::Failed { reason });
                 return NAME_TAKEN_RETRY;
             }
-            LinkEnd::Failed(error) => explain(&error, config),
+            LinkEnd::Failed(error) | LinkEnd::Lost(error, _) => explain(error, config),
         };
         tracing::warn!(%reason, "not connected");
         self.link.set_state(LinkState::Failed { reason });
-        backoff.next_delay()
+        backoff.after(&end)
     }
 
     async fn serve_commands(self: &Arc<Self>, listener: &Arc<Listener>) -> Result<()> {
@@ -310,7 +312,7 @@ impl Daemon {
             return;
         }
         if let Some(mut target) = dialed {
-            let _ = copy_bidirectional(&mut stream, &mut target).await;
+            let _ = splice::ask(&mut stream, &mut target).await;
         }
     }
 

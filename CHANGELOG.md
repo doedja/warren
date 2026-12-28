@@ -5,6 +5,78 @@ workflow publishes each version's section here as its GitHub release notes.
 
 [Keep a Changelog]: https://keepachangelog.com/en/1.1.0/
 
+## [0.8.0] - 2026-12-28
+
+warren gets faster and steadier, most of all on slow or bad lines and with many
+devices or exits. Update the hub first, then the exits, then the other devices.
+Until then, old and new versions work together.
+
+### Faster
+
+- **Browsing stays quick beside a large transfer.** Through an exit with
+  10 Mbit/s, a small page then takes about half a second instead of almost one,
+  and at 40 Mbit/s a third instead of two thirds. The hub and devices on Linux do
+  this.
+- **Back in about a second after the hub restarts.** A device that had lost its hub
+  a few times waited up to 37 seconds every time. Devices are also back within
+  seconds after the computer wakes from sleep.
+- **A hub answers right after it starts.** One that isn't told its public address
+  looked it up first, for up to 3 seconds. It now also finds the address if the
+  network comes up later.
+- **Restarting or updating a device** no longer waits 20 seconds for connections
+  that nobody uses, so an only exit is back almost at once.
+- **Many devices.** After a restart, thousands of devices are back within seconds. A
+  thousand new ones join with a code in about a second, also with a slow disk.
+- **Many exits.** A hub opens connections about 8 times faster with 1,000 external
+  proxies and 19 times with 10,000. The dashboard stays quick, downloads about a
+  tenth, and no longer makes traffic stutter while it's open.
+- **External proxies** that worked before a restart are used right away, with their
+  countries, instead of after minutes. Added ones are used within seconds. A long
+  list is imported in a moment and holds nobody up. SOCKS5 proxies with a login
+  connect up to ten times faster.
+- **UDP through an exit** (HTTP/3, games) no longer looks up the name for every
+  packet, and the first packet saves a round trip.
+- **Less work** for the processor in fast transfers and with hundreds of
+  connections, and about four times less to download for an idle computer with the
+  desktop menu.
+- `warren up` says that you're connected as soon as you are.
+
+### Fixed
+
+- **Uploads could lose their end** without an error if the program finished sending
+  before the server had read everything.
+- **Slow downloads could stand still for good** with an exit in use, if the program
+  read more slowly than its data came in.
+- **Cancelled downloads stayed open at the exit** until the server gave up, and held
+  memory there. After 2,048 of them the exit lost its link. Updating the hub is
+  enough for this.
+- **A torrent client or a scanner on the same computer** no longer holds up web
+  pages, names and mail.
+- **More than 64 connections through one exit** work again if no other exit has
+  room: up to 750 for proxy clients.
+- **Hubs and devices carry thousands of connections** instead of about 980 (240 on
+  macOS), and a hub that is full stays within reach for devices and the dashboard.
+- **More than about 5,000 devices or external proxies**: devices got no addresses,
+  names or exits from such a hub.
+- **Every exit gets its country**, also with more than 45 of them.
+- A burst of new connections could leave a device out of reach for up to 75 seconds,
+  or stop its UDP.
+- A new hub could fail to start if another `warren` command opened its database at
+  the same moment.
+- Hubs and websites with several addresses are reached if one of them doesn't
+  answer.
+
+### Good to know
+
+- If a UDP server gets a new address behind the same name, an open connection
+  follows after about 10 seconds.
+- Next to a scan, connections to ports from 1024 up can still be refused for a
+  moment.
+- When a device restarts, connections through it that have been silent for 5 seconds
+  end at once. Running transfers still get up to 20 seconds.
+- An answer that a program leaves unread for an hour, after it has finished sending,
+  is given up.
+
 ## [0.7.0] - 2026-12-26
 
 ### Added

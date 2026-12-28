@@ -7,7 +7,7 @@ use std::net::{IpAddr, Ipv4Addr};
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 
 use anyhow::{Context, Result};
 use tokio::io::unix::AsyncFd;
@@ -15,6 +15,7 @@ use tokio::io::Interest;
 
 use super::{MTU, PREFIX};
 use crate::egress::FWMARK;
+use crate::files;
 use crate::peers::RESOLVER;
 use crate::service::run_cmd_quiet;
 use warren_proto::DEVICE_DOMAIN as DOMAIN;
@@ -283,7 +284,7 @@ fn keep_inbound() {
 
 fn nft(rules: &str) -> bool {
     use std::io::Write;
-    let child = Command::new("nft")
+    let child = files::command("nft")
         .args(["-f", "-"])
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
@@ -298,7 +299,7 @@ fn nft(rules: &str) -> bool {
 
 /// Run a command that has to work, with what it said if it doesn't.
 fn run(command: &str, args: &[&str]) -> Result<()> {
-    let output = Command::new(command)
+    let output = files::command(command)
         .args(args)
         .output()
         .with_context(|| format!("run {command}"))?;

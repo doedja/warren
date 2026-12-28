@@ -6,12 +6,12 @@ use std::net::{Ipv4Addr, Ipv6Addr};
 use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result};
-use tokio::io::{copy_bidirectional, AsyncWriteExt};
+use tokio::io::AsyncWriteExt;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::time::{timeout, Duration};
 
 use crate::router::Router;
-use crate::{proxy, socks5};
+use crate::{proxy, socks5, splice};
 
 const PORT: u16 = 1080;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
@@ -111,7 +111,7 @@ async fn serve_socks(mut client: TcpStream, router: Router) -> Result<()> {
     match router.connect(&host, port, wanted(&username)).await {
         Ok(mut target) => {
             socks5::write_reply(&mut client, socks5::REP_SUCCESS).await?;
-            copy_bidirectional(&mut client, &mut target).await?;
+            splice::ask(&mut client, &mut target).await?;
         }
         Err(reason) => {
             tracing::debug!(%host, port, %reason, "local proxy could not connect");
@@ -146,7 +146,7 @@ async fn serve_http(mut client: TcpStream, router: Router) -> Result<()> {
             } else {
                 target.write_all(&head).await?;
             }
-            copy_bidirectional(&mut client, &mut target).await?;
+            splice::ask(&mut client, &mut target).await?;
             Ok(())
         }
         Err(reason) => refuse(&mut client, "502 Bad Gateway", &reason).await,

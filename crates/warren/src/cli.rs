@@ -17,6 +17,8 @@ use crate::{hub, identity, node, service, tray};
 
 /// How long `warren up` keeps an eye on a hub that isn't answering.
 const GIVE_UP_AFTER: Duration = Duration::from_secs(12);
+/// How often `up` looks whether the link is there, once that takes a while.
+const LOOK_EVERY: Duration = Duration::from_millis(300);
 
 #[derive(Args, Debug, Clone)]
 pub struct UpArgs {
@@ -224,12 +226,18 @@ fn install_service() -> Result<()> {
 async fn follow() -> Result<()> {
     let mut asked = false;
     let mut failing_since = None;
+    let mut online_since = None;
+    let start = Instant::now();
     loop {
         let status = Client::required().await?.status().await?;
         match &status.link {
             LinkState::Online => {
-                print!("{}", render(&status));
-                return Ok(());
+                // The interface comes up right after the link, or says why it can't.
+                let since = *online_since.get_or_insert_with(Instant::now);
+                if status.interface != Interface::Off || since.elapsed() > LOOK_EVERY {
+                    print!("{}", render(&status));
+                    return Ok(());
+                }
             }
             LinkState::Waiting { code, url } => {
                 failing_since = None;
@@ -250,8 +258,14 @@ async fn follow() -> Result<()> {
             LinkState::Connecting => {}
             LinkState::Off => anyhow::bail!("warren was stopped by another command"),
         }
-        tokio::time::sleep(Duration::from_millis(300)).await;
+        tokio::time::sleep(next_look(start.elapsed())).await;
     }
+}
+
+/// Whoever has waited for so long looks again after this, so that looking adds no
+/// more than a quarter to it.
+fn next_look(waited: Duration) -> Duration {
+    (waited / 4).clamp(Duration::from_millis(10), LOOK_EVERY)
 }
 
 fn ask_for_approval(code: &str, url: Option<&str>) {
@@ -487,6 +501,9 @@ fn render(status: &Status) -> String {
                 );
                 line(row.trim_end().to_string());
             }
+            if network.left_out > 0 {
+                line(format!("  and {} more, too many to list", network.left_out));
+            }
             line(String::new());
         }
         // An older hub, or one that was slow to answer.
@@ -557,6 +574,21 @@ mod tests {
     use crate::peers::{Me, Network};
     use warren_proto::Exit;
 
+    #[test]
+    fn looking_adds_no_more_than_a_quarter_to_the_waiting() {
+        for came_up in [1, 9, 40, 200, 1000, 5000].map(Duration::from_millis) {
+            let (mut looked, mut looks) = (Duration::ZERO, 0);
+            while looked < came_up {
+                looked += next_look(looked);
+                looks += 1;
+            }
+            let added = looked - came_up;
+            assert!(added <= (came_up / 4).max(Duration::from_millis(10)));
+            assert!(added <= LOOK_EVERY);
+            assert!(looks <= 40, "{looks} looks for {came_up:?}");
+        }
+    }
+
     fn online() -> Status {
         let peer = |name: &str, last: u8| Peer {
             name: name.into(),
@@ -578,6 +610,7 @@ mod tests {
                 hub_version: "0".into(),
                 dashboard_url: None,
                 dashboard_port: None,
+                left_out: 0,
                 me: Me {
                     name: "laptop".into(),
                     ip: Some([198, 19, 0, 2].into()),

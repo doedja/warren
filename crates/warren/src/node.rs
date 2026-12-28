@@ -12,16 +12,17 @@
 use std::net::SocketAddr;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{anyhow, Context, Result};
 use clap::{Args, Subcommand};
 use rand::Rng;
-use tokio::io::{copy_bidirectional, split};
+use tokio::io::split;
 use tokio::net::TcpStream;
 use tokio::net::UdpSocket;
 use tokio::sync::{mpsc, watch};
+use tokio::time::Instant;
 use tokio_rustls::rustls::pki_types::ServerName;
 use tokio_rustls::TlsConnector;
 
@@ -30,20 +31,23 @@ use warren_proto::{
     PROTOCOL_VERSION,
 };
 
-use crate::conn::Conn;
+use crate::conn::{prepare_link, Conn};
 use crate::egress::{self, Policy};
+use crate::files;
 use crate::identity::Identity;
 use crate::link::{Link, LinkState};
 use crate::mux;
 use crate::peers::dashboard;
 #[cfg(windows)]
 use crate::service::ps_single_quote;
+use crate::splice::{self, Used};
 use crate::tls;
+use crate::udp_names::{Heard, Names};
 use crate::wire::{read_msg, write_msg};
 
 /// On SIGTERM/SIGINT the node stops taking new dials and waits up to this long
 /// for in-flight splices to finish before exiting, so a redeploy does not cut
-/// live requests.
+/// live requests. Those that nobody uses at the moment end at once.
 const DRAIN_BUDGET: Duration = Duration::from_secs(20);
 /// Window over which an auto-update is randomly delayed. A hub redeploy announces
 /// the new version to every auto-update node at once; without a stagger they would
@@ -64,6 +68,10 @@ const UPDATE_REARM: Duration = Duration::from_secs(600);
 /// connect_once forever and the reconnect loop never runs. On timeout we return
 /// an error and fall into the existing backoff/retry, like the steady-state read.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long to wait for the hub's machine to answer at all. The system repeats an
+/// unanswered request ever less often, so once a hub is back, asking anew gets
+/// through sooner than waiting on.
+const ANSWER_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Args, Debug)]
 pub struct NodeArgs {
@@ -162,13 +170,16 @@ impl LinkConfig {
 /// Why the link ended or never came up.
 #[derive(Debug)]
 pub enum LinkEnd {
-    /// It worked and then closed, or we were asked to stop.
+    /// We were asked to stop.
     Closed,
     /// The hub is waiting for someone to approve this device.
     Waiting,
     /// Another device already uses this name.
     NameTaken,
+    /// It never came up.
     Failed(anyhow::Error),
+    /// It was up for this long and then broke.
+    Lost(anyhow::Error, Duration),
 }
 
 /// What the link learned that its owner should remember.
@@ -226,6 +237,7 @@ fn resolve(args: &RunArgs) -> Result<LinkConfig> {
 }
 
 pub async fn run_agent(args: RunArgs) -> Result<()> {
+    files::allow_many();
     let config = resolve(&args)?;
     // Fail on a bad fingerprint now rather than retrying it forever.
     config.connector()?;
@@ -253,9 +265,9 @@ pub async fn run_agent(args: RunArgs) -> Result<()> {
                 backoff = Backoff::default();
             }
             end => {
-                let sleep = backoff.next_delay();
+                let sleep = backoff.after(&end);
                 let error = match end {
-                    LinkEnd::Failed(error) => format!("{error:#}"),
+                    LinkEnd::Failed(error) | LinkEnd::Lost(error, _) => format!("{error:#}"),
                     LinkEnd::NameTaken => format!(
                         "node name '{}' is already in use by another device; pass a unique --name",
                         config.name
@@ -263,7 +275,7 @@ pub async fn run_agent(args: RunArgs) -> Result<()> {
                     _ => "pending admin approval; approve it in the hub dashboard".into(),
                 };
                 tracing::warn!(%error, backoff_ms = sleep.as_millis() as u64, "control connection error; reconnecting");
-                tokio::time::sleep(sleep).await;
+                agent.pause(sleep, &mut backoff).await;
             }
         }
     }
@@ -295,6 +307,8 @@ pub struct Agent {
     /// stagger does not schedule a second one.
     update_pending: Arc<AtomicBool>,
     last_sign_in: AtomicU64,
+    /// Where the hub was when it last answered.
+    hub: Mutex<Option<SocketAddr>>,
 }
 
 /// Acquire (or release) a Termux CPU wake lock so Android Doze does not suspend
@@ -309,7 +323,7 @@ fn termux_wakelock(acquire: bool) {
     } else {
         "termux-wake-unlock"
     };
-    let _ = std::process::Command::new(cmd).spawn();
+    let _ = files::command(cmd).spawn();
 }
 
 /// Wait up to DRAIN_BUDGET for in-flight dials to finish, then return so the
@@ -541,15 +555,14 @@ fn unix_update_cmd(r: &LinkConfig) -> String {
 /// new session (setsid) escapes the service's process-group teardown.
 #[cfg(unix)]
 fn spawn_detached_unix(script: &str) -> bool {
-    use std::process::Command;
     if unix_command_exists("systemd-run") {
-        return Command::new("systemd-run")
+        return files::command("systemd-run")
             .args(["--collect", "--quiet", "sh", "-c", script])
             .status()
             .map(|s| s.success())
             .unwrap_or(false);
     }
-    let mut cmd = Command::new("sh");
+    let mut cmd = files::command("sh");
     cmd.arg("-c").arg(script);
     // SAFETY: the only work in the child between fork and exec is setsid(), which
     // is async-signal-safe. It detaches the child into a new session so a service
@@ -566,7 +579,7 @@ fn spawn_detached_unix(script: &str) -> bool {
 
 #[cfg(unix)]
 fn unix_command_exists(name: &str) -> bool {
-    std::process::Command::new("sh")
+    files::command("sh")
         .arg("-c")
         .arg(format!("command -v {name} >/dev/null 2>&1"))
         .status()
@@ -603,22 +616,49 @@ fn spawn_signal_handler(tx: watch::Sender<bool>) {
     });
 }
 
-/// Reconnect delays: none, then 1 s doubling to 30 s, with some jitter.
+/// How long to wait before trying the hub again: not at all, then a second, and in
+/// a long outage a twentieth of the time it has lasted, up to half a minute, with
+/// some jitter. A hub that is back has its devices back soon, however long it was
+/// gone, and one that is gone for good is hardly asked.
 #[derive(Default)]
-pub struct Backoff(u64);
+pub struct Backoff(Option<Instant>);
 
 impl Backoff {
-    pub fn next_delay(&mut self) -> Duration {
-        const BASE: u64 = 1_000;
-        const CAP: u64 = 30_000;
-        if self.0 == 0 {
-            self.0 = BASE;
-            return Duration::ZERO;
+    /// The longest wait, without the jitter.
+    const MOST: Duration = Duration::from_secs(30);
+
+    /// How long to wait now that a link has ended or didn't come up.
+    ///
+    /// The trouble of before is over if the link held for longer than anyone ever
+    /// waits. A shorter one doesn't count: a hub that lets a device in and breaks
+    /// right after would be asked again and again without a pause.
+    pub fn after(&mut self, end: &LinkEnd) -> Duration {
+        if matches!(end, LinkEnd::Lost(_, held) if *held >= Self::MOST) {
+            *self = Backoff::default();
         }
-        let wait = self.0.min(CAP);
-        let j = rand::thread_rng().gen_range(0..=(wait / 4));
-        self.0 = (self.0 * 2).min(CAP);
-        Duration::from_millis(wait + j)
+        self.next_delay()
+    }
+
+    fn next_delay(&mut self) -> Duration {
+        let Some(since) = self.0 else {
+            self.0 = Some(Instant::now());
+            return Duration::ZERO;
+        };
+        let wait = since.elapsed() / 20;
+        let wait = wait.clamp(Duration::from_secs(1), Self::MOST);
+        wait + wait.mul_f64(rand::thread_rng().gen_range(0.0..0.25))
+    }
+
+    /// How often to look for a new network between attempts. Most come back within
+    /// minutes. After that, a phone in a drawer has better uses for its battery, and
+    /// the next attempt is never far away.
+    fn look_every(&self) -> Option<Duration> {
+        let minutes = self.0.map_or(0, |since| since.elapsed().as_secs() / 60);
+        match minutes {
+            0..3 => Some(Duration::from_secs(2)),
+            3..10 => Some(Duration::from_secs(15)),
+            _ => None,
+        }
     }
 }
 
@@ -636,9 +676,15 @@ async fn dial_conn(
     connector: &Option<TlsConnector>,
 ) -> Result<(Conn, Option<String>, Way)> {
     let (host, port) = split_host_port(addr)?;
-    let tcp = egress::connect(host, port)
-        .await
-        .with_context(|| format!("connect {addr}"))?;
+    let tcp = async {
+        // Looking up the name may take longer: a resolver or two can be dead.
+        let addrs = egress::resolve(host, port).await?;
+        tokio::time::timeout(ANSWER_TIMEOUT, egress::connect_any(&addrs))
+            .await
+            .unwrap_or_else(|_| Err(std::io::ErrorKind::TimedOut.into()))
+    };
+    let tcp = tcp.await.with_context(|| format!("connect {addr}"))?;
+    prepare_link(&tcp);
     notice_silence(&tcp);
     let way = Way {
         from: tcp.local_addr()?,
@@ -715,6 +761,23 @@ impl Agent {
             in_flight: Arc::new(AtomicU32::new(0)),
             update_pending: Arc::new(AtomicBool::new(false)),
             last_sign_in: AtomicU64::new(0),
+            hub: Mutex::new(None),
+        }
+    }
+
+    /// Wait before the next attempt, but no longer than it takes this computer to
+    /// get a network, or another one. Then what went wrong before says nothing.
+    pub async fn pause(&self, wait: Duration, backoff: &mut Backoff) {
+        let hub = *self.hub.lock().unwrap();
+        let Some(every) = backoff.look_every() else {
+            return tokio::time::sleep(wait).await;
+        };
+        tokio::select! {
+            () = tokio::time::sleep(wait) => {}
+            () = egress::new_way(hub, every) => {
+                tracing::info!("this computer has a network again");
+                *backoff = Backoff::default();
+            }
         }
     }
 
@@ -759,12 +822,13 @@ impl Agent {
                     if version > SHARE_ONLY_VERSION {
                         events.welcomed();
                     }
+                    let up = Instant::now();
                     return match self
                         .serve(config, version, (opener, ctrl, driver), way, shutdown)
                         .await
                     {
                         Ok(()) => LinkEnd::Closed,
-                        Err(error) => LinkEnd::Failed(error),
+                        Err(error) => LinkEnd::Lost(error, up.elapsed()),
                     };
                 }
                 Ok(Greeted::TooNew) if version > SHARE_ONLY_VERSION => {
@@ -795,6 +859,7 @@ impl Agent {
             tokio::time::timeout(CONNECT_TIMEOUT, dial_conn(&config.hub, &connector))
                 .await
                 .map_err(|_| anyhow!("connect to hub timed out"))??;
+        *self.hub.lock().unwrap() = Some(way.to);
         if let Some(seen) = fingerprint.as_deref().filter(|_| config.first_contact()) {
             events.pinned(seen);
         }
@@ -877,13 +942,14 @@ impl Agent {
         &self,
         config: &LinkConfig,
         version: u16,
-        (opener, ctrl, _driver): (mux::Opener, mux::MuxStream, mux::DriverHandle),
+        (opener, ctrl, driver): (mux::Opener, mux::MuxStream, mux::DriverHandle),
         way: Way,
         mut shutdown_rx: watch::Receiver<bool>,
     ) -> Result<()> {
         let modern = version >= warren_proto::CLIENT_MIN_VERSION;
         let _published = self.link.publish(modern.then(|| opener.clone()));
         let in_flight = self.in_flight.clone();
+        let paused = splice::Paused::default();
         let policy = config.policy;
         let (mut rd, mut wr) = split(ctrl);
         let (ntx, mut nrx) = mpsc::unbounded_channel::<NodeToHub>();
@@ -918,8 +984,9 @@ impl Agent {
             }
         });
 
-        let moved = egress::moved(way.from, way.to);
-        tokio::pin!(moved);
+        // The hub gives up on a device it hasn't heard from for so long.
+        let lost = egress::lost(way.from, way.to, mux::LINK_READ_TIMEOUT);
+        tokio::pin!(lost);
         let res: Result<()> = (async {
         'read: loop {
             // Already draining: stop taking new dials, let the loop exit cleanly.
@@ -928,9 +995,7 @@ impl Agent {
             }
             tokio::select! {
                 _ = shutdown_rx.changed() => break 'read Ok(()),
-                () = &mut moved => {
-                    break 'read Err(anyhow!("this computer moved to another network"));
-                }
+                why = &mut lost => break 'read Err(anyhow!(why)),
                 read = tokio::time::timeout(mux::LINK_READ_TIMEOUT, read_msg(&mut rd)) => match read {
                     Ok(Ok(msg)) => match msg {
                         HubToNode::Ping { nonce } => {
@@ -947,18 +1012,22 @@ impl Agent {
                             // RAII guard so the count is decremented even if the
                             // dial task panics; drain accounting relies on it.
                             let guard = mux::InFlightGuard::new(in_flight.clone());
+                            let stop = shutdown_rx.clone();
+                            let paused = paused.clone();
                             tokio::spawn(async move {
                                 let _g = guard;
-                                handle_dial(opener, conn_id, nonce, host, port, policy, ntx2).await;
+                                let dial = (conn_id, nonce, host, port);
+                                handle_dial(opener, dial, policy, ntx2, &paused, stop).await;
                             });
                         }
                         HubToNode::UdpOpen { conn_id, nonce } => {
                             let opener = opener.clone();
                             let ntx2 = ntx.clone();
                             let guard = mux::InFlightGuard::new(in_flight.clone());
+                            let stop = shutdown_rx.clone();
                             tokio::spawn(async move {
                                 let _g = guard;
-                                handle_udp(opener, conn_id, nonce, policy, ntx2).await;
+                                handle_udp(opener, conn_id, nonce, policy, ntx2, stop).await;
                             });
                         }
                         HubToNode::HubVersion { version } => {
@@ -977,6 +1046,12 @@ impl Agent {
         // yamux driver, so let them finish (up to the budget) BEFORE aborting it.
         // New ones are turned down at once, so the hub can try another device.
         if *shutdown_rx.borrow() {
+            let deadline = tokio::time::Instant::now() + DRAIN_BUDGET;
+            let finish = async {
+                drain_in_flight(&in_flight).await;
+                // The end of what they carried may still wait for a slow line.
+                let _ = tokio::time::timeout_at(deadline, driver.finish()).await;
+            };
             let turn_down = async {
                 while let Ok(msg) = read_msg::<_, HubToNode>(&mut rd).await {
                     let (HubToNode::Dial { conn_id, .. } | HubToNode::UdpOpen { conn_id, .. }) =
@@ -990,15 +1065,15 @@ impl Agent {
                 std::future::pending::<()>().await;
             };
             tokio::select! {
-                () = drain_in_flight(&in_flight) => {}
+                () = finish => {}
                 () = turn_down => {}
             }
         }
 
         writer.abort();
         reporter.abort();
-        // _driver's DriverHandle aborts the yamux driver when it drops here (after
-        // the drain above, so in-flight splices were not cut short on shutdown).
+        // If it hasn't finished above, the DriverHandle aborts the yamux driver when
+        // it drops here.
         res
     }
 }
@@ -1041,15 +1116,13 @@ async fn fetch_public_info() -> Option<(String, Option<String>, Option<String>, 
     Some((ip, country, city, latency_ms))
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn handle_dial(
     opener: mux::Opener,
-    conn_id: u64,
-    nonce: u64,
-    host: String,
-    port: u16,
+    (conn_id, nonce, host, port): (u64, u64, String, u16),
     policy: Policy,
     ntx: mpsc::UnboundedSender<NodeToHub>,
+    paused: &splice::Paused,
+    stop: watch::Receiver<bool>,
 ) {
     // Dial the target from this node: this is the residential egress. Bounded:
     // the hub gives up at 15s, and a black-holed target would otherwise sit in
@@ -1098,7 +1171,7 @@ async fn handle_dial(
         return;
     }
 
-    let _ = copy_bidirectional(&mut data, &mut target).await;
+    splice::serve_until(&mut data, &mut target, paused, stop).await;
 }
 
 /// Serve a UDP relay for a SOCKS5 UDP ASSOCIATE: open the relay stream, then
@@ -1112,6 +1185,7 @@ async fn handle_udp(
     nonce: u64,
     policy: Policy,
     ntx: mpsc::UnboundedSender<NodeToHub>,
+    stop: watch::Receiver<bool>,
 ) {
     let mut stream = match mux::open(&opener).await {
         Ok(s) => s,
@@ -1153,31 +1227,54 @@ async fn handle_udp(
     // Both egress sockets funnel replies through one channel to a single writer,
     // so the stream's write half is never touched from two tasks at once.
     let (reply_tx, mut reply_rx) = mpsc::unbounded_channel::<UdpDatagram>();
+    // Who sent the last datagram doesn't tell whether another one is to come.
+    let used = Arc::new(Used::default());
+    let replied = used.clone();
     let writer = tokio::spawn(async move {
         while let Some(dg) = reply_rx.recv().await {
             if write_msg(&mut swr, &dg).await.is_err() {
                 break;
             }
+            replied.now();
         }
     });
-    let r4 = spawn_udp_recv(udp4.clone(), reply_tx.clone());
-    let optional = [udp6.clone(), own.clone()];
-    let others = optional.map(|s| s.map(|s| spawn_udp_recv(s, reply_tx.clone())));
+    let lookup = |host: String| async move { egress::resolve(&host, 0).await };
+    let mut names = Names::new(policy, lookup);
+    let receive = |socket| spawn_udp_recv(socket, reply_tx.clone(), names.heard());
+    let r4 = receive(udp4.clone());
+    let others = [udp6.clone(), own.clone()].map(|socket| socket.map(receive));
     drop(reply_tx); // writer ends once the recv tasks (the only senders) stop.
 
     // Client datagrams from the hub -> the target, out the family-matched socket.
-    while let Ok(dg) = read_msg::<_, UdpDatagram>(&mut srd).await {
-        if let Ok(addrs) = egress::resolve(&dg.host, dg.port).await {
-            let allowed = addrs.into_iter().find(|a| policy.check(a.ip()).is_ok());
-            let Some(to) = allowed else { continue };
-            let socket = match to.ip() {
-                IpAddr::V4(ip) if ip.is_loopback() => own.as_ref(),
-                IpAddr::V4(_) => Some(&udp4),
-                IpAddr::V6(_) => udp6.as_ref(),
-            };
-            if let Some(socket) = socket {
-                let _ = socket.send_to(&dg.data, to).await;
+    // A slow lookup holds up only the datagrams for that name.
+    let send = async |(to, datagram): (SocketAddr, UdpDatagram)| {
+        let socket = match to.ip() {
+            IpAddr::V4(ip) if ip.is_loopback() => own.as_ref(),
+            IpAddr::V4(_) => Some(&udp4),
+            IpAddr::V6(_) => udp6.as_ref(),
+        };
+        if let Some(socket) = socket {
+            let _ = socket.send_to(&datagram.data, to).await;
+        }
+    };
+    let no_more = used.no_more(stop);
+    tokio::pin!(no_more);
+    loop {
+        let next = read_msg::<_, UdpDatagram>(&mut srd);
+        tokio::pin!(next);
+        let datagram = loop {
+            tokio::select! {
+                datagram = &mut next => break datagram,
+                () = &mut no_more => break Err(std::io::ErrorKind::ConnectionAborted.into()),
+                waited = names.found() => for datagram in waited {
+                    send(datagram).await;
+                },
             }
+        };
+        let Ok(datagram) = datagram else { break };
+        used.now();
+        if let Some(datagram) = names.send(datagram) {
+            send(datagram).await;
         }
     }
     r4.abort();
@@ -1192,10 +1289,12 @@ async fn handle_udp(
 fn spawn_udp_recv(
     sock: Arc<UdpSocket>,
     tx: mpsc::UnboundedSender<UdpDatagram>,
+    heard: Heard,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut buf = vec![0u8; 65535];
         while let Ok((n, src)) = sock.recv_from(&mut buf).await {
+            heard.from(src.ip());
             let dg = UdpDatagram {
                 host: src.ip().to_string(),
                 port: src.port(),
@@ -1282,11 +1381,12 @@ fn current_platform() -> Platform {
 #[cfg(test)]
 mod tests {
     use super::{
-        drain_in_flight, node_run_argv, should_schedule_update, split_host_port, version_gt,
-        Backoff, RunArgs, DRAIN_BUDGET,
+        drain_in_flight, handle_udp, mpsc, node_run_argv, read_msg, should_schedule_update,
+        split_host_port, version_gt, watch, write_msg, Backoff, DataHello, Greeting, LinkEnd,
+        Policy, RunArgs, UdpDatagram, DRAIN_BUDGET,
     };
     #[cfg(unix)]
-    use super::{sh_single_quote, unix_update_cmd, LinkConfig, Policy};
+    use super::{sh_single_quote, unix_update_cmd, LinkConfig};
     use std::sync::atomic::{AtomicU32, Ordering};
     use std::sync::Arc;
     use std::time::Duration;
@@ -1388,6 +1488,40 @@ mod tests {
         assert!(waited < DRAIN_BUDGET);
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn a_silent_udp_conversation_does_not_hold_up_a_stop() {
+        let second = Duration::from_secs(1);
+        // How long it was silent before the stop, and how long it goes on after.
+        for (silent, after) in [(60, 0), (2, 3)] {
+            let (opener, mut streams, _link) = crate::mux::tests::link().await;
+            let (ntx, _told) = mpsc::unbounded_channel();
+            let (stop, stopped) = watch::channel(false);
+            let policy = Policy::default();
+            let relay = tokio::spawn(handle_udp(opener, 1, 2, policy, ntx, stopped));
+            let mut hub = streams.recv().await.unwrap();
+            let hello = read_msg::<_, Greeting>(&mut hub).await.unwrap();
+            assert!(matches!(
+                hello,
+                Greeting::Data(DataHello { conn_id: 1, .. })
+            ));
+
+            // It was silent for long before, too.
+            tokio::time::sleep(second * 60).await;
+            let datagram = UdpDatagram {
+                host: "127.0.0.1".into(),
+                port: 9,
+                data: b"hello".to_vec(),
+            };
+            write_msg(&mut hub, &datagram).await.unwrap();
+            tokio::time::sleep(second * silent).await;
+            assert!(!relay.is_finished());
+            let start = tokio::time::Instant::now();
+            stop.send_replace(true);
+            relay.await.unwrap();
+            assert_eq!(start.elapsed().as_millis() / 1000, after);
+        }
+    }
+
     // In-flight never clears: drain gives up after the budget elapses.
     #[tokio::test(start_paused = true)]
     async fn drain_gives_up_after_budget() {
@@ -1433,14 +1567,91 @@ mod tests {
         assert!(!version_gt("0.2.0", "0.3.0"));
     }
 
-    #[test]
-    fn backoff_starts_at_once_then_doubles_to_a_cap() {
+    #[tokio::test(start_paused = true)]
+    async fn backoff_starts_at_once_then_grows_with_the_outage_to_a_cap() {
         let mut backoff = Backoff::default();
         assert_eq!(backoff.next_delay(), Duration::ZERO);
-        for base in [1000, 2000, 4000, 8000, 16000, 30000, 30000] {
+        let start = tokio::time::Instant::now();
+        // Seconds into the outage, and the shortest wait then in milliseconds.
+        for (at, base) in [
+            (0, 1000),
+            (10, 1000),
+            (20, 1000),
+            (60, 3000),
+            (200, 10_000),
+            (600, 30_000),
+            (86_400, 30_000),
+        ] {
+            tokio::time::advance(Duration::from_secs(at) - start.elapsed()).await;
             let ms = backoff.next_delay().as_millis() as u64;
-            assert!((base..=base + base / 4).contains(&ms), "{ms} for {base}");
+            assert!((base..=base + base / 4).contains(&ms), "{ms} at {at} s");
         }
+    }
+
+    /// How a device fares: each time a link comes up, or doesn't after some
+    /// seconds, holds for some more, and ends. The waits after each, in seconds.
+    async fn waits(attempts: impl Iterator<Item = (u64, Option<u64>)>) -> Vec<u64> {
+        let mut backoff = Backoff::default();
+        let mut waits = Vec::new();
+        for (takes, held) in attempts {
+            let lasted = takes + held.unwrap_or(0);
+            tokio::time::advance(Duration::from_secs(lasted)).await;
+            let error = anyhow::anyhow!("trouble");
+            let wait = backoff.after(&match held {
+                Some(held) => LinkEnd::Lost(error, Duration::from_secs(held)),
+                None => LinkEnd::Failed(error),
+            });
+            tokio::time::advance(wait).await;
+            waits.push(wait.as_secs());
+        }
+        waits
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_link_that_held_is_replaced_at_once_however_often_it_is_lost() {
+        let hourly = std::iter::repeat_n((0, Some(3600)), 10);
+        assert_eq!(waits(hourly).await, [0; 10]);
+        // Also after a long outage: 200 attempts of 10 s without an answer.
+        let outage = std::iter::repeat_n((10, None), 200);
+        let waits = waits(outage.chain([(0, Some(30)), (0, None)])).await;
+        assert!(waits[199] >= 30, "{waits:?}");
+        assert_eq!(waits[200..], [0, 1]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_hub_that_lets_a_device_in_and_cuts_it_off_is_asked_less_and_less() {
+        let mut backoff = Backoff::default();
+        let start = tokio::time::Instant::now();
+        let mut times = Vec::new();
+        while start.elapsed() < Duration::from_secs(3600) {
+            let cut = LinkEnd::Lost(anyhow::anyhow!("early eof"), Duration::from_millis(20));
+            tokio::time::advance(Duration::from_millis(20)).await;
+            tokio::time::advance(backoff.after(&cut)).await;
+            times.push(start.elapsed().as_secs());
+        }
+        // As often as one that refuses: about every second at first, then less.
+        let within = |from, to| times.iter().filter(|at| (from..to).contains(*at)).count();
+        assert!((25..=45).contains(&within(0, 60)), "{times:?}");
+        assert!((30..=48).contains(&within(60, 600)), "{times:?}");
+        assert!((75..=101).contains(&within(600, 3600)), "{times:?}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn looking_for_a_network_ends_when_an_outage_gets_long() {
+        let mut backoff = Backoff::default();
+        assert_eq!(backoff.look_every(), Some(Duration::from_secs(2)));
+        backoff.next_delay();
+        let mut looks = Vec::new();
+        for _ in 0..12 {
+            looks.push(backoff.look_every().map_or(0, |every| every.as_secs()));
+            tokio::time::advance(Duration::from_secs(60)).await;
+        }
+        assert_eq!(looks, [2, 2, 2, 15, 15, 15, 15, 15, 15, 15, 0, 0]);
+        // From then on a pause is a pause.
+        let agent = super::Agent::new(super::Identity::generate(), super::Link::default());
+        let start = tokio::time::Instant::now();
+        agent.pause(Duration::from_secs(37), &mut backoff).await;
+        assert_eq!(start.elapsed(), Duration::from_secs(37));
     }
 
     #[test]

@@ -1,9 +1,16 @@
 //! Exercise real CLI environment handling without changing the test process env.
 use std::io::{BufRead, BufReader};
+#[cfg(unix)]
+use std::io::{ErrorKind, Read, Write};
+#[cfg(unix)]
+use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
+
+#[cfg(unix)]
+use warren::upstream::{parse_line, Scheme};
 
 struct TestDir(PathBuf);
 
@@ -79,11 +86,11 @@ fn startup_with(
             }
         }
     });
-    let deadline = std::time::Instant::now() + Duration::from_secs(15);
+    let deadline = Instant::now() + Duration::from_secs(15);
     let mut output = String::new();
     loop {
         let line = rx
-            .recv_timeout(deadline.saturating_duration_since(std::time::Instant::now()))
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
             .unwrap_or_else(|err| panic!("hub startup failed: {err}; output:\n{output}"));
         output.push_str(&line);
         output.push('\n');
@@ -351,13 +358,13 @@ fn proxy_file_imports_on_fresh_zero_flag_hub() {
             }
         }
     });
-    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + Duration::from_secs(10);
     let mut output = String::new();
     let mut hub_up = false;
     let mut imported = false;
     while !(hub_up && imported) {
         let line = rx
-            .recv_timeout(deadline.saturating_duration_since(std::time::Instant::now()))
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
             .unwrap_or_else(|err| {
                 panic!("hub proxy-file startup failed: {err}; output:\n{output}")
             });
@@ -450,11 +457,11 @@ fn info_flag_reports_custom_admin_listen_and_disabled_dashboard() {
             }
         }
     });
-    let deadline = std::time::Instant::now() + Duration::from_secs(15);
+    let deadline = Instant::now() + Duration::from_secs(15);
     let mut startup_out = String::new();
     loop {
         let line = rx
-            .recv_timeout(deadline.saturating_duration_since(std::time::Instant::now()))
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
             .unwrap_or_else(|err| panic!("no-dashboard startup failed: {err};\n{startup_out}"));
         startup_out.push_str(&line);
         startup_out.push('\n');
@@ -480,4 +487,159 @@ fn info_flag_reports_custom_admin_listen_and_disabled_dashboard() {
         "off (--no-dashboard)",
         "expected --info to report dashboard disabled:\n{stdout_off}"
     );
+}
+
+/// A hub that may open few files, and the ports it listens on.
+#[cfg(unix)]
+struct SmallHub {
+    _hub: Hub,
+    devices: u16,
+    clients: u16,
+    dashboard: u16,
+}
+
+#[cfg(unix)]
+impl SmallHub {
+    fn start(dir: &TestDir, files: usize) -> SmallHub {
+        let mut hub = Command::new("sh");
+        // This lowers what it may ask for too.
+        hub.args(["-c", &format!("ulimit -n {files}; exec \"$0\" \"$@\"")])
+            .arg(env!("CARGO_BIN_EXE_warren"))
+            .args(["hub", "--listen", "127.0.0.1:0"])
+            .args(["--proxy-listen", "127.0.0.1:0"])
+            .args(["--admin-listen", "127.0.0.1:0", "--db", &db_path(dir)])
+            .env("WARREN_PROXY_USER", "test")
+            .env("WARREN_PROXY_PASS", "test")
+            .env("RUST_LOG", "info")
+            .env("NO_COLOR", "1")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit());
+        let mut hub = Hub(hub.spawn().unwrap());
+        let mut said = String::new();
+        let mut lines = BufReader::new(hub.0.stdout.take().unwrap()).lines();
+        while !(said.contains("warren hub up") && said.contains("dashboard up")) {
+            said.push_str(&lines.next().expect("the hub stopped").unwrap());
+            said.push('\n');
+        }
+        // It would stop if nobody read the rest.
+        std::thread::spawn(move || lines.for_each(drop));
+        let port = |after: &str| -> u16 {
+            let rest = said.split_once(after).unwrap().1;
+            let end = rest.find(|c: char| !c.is_ascii_digit()).unwrap();
+            rest[..end].parse().unwrap()
+        };
+        SmallHub {
+            _hub: hub,
+            devices: port("node_listen=Some(127.0.0.1:"),
+            clients: port("proxy_listen=Some(127.0.0.1:"),
+            dashboard: port("dashboard up port="),
+        }
+    }
+
+    /// The dashboard has room for ten connections at once, and somebody listens
+    /// to devices.
+    fn is_within_reach(&self) {
+        let mut readers: Vec<_> = (0..10).map(|_| connect(self.dashboard)).collect();
+        for reader in &mut readers {
+            let page = say(reader, "GET / HTTP/1.1\r\nHost: hub\r\n\r\n");
+            assert!(page.starts_with("HTTP/1.1"), "{page:?}");
+        }
+        // A device starts with a TLS handshake. This isn't one, and hears so.
+        let mut device = connect(self.devices);
+        device.write_all(b"not a handshake").unwrap();
+        let heard = device.read(&mut [0]);
+        assert!(heard.is_ok(), "devices have to wait: {heard:?}");
+    }
+}
+
+#[cfg(unix)]
+fn connect(port: u16) -> TcpStream {
+    let stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    let wait = Some(Duration::from_secs(60));
+    stream.set_read_timeout(wait).unwrap();
+    stream
+}
+
+/// Send this and return the start of the answer, which is empty if the hub hung up.
+#[cfg(unix)]
+fn say(stream: &mut TcpStream, what: &str) -> String {
+    let _ = stream.write_all(what.as_bytes());
+    let mut answer = [0; 12];
+    match stream.read(&mut answer) {
+        Ok(length) => String::from_utf8_lossy(&answer[..length]).into(),
+        Err(error) if error.kind() == ErrorKind::ConnectionReset => String::new(),
+        Err(error) => panic!("no answer: {error}"),
+    }
+}
+
+/// Clients can use up the files a hub may have open. What it needs to be reached
+/// is kept, and a client that is too many hears so at once.
+#[cfg(unix)]
+#[test]
+fn a_hub_with_no_room_for_clients_stays_within_reach() {
+    let dir = TestDir::new();
+    let hub = SmallHub::start(&dir, 120);
+    let request = "CONNECT 192.0.2.1:80 HTTP/1.1\r\n\r\n";
+    let let_in = "HTTP/1.1 407";
+
+    let mut clients: Vec<_> = (0..240).map(|_| connect(hub.clients)).collect();
+    // They are let in one after the other, so the first ones are by now.
+    assert_eq!(say(clients.last_mut().unwrap(), request), "");
+    assert_eq!(say(&mut clients[50], request), let_in);
+    hub.is_within_reach();
+
+    // As soon as clients leave, there is room for others.
+    drop(clients);
+    let start = Instant::now();
+    while say(&mut connect(hub.clients), request) != let_in {
+        assert!(start.elapsed() < Duration::from_secs(60), "still no room");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// A client takes a second file if it leaves through an external proxy.
+#[cfg(unix)]
+#[test]
+fn connections_to_external_proxies_leave_room_too() {
+    let dir = TestDir::new();
+    let proxy = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = format!("http://{}", proxy.local_addr().unwrap());
+    let address = parse_line(&address, Scheme::Http).unwrap();
+    std::thread::spawn(move || {
+        // It says yes to everyone and keeps the connections.
+        let mut open = Vec::new();
+        for stream in proxy.incoming() {
+            let mut stream = BufReader::new(stream.unwrap());
+            let mut line = String::from("...");
+            while line.trim() != "" {
+                line.clear();
+                stream.read_line(&mut line).unwrap();
+            }
+            stream
+                .get_mut()
+                .write_all(b"HTTP/1.1 200 OK\r\n\r\n")
+                .unwrap();
+            open.push(stream);
+        }
+    });
+    let store = warren::store::Store::open(&db_path(&dir)).unwrap();
+    store.add_user("test", "test").unwrap();
+    store.add_upstream("other", &address, None).unwrap();
+    drop(store);
+    let hub = SmallHub::start(&dir, 120);
+
+    let login = "Proxy-Authorization: Basic dGVzdCtvdGhlcjp0ZXN0"; // test+other:test
+    let request = format!("CONNECT 192.0.2.1:80 HTTP/1.1\r\n{login}\r\n\r\n");
+    // Each time more at once than there is room for, so in the end there is none.
+    let mut connected = Vec::new();
+    for _ in 0..5 {
+        let mut more: Vec<_> = (0..80).map(|_| connect(hub.clients)).collect();
+        for client in &mut more {
+            let _ = client.write_all(request.as_bytes());
+        }
+        more.retain_mut(|client| say(client, "").contains(" 200"));
+        connected.extend(more);
+    }
+    assert!((10..60).contains(&connected.len()), "{}", connected.len());
+    hub.is_within_reach();
 }

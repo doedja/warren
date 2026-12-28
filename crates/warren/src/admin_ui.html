@@ -2406,7 +2406,8 @@
     if (probedUpstreamsSupport || !STATE.features.upstreams) return;
     probedUpstreamsSupport = true;
     try {
-      const r = await apiRaw('GET', '/api/upstreams');
+      // HEAD: the list itself isn't used here, and is long with thousands of proxies.
+      const r = await apiRaw('HEAD', '/api/upstreams');
       if (r.status === 404) STATE.features.upstreams = false;
     } catch (_) {}
   }
@@ -2416,6 +2417,9 @@
     pill.dataset.state = state;
     $('live-text').textContent = label;
   }
+
+  // Kept, since localeCompare with options sets one up for every comparison.
+  const byName = new Intl.Collator(undefined, { sensitivity: 'base' });
 
   let pollInFlight = false;
   async function pollAll(force) {
@@ -2440,7 +2444,7 @@
         const ka = a.kind === 'device' ? 0 : 1;
         const kb = b.kind === 'device' ? 0 : 1;
         if (ka !== kb) return ka - kb;
-        const cmp = String(a.name || '').localeCompare(String(b.name || ''), undefined, { sensitivity: 'base' });
+        const cmp = byName.compare(String(a.name || ''), String(b.name || ''));
         return cmp !== 0 ? cmp : String(a.id || '').localeCompare(String(b.id || ''));
       });
       STATE.pending = Array.isArray(pending) ? pending : [];

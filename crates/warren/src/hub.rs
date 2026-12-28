@@ -10,9 +10,17 @@
 //! startup; `--no-tls` drops to plaintext for localhost). The client-facing
 //! proxy auto-detects HTTP CONNECT, SOCKS5, and plain-HTTP on one port.
 
+mod address;
+mod geo;
+mod gzip;
+mod joins;
 mod mesh;
+mod pool;
+#[cfg(test)]
+mod rules;
 mod session;
 
+use std::borrow::Borrow;
 use std::collections::{hash_map::Entry, HashMap};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, AtomicUsize, Ordering};
@@ -25,14 +33,14 @@ use axum::body::Bytes;
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::middleware::{self, Next};
-use axum::response::{Html, Response};
+use axum::response::Response;
 use axum::routing::{delete, get, patch, post};
 use axum::{Json, Router};
 use clap::Args;
 use serde::{Deserialize, Serialize};
-use tokio::io::{copy_bidirectional, split, AsyncReadExt, AsyncWriteExt};
+use tokio::io::{split, AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
-use tokio::sync::{mpsc, oneshot, Mutex, Notify};
+use tokio::sync::{mpsc, oneshot, watch, Mutex, Notify};
 use tokio::time::{timeout, Duration};
 use tokio_rustls::TlsAcceptor;
 
@@ -41,14 +49,18 @@ use warren_proto::{
     CLIENT_MIN_VERSION, DEVICE_DOMAIN, SELF_HOST,
 };
 
-use crate::conn::Conn;
+use self::address::PublicIp;
+use self::pool::Live;
+use crate::conn::{prepare_link, Conn};
+use crate::files;
 use crate::identity;
 use crate::mux::{self, MuxStream};
 use crate::peers;
 use crate::proxy;
 use crate::socks5;
+use crate::splice;
 use crate::store::Store;
-use crate::store::{AddUpstream, UpstreamUpdate};
+use crate::store::{AddUpstream, Joined, Joining, UpstreamCheck, UpstreamUpdate};
 use crate::tls;
 use crate::upstream::{self, UpstreamSpec};
 use crate::wire::{read_msg, write_msg};
@@ -76,10 +88,11 @@ fn effective_fails(raw: u32, last_fail: i64, now: i64) -> u32 {
     }
 }
 
-/// Connections one exit carries for proxy clients.
+/// Connections one exit carries for proxy clients while another one has room. When
+/// none has, they get up to half of what it carries for devices.
 const MAX_FOR_CLIENTS: u32 = 64;
 /// Connections one exit carries for devices that picked it: whole computers, so
-/// more. Below what its link can carry, 2048 streams, or 512 before 0.6.
+/// more. Below what its link can carry, see `mux`, which was 512 before 0.6.
 const MAX_FOR_DEVICES: u32 = 1500;
 const MAX_FOR_DEVICES_OLD: u32 = 400;
 
@@ -93,6 +106,27 @@ const SESSION_CAP: usize = 10_000;
 /// Cap on cached exit-IP geo lookups so rotating residential IPs cannot grow
 /// hub memory without bound.
 const GEO_CACHE_CAP: usize = 10_000;
+/// The longest a check of an external proxy takes.
+const PROBE_TIMEOUT: Duration = Duration::from_secs(15);
+/// A check that takes longer than this makes way for another one. So eight run at
+/// once, plus at most 60 that wait for a proxy that is slow or dead.
+const PROBE_SLOT_TIME: Duration = Duration::from_secs(2);
+/// How long somebody who tests an exit waits for its country.
+const GEO_PATIENCE: Duration = Duration::from_secs(2);
+/// An external proxy that passed a check at most this long (in seconds) before
+/// the hub started is used at once. It's checked again right away all the same.
+const RECENT_CHECK: i64 = 3600;
+/// How long an external proxy may take to connect.
+const UPSTREAM_DIAL_TIMEOUT: Duration = Duration::from_secs(10);
+/// The same for one of which nobody has seen yet that it still works. It's more if
+/// the last check took long.
+const RECALLED_DIAL_TIMEOUT: Duration = Duration::from_secs(3);
+/// How often it's noted for the next start which proxies have begun to work, and
+/// (every so many times) what else has changed about them.
+const SAVE_CHECKS_EVERY: Duration = Duration::from_secs(60);
+const SAVE_CHANGES_EVERY: u32 = 5;
+/// A note about a proxy on which nothing has changed gets this old, in seconds.
+const CHECK_NOTE_AGE: i64 = 900;
 
 /// Bound on enrollment (control stream open + Hello) so a peer that finishes TLS
 /// then stalls cannot pin a connection + driver task indefinitely.
@@ -113,6 +147,10 @@ const PROXY_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
 /// Without it, N dead exits cost N per-exit timeouts and most clients give up
 /// (around 30 s) before they ever see the clean 502 / SOCKS failure.
 const ROUTE_DIAL_BUDGET: Duration = Duration::from_secs(30);
+/// How often to look whether someone else wrote to the database.
+const DATABASE_LOOK: Duration = Duration::from_secs(1);
+/// How often to read the external proxies again, whatever that says.
+const DATABASE_RELOAD: Duration = Duration::from_secs(30);
 /// Where probes learn an exit's egress IP; overridable for networks that cannot
 /// reach it (`--probe-url`).
 const DEFAULT_PROBE_URL: &str = "http://api.ipify.org/";
@@ -171,7 +209,7 @@ pub struct HubArgs {
     /// other than this host on the dashboard's port (e.g. https://warren.example.com).
     #[arg(long, env = "WARREN_PUBLIC_DASHBOARD_URL")]
     pub public_dashboard_url: Option<String>,
-    /// Import proxies from this file at startup and on change (every 30s poll).
+    /// Import proxies from this file at startup and a few seconds after it changes.
     #[arg(long, env = "WARREN_PROXY_FILE")]
     pub proxy_file: Option<String>,
     /// Plain HTTP URL used to determine upstream/device egress IP and location.
@@ -389,8 +427,11 @@ impl AssocMeter {
 struct Hub {
     store: Arc<Store>,
     tls: Option<TlsAcceptor>,
+    /// Where others reach the hub and its proxy, if that was given. Else see
+    /// `public_ip`.
     public_node_addr: Option<String>,
     public_proxy_addr: Option<String>,
+    public_ip: watch::Receiver<PublicIp>,
     /// Where to send people to approve a device: a configured URL, else the
     /// dashboard's port when it listens beyond localhost.
     dashboard: (Option<String>, Option<u16>),
@@ -403,7 +444,8 @@ struct Hub {
     /// by client IP. The relay is reachable at the proxy address on UDP.
     udp_relay: Option<Arc<UdpSocket>>,
     udp_assoc: Mutex<HashMap<IpAddr, UdpAssoc>>,
-    nodes: Mutex<Vec<NodeEntry>>,
+    /// Shared, so that choosing among many doesn't keep others from connecting.
+    nodes: Mutex<Arc<Vec<Arc<NodeEntry>>>>,
     /// Runtime metadata for imported exits; refreshes preserve counters by id.
     upstreams: Mutex<HashMap<i64, Arc<UpstreamRuntime>>>,
     probe: ProbeFn,
@@ -440,6 +482,8 @@ struct Hub {
     /// the 120s skew window to displace the live link. In-memory: a hub restart
     /// reopens only the 120s window.
     last_auth: StdMutex<HashMap<String, u64>>,
+    /// Devices that join for the first time.
+    joins: joins::Joins,
 }
 
 /// Per node id -> (ok dials, total dials, last error). Aliased to keep the
@@ -470,13 +514,38 @@ pub struct ProbeOk {
     pub latency_ms: Option<u32>,
 }
 
+impl ProbeOk {
+    fn located(&self) -> bool {
+        self.country.is_some() && self.city.is_some()
+    }
+
+    fn add_place(&mut self, (country, city): GeoLocation) {
+        self.country = self.country.take().or(country);
+        self.city = self.city.take().or(city);
+    }
+}
+
+/// Ends a task that nobody needs any more.
+struct AbortOnDrop(tokio::task::AbortHandle);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 struct UpstreamRuntime {
     stored: StdMutex<crate::store::StoredUpstream>,
     status: StdMutex<String>,
     exit: StdMutex<ProbeOk>,
+    /// The task that finds out where the exit is.
+    locating: StdMutex<Option<AbortOnDrop>>,
     last_checked: AtomicI64,
     last_error: StdMutex<Option<String>>,
     probe_fails: AtomicU32,
+    /// In use because of a check before the hub started; neither checked nor used
+    /// since.
+    recalled: AtomicBool,
     next_probe_at: AtomicI64,
     probe_lock: Arc<Mutex<()>>,
     /// True while a background probe task is already queued or running for this
@@ -504,9 +573,11 @@ impl UpstreamRuntime {
             stored: StdMutex::new(stored),
             status: StdMutex::new(status.to_string()),
             exit: StdMutex::new(ProbeOk::default()),
+            locating: StdMutex::new(None),
             last_checked: AtomicI64::new(0),
             last_error: StdMutex::new(None),
             probe_fails: AtomicU32::new(0),
+            recalled: AtomicBool::new(false),
             next_probe_at: AtomicI64::new(0),
             probe_lock: Arc::new(Mutex::new(())),
             probe_queued: Arc::new(AtomicBool::new(false)),
@@ -523,7 +594,7 @@ impl UpstreamRuntime {
 }
 
 /// A typed identity shared by devices and external proxies.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 enum ExitId {
     Node(NodeId),
     Upstream(i64),
@@ -535,7 +606,11 @@ enum ExitDialer {
         tx: mpsc::UnboundedSender<HubToNode>,
         protocol_version: u16,
     },
-    Upstream(UpstreamSpec),
+    Upstream {
+        spec: UpstreamSpec,
+        /// How long it may take to connect.
+        patience: Duration,
+    },
 }
 
 /// One lock-free routing snapshot of either kind of exit.
@@ -572,20 +647,36 @@ impl Load {
     fn total(&self) -> u32 {
         self.clients.load(Ordering::Relaxed) + self.devices.load(Ordering::Relaxed)
     }
+
+    /// What decides between exits that work: the one with the fewest connections,
+    /// but for clients those with [`MAX_FOR_CLIENTS`] come after all others.
+    fn rank(&self, whom: For) -> (bool, u32) {
+        let clients = self.clients.load(Ordering::Relaxed);
+        let full = matches!(whom, For::Client) && clients >= MAX_FOR_CLIENTS;
+        (full, self.total())
+    }
 }
 
 impl ExitSnap {
     /// Reserve a place for one more connection. None if the exit is busy.
     fn slot(&self, whom: For) -> Option<mux::InFlightGuard> {
-        let (count, limit) = match (whom, &self.dialer) {
-            (For::Client, _) => (&self.load.clients, MAX_FOR_CLIENTS),
-            (
-                For::Device,
-                ExitDialer::Node {
-                    protocol_version, ..
-                },
-            ) if *protocol_version >= CLIENT_MIN_VERSION => (&self.load.devices, MAX_FOR_DEVICES),
-            (For::Device, _) => (&self.load.devices, MAX_FOR_DEVICES_OLD),
+        let most = match &self.dialer {
+            ExitDialer::Node {
+                protocol_version, ..
+            } if *protocol_version >= CLIENT_MIN_VERSION => MAX_FOR_DEVICES,
+            _ => MAX_FOR_DEVICES_OLD,
+        };
+        let Load { clients, devices } = &self.load;
+        let (count, limit) = match whom {
+            For::Client => {
+                let left = (most / 2).saturating_sub(devices.load(Ordering::Relaxed));
+                (clients, left.max(MAX_FOR_CLIENTS))
+            }
+            // What clients took beyond their share isn't there any more.
+            For::Device => {
+                let left = (most + MAX_FOR_CLIENTS).saturating_sub(clients.load(Ordering::Relaxed));
+                (devices, left.min(most))
+            }
         };
         mux::InFlightGuard::try_new(count.clone(), limit)
     }
@@ -621,12 +712,21 @@ fn upstream_snap(
     stored: crate::store::StoredUpstream,
     country: Option<String>,
 ) -> ExitSnap {
+    let patience = if runtime.recalled.load(Ordering::Relaxed) {
+        let before = runtime.exit.lock().unwrap().latency_ms.unwrap_or(0);
+        Duration::from_millis(before as u64 * 2).clamp(RECALLED_DIAL_TIMEOUT, UPSTREAM_DIAL_TIMEOUT)
+    } else {
+        UPSTREAM_DIAL_TIMEOUT
+    };
     ExitSnap {
         id: ExitId::Upstream(stored.id),
         name: stored.name,
         group: stored.group,
         country: country.or_else(|| runtime.exit.lock().unwrap().country.clone()),
-        dialer: ExitDialer::Upstream(stored.spec),
+        dialer: ExitDialer::Upstream {
+            spec: stored.spec,
+            patience,
+        },
         fails: runtime.fails.clone(),
         last_fail: runtime.last_fail.clone(),
         host_fails: runtime.host_fails.clone(),
@@ -680,73 +780,139 @@ impl Hub {
         self.conn_seq.fetch_add(1, Ordering::Relaxed)
     }
 
-    async fn enrich_probe(&self, info: &mut ProbeOk, deadline: tokio::time::Instant) {
-        let Some(ip) = info.exit_ip.as_deref() else {
-            return;
-        };
-        if info.country.is_some() && info.city.is_some() {
-            return;
+    /// Where devices reach this hub, as far as that's known.
+    fn node_addr(&self) -> Option<String> {
+        self.public_addr(&self.public_node_addr, self.node_port)
+    }
+
+    /// Where others reach its proxy, as far as that's known.
+    fn proxy_addr(&self) -> Option<String> {
+        self.public_addr(&self.public_proxy_addr, self.proxy_port)
+    }
+
+    fn public_addr(&self, given: &Option<String>, port: u16) -> Option<String> {
+        public_addr(given, self.public_ip.borrow().get(), port)
+    }
+
+    /// Where `ip` is, if that is known already.
+    async fn known_place(&self, ip: &str) -> Option<GeoLocation> {
+        let mut cache = self.geo_cache.lock().await;
+        cache.get_mut(ip).map(|(geo, seen)| {
+            *seen = Instant::now();
+            geo.clone()
+        })
+    }
+
+    /// Where `ip` is. What the service said is kept; if it can't be asked right
+    /// now, this takes until it can.
+    async fn place(&self, ip: &str) -> GeoLocation {
+        if let Some(geo) = self.known_place(ip).await {
+            return geo;
         }
-        let cached = {
-            let mut cache = self.geo_cache.lock().await;
-            cache.get_mut(ip).map(|(geo, seen)| {
-                *seen = Instant::now();
-                geo.clone()
-            })
+        let geo = (self.geo_lookup)(ip.to_string()).await.unwrap_or_default();
+        let mut cache = self.geo_cache.lock().await;
+        insert_geo_cache(&mut cache, ip.to_string(), geo.clone(), GEO_CACHE_CAP);
+        geo
+    }
+
+    /// Find out where an exit is whose address was just checked. An answer that
+    /// takes longer than `patience` is added when it comes.
+    async fn locate(
+        self: &Arc<Self>,
+        runtime: &Arc<UpstreamRuntime>,
+        info: &mut ProbeOk,
+        patience: Duration,
+    ) {
+        let Some(ip) = info.exit_ip.clone().filter(|_| !info.located()) else {
+            return;
         };
-        let geo = match cached {
-            Some(geo) => Some(geo),
-            None => {
-                let geo = tokio::time::timeout_at(
-                    deadline.min(tokio::time::Instant::now() + Duration::from_secs(2)),
-                    (self.geo_lookup)(ip.to_string()),
-                )
-                .await
-                .ok()
-                .flatten();
-                let mut cache = self.geo_cache.lock().await;
-                insert_geo_cache(
-                    &mut cache,
-                    ip.to_string(),
-                    geo.clone().unwrap_or_default(),
-                    GEO_CACHE_CAP,
-                );
-                geo
+        let (hub, exit) = (self.clone(), Arc::downgrade(runtime));
+        let mut located = info.clone();
+        let task = tokio::spawn(async move {
+            located.add_place(hub.place(&ip).await);
+            if let Some(runtime) = exit.upgrade() {
+                let mut exit = runtime.exit.lock().unwrap();
+                if exit.exit_ip.as_ref() == Some(&ip) {
+                    exit.country = located.country.clone();
+                    exit.city = located.city.clone();
+                }
             }
-        };
-        if let Some((country, city)) = geo {
-            info.country = info.country.take().or(country);
-            info.city = info.city.take().or(city);
+            (located.country, located.city)
+        });
+        // One question per exit is enough, also when the service is silent.
+        let previous = runtime
+            .locating
+            .lock()
+            .unwrap()
+            .replace(AbortOnDrop(task.abort_handle()));
+        drop(previous);
+        if let Ok(Ok(geo)) = timeout(patience, task).await {
+            info.add_place(geo);
         }
     }
 
     /// Update injected health results without persisting transient health data.
-    pub(crate) async fn record_probe(&self, id: i64, mut result: Result<ProbeOk, String>) {
+    pub(crate) async fn record_probe(self: &Arc<Self>, id: i64, result: Result<ProbeOk, String>) {
         let Some(runtime) = self.upstreams.lock().await.get(&id).cloned() else {
             return;
         };
         let generation = runtime.generation.load(Ordering::Relaxed);
-        if let Ok(info) = &mut result {
-            self.enrich_probe(info, tokio::time::Instant::now() + Duration::from_secs(2))
-                .await;
+        let _ = self
+            .finish_probe(&runtime, generation, result, GEO_PATIENCE)
+            .await;
+    }
+
+    /// Note what a check found out, and where the exit is, waiting up to
+    /// `patience` for an answer that isn't known yet.
+    async fn finish_probe(
+        self: &Arc<Self>,
+        runtime: &Arc<UpstreamRuntime>,
+        generation: u64,
+        mut result: Result<ProbeOk, String>,
+        patience: Duration,
+    ) -> Result<ProbeOk, String> {
+        let mut noted = result.clone();
+        if let (Ok(info), Ok(noted)) = (&mut result, &mut noted) {
+            if let Some(ip) = info.exit_ip.as_deref().filter(|_| !info.located()) {
+                // Before the exit is updated, so that it never lacks a country it had.
+                if let Some(geo) = self.known_place(ip).await {
+                    info.add_place(geo.clone());
+                    noted.add_place(geo);
+                } else {
+                    let before = runtime.exit.lock().unwrap().clone();
+                    if before.exit_ip == info.exit_ip {
+                        noted.add_place((before.country, before.city));
+                    }
+                }
+            }
         }
-        self.apply_probe_result(&runtime, generation, result).await;
+        self.apply_probe_result(runtime, generation, noted).await;
+        if let Ok(info) = &mut result {
+            self.locate(runtime, info, patience).await;
+        }
+        result
     }
 
     /// Apply a finished probe's outcome to `runtime` if it is still the live
     /// entry at the same generation and remains enabled.
     ///
-    /// A `pending` upstream has never passed a probe, so there is no healthy
+    /// A `pending` upstream has never passed a probe (and a recalled one none since
+    /// the hub started), so there is no healthy
     /// state to protect from flapping — its first failure marks it `down`
     /// immediately so Prune can clear dead imports right away. A previously
     /// healthy or degraded upstream still requires `UNHEALTHY_AT` (3)
     /// consecutive probe failures before transitioning to `down`.
+    ///
+    /// Without a free file for the probe nothing was learnt, and it's due again.
     async fn apply_probe_result(
         &self,
         runtime: &Arc<UpstreamRuntime>,
         generation: u64,
         result: Result<ProbeOk, String>,
     ) {
+        if matches!(&result, Err(error) if error == upstream::FULL) {
+            return;
+        }
         let current = self.upstreams.lock().await;
         let stored = runtime.stored.lock().unwrap();
         if !current
@@ -758,6 +924,7 @@ impl Hub {
             return;
         }
         runtime.last_checked.store(unix_now(), Ordering::Relaxed);
+        let recalled = runtime.recalled.swap(false, Ordering::Relaxed);
         match result {
             Ok(info) => {
                 runtime.probe_fails.store(0, Ordering::Relaxed);
@@ -795,7 +962,7 @@ impl Hub {
                     .store(unix_now() + retry_minutes * 60, Ordering::Relaxed);
                 *runtime.last_error.lock().unwrap() = Some(error);
                 let mut status = runtime.status.lock().unwrap();
-                if *status == "pending" || failures >= UNHEALTHY_AT {
+                if *status == "pending" || recalled || failures >= UNHEALTHY_AT {
                     *status = "down".to_string();
                 }
             }
@@ -846,13 +1013,128 @@ impl Hub {
         Ok(())
     }
 
+    /// Take up which checks were passed before this start, and return them all.
+    async fn recall_checks(&self) -> Result<HashMap<i64, UpstreamCheck>> {
+        let checks = self.store.upstream_checks()?;
+        let now = unix_now();
+        for (id, runtime) in self.upstreams.lock().await.iter() {
+            let Some(check) = checks.get(id) else {
+                continue;
+            };
+            // One in the future says nothing about its age.
+            let recent = (0..=RECENT_CHECK).contains(&(now - check.checked));
+            if !recent || !runtime.stored.lock().unwrap().enabled {
+                continue;
+            }
+            *runtime.exit.lock().unwrap() = ProbeOk {
+                exit_ip: check.exit_ip.clone(),
+                country: check.country.clone(),
+                city: check.city.clone(),
+                latency_ms: check.latency_ms,
+            };
+            runtime.last_checked.store(check.checked, Ordering::Relaxed);
+            runtime.recalled.store(true, Ordering::Relaxed);
+            *runtime.status.lock().unwrap() = "healthy".to_string();
+        }
+        Ok(checks)
+    }
+
+    /// Note which proxies pass their checks. `saved` is what the store has. Without
+    /// `with_changes`, only those that have no note yet get one.
+    async fn save_checks(
+        &self,
+        saved: &mut HashMap<i64, UpstreamCheck>,
+        with_changes: bool,
+    ) -> Result<()> {
+        let mut changes = Vec::new();
+        {
+            let upstreams = self.upstreams.lock().await;
+            saved.retain(|id, _| upstreams.contains_key(id));
+            for (id, runtime) in upstreams.iter() {
+                let stored = runtime.stored.lock().unwrap().clone();
+                let status = upstream_routing_status(runtime);
+                let in_use = matches!(status.as_str(), "healthy" | "degraded");
+                if in_use && runtime.probe_fails.load(Ordering::Relaxed) > 0 {
+                    continue; // The last check it passed was noted, this one wasn't.
+                }
+                let passed = in_use.then(|| {
+                    let exit = runtime.exit.lock().unwrap().clone();
+                    UpstreamCheck {
+                        exit_ip: exit.exit_ip,
+                        country: exit.country,
+                        city: exit.city,
+                        latency_ms: exit.latency_ms,
+                        checked: runtime.last_checked.load(Ordering::Relaxed),
+                    }
+                });
+                let changed = match (&passed, saved.get(id)) {
+                    (None, None) => false,
+                    (Some(_), None) => true,
+                    (None, Some(_)) => with_changes,
+                    (Some(now), Some(then)) => {
+                        with_changes
+                            && (now.exit_ip != then.exit_ip
+                                || now.country != then.country
+                                || now.checked - then.checked >= CHECK_NOTE_AGE)
+                    }
+                };
+                if changed {
+                    changes.push((stored, passed));
+                }
+            }
+        }
+        // In parts, because everybody who logs in waits for each of them.
+        for part in changes.chunks(1000) {
+            let (store, part) = (self.store.clone(), part.to_vec());
+            let part = tokio::task::spawn_blocking(move || {
+                store.save_upstream_checks(&part).map(|()| part)
+            })
+            .await??;
+            for (upstream, check) in part {
+                match check {
+                    Some(check) => saved.insert(upstream.id, check),
+                    None => saved.remove(&upstream.id),
+                };
+            }
+        }
+        Ok(())
+    }
+
+    /// Take over the external proxies that another program writes to the database,
+    /// or the one that watches `--proxy-file`, and check the new ones if `checks`.
+    async fn follow_database(self: Arc<Self>, checks: bool) {
+        let mut known = None;
+        let mut changed = false;
+        let mut reloaded = tokio::time::Instant::now();
+        loop {
+            tokio::time::sleep(DATABASE_LOOK).await;
+            let writes = self.store.writes_elsewhere().ok();
+            // A long import writes again and again. Reading all of them each time
+            // would hold up requests, so wait until it's done.
+            let quiet = writes == known;
+            changed |= !quiet;
+            known = writes;
+            if !(changed && quiet) && reloaded.elapsed() < DATABASE_RELOAD {
+                continue;
+            }
+            if let Err(error) = self.reload_upstreams().await {
+                tracing::warn!(%error, "failed to refresh upstreams from store");
+            } else if changed && checks {
+                self.probe_due().await;
+            }
+            changed = false;
+            reloaded = tokio::time::Instant::now();
+        }
+    }
+
     /// Re-verify that `runtime` is still the live entry in `self.upstreams` and
     /// enabled before dialing, so queued probes for deleted or pruned upstreams
     /// never open network connections.
     async fn execute_probe(
-        &self,
+        self: &Arc<Self>,
         runtime: &Arc<UpstreamRuntime>,
         deadline: tokio::time::Instant,
+        patience: Duration,
     ) -> Result<ProbeOk, String> {
         let (spec, generation) = {
             let current = self.upstreams.lock().await;
@@ -871,23 +1153,24 @@ impl Hub {
                 runtime.generation.load(Ordering::Relaxed),
             )
         };
-        let mut result = tokio::time::timeout_at(deadline, (self.probe)(spec))
+        let result = tokio::time::timeout_at(deadline, (self.probe)(spec))
             .await
             .unwrap_or_else(|_| Err("probe timed out".to_string()));
-        if let Ok(info) = &mut result {
-            self.enrich_probe(info, deadline).await;
-        }
-        self.apply_probe_result(runtime, generation, result.clone())
-            .await;
-        result
+        let patience =
+            patience.min(deadline.saturating_duration_since(tokio::time::Instant::now()));
+        self.finish_probe(runtime, generation, result, patience)
+            .await
     }
 
     /// Interactive single-upstream probe (used by `/api/upstreams/:id/test` and
     /// `/api/test-route`). Acquires `probe_slots` before `probe_lock` (matching
     /// background probes' lock order and bypassing `bg_probe_gate`) so it is
     /// not starved behind a bulk import.
-    async fn probe_one(&self, runtime: &Arc<UpstreamRuntime>) -> Result<ProbeOk, String> {
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    async fn probe_one(
+        self: &Arc<Self>,
+        runtime: &Arc<UpstreamRuntime>,
+    ) -> Result<ProbeOk, String> {
+        let deadline = tokio::time::Instant::now() + PROBE_TIMEOUT;
         let (_slot, _running) = tokio::time::timeout_at(deadline, async {
             let slot = self
                 .probe_slots
@@ -899,7 +1182,7 @@ impl Hub {
         })
         .await
         .map_err(|_| "probe timed out".to_string())??;
-        self.execute_probe(runtime, deadline).await
+        self.execute_probe(runtime, deadline, GEO_PATIENCE).await
     }
 
     async fn probe_due(self: &Arc<Self>) -> usize {
@@ -933,7 +1216,6 @@ impl Hub {
                     };
                     slot
                 };
-                let _slot = slot;
                 // Acquire `probe_lock` only after holding a slot (same order as
                 // `probe_one`); if an interactive probe is already running for
                 // this upstream, let it own the result instead of queuing.
@@ -943,12 +1225,15 @@ impl Hub {
                 if !force && runtime.next_probe_at.load(Ordering::Relaxed) > unix_now() {
                     return;
                 }
-                let _ = hub
-                    .execute_probe(
-                        &runtime,
-                        tokio::time::Instant::now() + Duration::from_secs(15),
-                    )
-                    .await;
+                // The next one in line needn't wait for the country.
+                let deadline = tokio::time::Instant::now() + PROBE_TIMEOUT;
+                let mut check =
+                    std::pin::pin!(hub.execute_probe(&runtime, deadline, Duration::ZERO));
+                // Nor for one that doesn't answer.
+                if timeout(PROBE_SLOT_TIME, &mut check).await.is_err() {
+                    drop(slot);
+                    let _ = check.await;
+                }
             });
         }
         started
@@ -960,6 +1245,7 @@ impl Hub {
             ExitId::Upstream(id) => {
                 if let Some(runtime) = self.upstreams.lock().await.get(&id) {
                     runtime.dial_total.fetch_add(1, Ordering::Relaxed);
+                    let recalled = runtime.recalled.swap(false, Ordering::Relaxed);
                     if ok {
                         runtime.dial_ok.fetch_add(1, Ordering::Relaxed);
                         // Hold a single status guard across check-and-write so a
@@ -973,7 +1259,10 @@ impl Hub {
                     } else {
                         *runtime.last_error.lock().unwrap() = reason.map(str::to_string);
                         let mut status = runtime.status.lock().unwrap();
-                        if matches!(status.as_str(), "healthy" | "degraded")
+                        if recalled && matches!(status.as_str(), "healthy" | "degraded") {
+                            // It has to pass a check first, like any other.
+                            *status = "pending".to_string();
+                        } else if matches!(status.as_str(), "healthy" | "degraded")
                             && effective_fails(
                                 runtime.fails.load(Ordering::Relaxed),
                                 runtime.last_fail.load(Ordering::Relaxed),
@@ -1002,154 +1291,16 @@ impl Hub {
     }
     /// Force every live link whose key fingerprint is `pubkey` down. Returns how
     /// many were signalled. Called on key revocation so a captured session cannot
-    /// keep proxying until the link drops on its own.
+    /// keep proxying until the link drops on its own. No request that comes after
+    /// this is sent to the device, also if its link takes a moment to end.
     async fn disconnect_node(&self, pubkey: &str) -> usize {
-        let nodes = self.nodes.lock().await;
-        let mut n = 0;
+        let mut nodes = self.nodes.lock().await;
+        let before = nodes.len();
         for e in nodes.iter().filter(|e| e.pubkey == pubkey) {
             e.shutdown.notify_one();
-            n += 1;
         }
-        n
-    }
-    /// Snapshot every routable exit. Upstreams are admitted to the ordinary pool
-    /// only after a successful probe; devices keep their historical online pool.
-    async fn snapshot(&self) -> Vec<ExitSnap> {
-        let mut exits: Vec<_> = self
-            .nodes
-            .lock()
-            .await
-            .iter()
-            .filter(|n| n.share.load(Ordering::Relaxed))
-            .map(NodeEntry::snap)
-            .collect();
-        for runtime in self.upstreams.lock().await.values() {
-            let stored = runtime.stored.lock().unwrap().clone();
-            let status = upstream_routing_status(runtime);
-            if stored.enabled && matches!(status.as_str(), "healthy" | "degraded") {
-                exits.push(upstream_snap(runtime, stored, None));
-            }
-        }
-        exits
-    }
-
-    /// Resolve an explicit name, allowing an enabled upstream even before it has
-    /// passed its first probe. Disabled exits are never routable.
-    async fn snapshot_named(&self, name: &str) -> Vec<ExitSnap> {
-        let mut exits: Vec<_> = self
-            .nodes
-            .lock()
-            .await
-            .iter()
-            .filter(|node| node.name.eq_ignore_ascii_case(name))
-            .filter(|node| node.share.load(Ordering::Relaxed))
-            .map(NodeEntry::snap)
-            .collect();
-        for runtime in self.upstreams.lock().await.values() {
-            let stored = runtime.stored.lock().unwrap().clone();
-            if stored.enabled && stored.name.eq_ignore_ascii_case(name) {
-                exits.push(upstream_snap(runtime, stored, None));
-            }
-        }
-        exits
-    }
-
-    /// Apply a country selector to the healthy pool.
-    async fn snapshot_region(&self, country: &str) -> Vec<ExitSnap> {
-        self.snapshot()
-            .await
-            .into_iter()
-            .filter(|exit| {
-                exit.country
-                    .as_deref()
-                    .is_some_and(|value| value.eq_ignore_ascii_case(country))
-            })
-            .collect()
-    }
-
-    /// Apply a group selector to the healthy pool.
-    async fn snapshot_group(&self, group: &str) -> Vec<ExitSnap> {
-        let mut exits: Vec<_> = self
-            .nodes
-            .lock()
-            .await
-            .iter()
-            .filter(|node| {
-                node.share.load(Ordering::Relaxed)
-                    && node
-                        .group
-                        .as_deref()
-                        .is_some_and(|value| value.eq_ignore_ascii_case(group))
-            })
-            .map(NodeEntry::snap)
-            .collect();
-        for runtime in self.upstreams.lock().await.values() {
-            let stored = runtime.stored.lock().unwrap().clone();
-            let status = upstream_routing_status(runtime);
-            if stored.enabled
-                && matches!(status.as_str(), "healthy" | "degraded")
-                && stored
-                    .group
-                    .as_deref()
-                    .is_some_and(|value| value.eq_ignore_ascii_case(group))
-            {
-                exits.push(upstream_snap(runtime, stored, None));
-            }
-        }
-        exits
-    }
-
-    /// Resolve eligible exits for a client route.
-    ///
-    /// Source-of-truth open-relay guard: external proxies are never returned
-    /// when proxy authentication is off (no proxy users in the store, or a
-    /// store read error), including explicit `+name` pins.
-    async fn route_exits(&self, route: Route) -> (Vec<ExitSnap>, Option<String>) {
-        let allow_upstreams = self.store.auth_required().unwrap_or(false);
-        self.route_exits_with_policy(route, allow_upstreams).await
-    }
-
-    async fn route_exits_with_policy(
-        &self,
-        route: Route,
-        allow_upstreams: bool,
-    ) -> (Vec<ExitSnap>, Option<String>) {
-        let filter = |mut exits: Vec<ExitSnap>| {
-            if !allow_upstreams {
-                exits.retain(|exit| !matches!(exit.id, ExitId::Upstream(_)));
-            }
-            exits
-        };
-        match route {
-            Route::Device(name) => (filter(self.snapshot_named(&name).await), None),
-            Route::Region(country) => (filter(self.snapshot_region(&country).await), None),
-            Route::Group(group) => (filter(self.snapshot_group(&group).await), None),
-            Route::Session(key) => {
-                let pool = filter(self.snapshot().await);
-                let sticky = self.session_node(&key).await;
-                let exits = match sticky {
-                    Some(name)
-                        if pool
-                            .iter()
-                            .any(|exit| exit.name.eq_ignore_ascii_case(&name)) =>
-                    {
-                        pool.into_iter()
-                            .filter(|exit| exit.name.eq_ignore_ascii_case(&name))
-                            .collect()
-                    }
-                    _ => pool,
-                };
-                (exits, Some(key))
-            }
-            Route::Pool => (filter(self.snapshot().await), None),
-            Route::ExitType(external) => (
-                filter(self.snapshot().await)
-                    .into_iter()
-                    .filter(|exit| matches!(exit.id, ExitId::Upstream(_)) == external)
-                    .collect(),
-                None,
-            ),
-        }
+        Arc::make_mut(&mut nodes).retain(|e| e.pubkey != pubkey);
+        before - nodes.len()
     }
 
     fn rank_exits(&self, exits: &mut [ExitSnap], host: &str) {
@@ -1166,7 +1317,7 @@ impl Hub {
                     now,
                 ),
                 host_fail_count(&exit.host_fails, host),
-                exit.load.total(),
+                exit.load.rank(For::Client),
             )
         });
     }
@@ -1190,8 +1341,8 @@ impl Hub {
                     .await
                     .map(|stream| Box::new(stream) as BoxExitIo)
             }
-            ExitDialer::Upstream(spec) => {
-                upstream::dial(spec, host, port, node_timeout.min(Duration::from_secs(10)))
+            ExitDialer::Upstream { spec, patience } => {
+                upstream::dial_for_client(spec, host, port, node_timeout.min(*patience))
                     .await
                     .map(|stream| Box::new(stream) as BoxExitIo)
                     .map_err(|error| error.to_string())
@@ -1234,27 +1385,35 @@ impl Hub {
         Err(outcome.to_string())
     }
 
-    /// Dial `host:port` through the best of `exits`, failing over to the next
-    /// until one connects or the budget runs out. The error is the last exit's
-    /// reason.
+    /// Dial `host:port` through the best exit, failing over to the next until one
+    /// connects or the budget runs out. The error is the last exit's reason.
     async fn connect_via(
         &self,
-        mut exits: Vec<ExitSnap>,
+        from: pool::Through,
         host: &str,
         port: u16,
         whom: For,
     ) -> Result<Connected, String> {
-        self.rank_exits(&mut exits, host);
+        const BUSY: &str = "every exit is busy";
+        let mut last = match &from {
+            pool::Through::Best(wanted) => wanted.nobody.clone(),
+            pool::Through::This(_) => BUSY.to_string(),
+        };
+        let mut exits = pool::Candidates::new(self, from, host, whom);
         let deadline = tokio::time::Instant::now() + ROUTE_DIAL_BUDGET;
-        let mut last = "every exit is busy".to_string();
-        for exit in exits {
+        let mut dialed = false;
+        while let Some(exit) = exits.next().await {
             let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
             if remaining.is_zero() {
                 break;
             }
             let Some(slot) = exit.slot(whom) else {
+                if !dialed {
+                    last = BUSY.to_string();
+                }
                 continue;
             };
+            dialed = true;
             match self
                 .dial_exit(&exit, host, port, remaining.min(Duration::from_secs(15)))
                 .await
@@ -1272,6 +1431,7 @@ impl Hub {
                 // Nothing listening on that port of the device itself says nothing
                 // about its internet connection; don't hold it against the exit.
                 Err(reason) if host == SELF_HOST => last = reason,
+                Err(reason) if reason == upstream::FULL => return Err(reason),
                 Err(reason) => {
                     exit.fails.fetch_add(1, Ordering::Relaxed);
                     exit.last_fail.store(unix_now(), Ordering::Relaxed);
@@ -1289,32 +1449,14 @@ impl Hub {
         Err(last)
     }
 
-    /// Open a UDP relay stream on the best of `exits` that can carry UDP. UDP has
-    /// no per-datagram failover; one device carries the whole association.
+    /// Open a UDP relay stream on the best exit that can carry UDP. UDP has no
+    /// per-datagram failover; one device carries the whole association.
     async fn open_udp(
         &self,
-        exits: &[ExitSnap],
+        from: pool::Through,
         whom: For,
     ) -> Result<Connected<MuxStream>, String> {
-        let udp: Vec<&ExitSnap> = exits.iter().filter(|e| mesh::carries_udp(e)).collect();
-        // Match TCP health semantics: failures older than the health window stop
-        // counting (effective_fails), so a recovered node is not wrongly excluded.
-        let now = unix_now();
-        let load = |e: &&&ExitSnap| e.load.total();
-        let healthy = |e: &&&ExitSnap| {
-            effective_fails(
-                e.fails.load(Ordering::Relaxed),
-                e.last_fail.load(Ordering::Relaxed),
-                now,
-            ) < UNHEALTHY_AT
-        };
-        let exit = udp
-            .iter()
-            .filter(healthy)
-            .min_by_key(load)
-            .or_else(|| udp.iter().min_by_key(load))
-            .ok_or("this exit cannot carry UDP")?;
-        let exit: ExitSnap = (*exit).clone();
+        let exit = self.udp_exit(from).await?;
         let ExitDialer::Node { tx, .. } = &exit.dialer else {
             return Err("this exit cannot carry UDP".into());
         };
@@ -1392,7 +1534,7 @@ impl Hub {
     }
     async fn add_node(&self, e: NodeEntry) {
         let mut nodes = self.nodes.lock().await;
-        displace_and_push(&mut nodes, e);
+        displace_and_push(Arc::make_mut(&mut nodes), Arc::new(e));
     }
     async fn remove_node(&self, id: &NodeId, conn_seq: u64) {
         // Only purge the per-id byte/stat counters once the node is fully gone.
@@ -1400,7 +1542,7 @@ impl Hub {
         // reconnected connection's counters (they share the id).
         let id_still_present = {
             let mut nodes = self.nodes.lock().await;
-            remove_conn(&mut nodes, id, conn_seq)
+            remove_conn(Arc::make_mut(&mut nodes), id, conn_seq)
         };
         if !id_still_present {
             self.node_bytes.lock().await.remove(&id.0);
@@ -1500,58 +1642,6 @@ fn db_parent_dir(db: &str) -> String {
         .unwrap_or_else(|| ".".to_string())
 }
 
-/// Attempt to detect the hub's public IP address via HTTP. Times out after 3s
-/// and returns None on any error. Never panics or blocks startup.
-async fn detect_public_ip() -> Option<String> {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
-    // Use a 3-second timeout to avoid blocking startup
-    let result = tokio::time::timeout(Duration::from_secs(3), async {
-        // Connect to icanhazip.com (supports plain HTTP)
-        let mut stream = tokio::net::TcpStream::connect("icanhazip.com:80")
-            .await
-            .ok()?;
-
-        // Send HTTP GET request
-        stream
-            .write_all(b"GET / HTTP/1.1\r\nHost: icanhazip.com\r\nConnection: close\r\n\r\n")
-            .await
-            .ok()?;
-
-        // Read response with a 4 KiB cap
-        let mut buf = vec![0u8; 4096];
-        let n = stream.read(&mut buf).await.ok()?;
-        let response = String::from_utf8_lossy(&buf[..n]);
-
-        // Extract IP from response body (after \r\n\r\n)
-        let body = response.split("\r\n\r\n").nth(1)?;
-        let ip = body.trim();
-
-        // Validate it's an IP address
-        if ip.parse::<std::net::IpAddr>().is_ok() {
-            Some(ip.to_string())
-        } else {
-            None
-        }
-    })
-    .await;
-
-    match result {
-        Ok(Some(ip)) => {
-            tracing::debug!(ip = %ip, "detected public IP");
-            Some(ip)
-        }
-        Ok(None) => {
-            tracing::debug!("failed to parse public IP from response");
-            None
-        }
-        Err(_) => {
-            tracing::debug!("public IP detection timed out");
-            None
-        }
-    }
-}
-
 /// Where the installer lives. Also what the dashboard and the device commands use.
 pub const INSTALL_SH: &str = "https://raw.githubusercontent.com/doedja/warren/main/install.sh";
 pub const INSTALL_PS1: &str = "https://raw.githubusercontent.com/doedja/warren/main/install.ps1";
@@ -1568,6 +1658,8 @@ struct Banner<'a> {
     admin_token: Option<&'a str>,
     dashboard_url: Option<&'a str>,
     addr_inferred: bool,
+    /// The address isn't known, but it's still being asked for.
+    asking: bool,
     db_path: &'a str,
     /// `--info`: also show the parts only needed for manual setups.
     details: bool,
@@ -1614,6 +1706,10 @@ impl Banner<'_> {
                 println!("  add device   curl -fsSL {INSTALL_SH} | sh -s -- up {code}");
                 println!("               (Windows or a phone: open the dashboard)");
             }
+            None if self.asking => println!(
+                "  add device   the command follows as soon as this hub knows its public address,\n               \
+                 or set --public-node-addr HOST:PORT"
+            ),
             None => println!("  add device   set --public-node-addr HOST:PORT to get a command"),
         }
         match (self.proxy_addr, self.proxy_login) {
@@ -1765,6 +1861,7 @@ pub async fn run(mut args: HubArgs) -> Result<()> {
             admin_token: admin_token.as_deref(),
             dashboard_url: args.public_dashboard_url.as_deref(),
             addr_inferred,
+            asking: false,
             db_path: &db_path,
             details: true,
         }
@@ -1830,44 +1927,13 @@ pub async fn run(mut args: HubArgs) -> Result<()> {
     let node_port = node_listener.local_addr()?.port();
     let proxy_port = proxy_listener.local_addr()?.port();
 
-    // Auto-detect public IP if addresses not provided
-    let mut addr_inferred = false;
-    let (public_node_addr, public_proxy_addr) =
-        match (&args.public_node_addr, &args.public_proxy_addr) {
-            (Some(n), Some(p)) => (Some(n.clone()), Some(p.clone())),
-            _ => {
-                // Try to detect public IP
-                if let Some(ip) = detect_public_ip().await {
-                    tracing::info!(ip = %ip, "detected public IP");
-                    addr_inferred = true;
-                    let node_addr = args
-                        .public_node_addr
-                        .clone()
-                        .unwrap_or_else(|| format!("{}:{}", ip, node_port));
-                    let proxy_addr = args
-                        .public_proxy_addr
-                        .clone()
-                        .unwrap_or_else(|| format!("{}:{}", ip, proxy_port));
-                    (Some(node_addr), Some(proxy_addr))
-                } else {
-                    tracing::debug!("could not detect public IP, addresses will be unset");
-                    (
-                        args.public_node_addr.clone(),
-                        args.public_proxy_addr.clone(),
-                    )
-                }
-            }
-        };
-
-    // Store addr_inferred flag and addresses for --info to use
-    if addr_inferred {
-        store.set_setting("addr_inferred", "true")?;
-    }
-    if let Some(ref addr) = public_node_addr {
-        store.set_setting("public_node_addr", addr)?;
-    }
-    if let Some(ref addr) = public_proxy_addr {
-        store.set_setting("public_proxy_addr", addr)?;
+    // Where others reach the hub. What wasn't given is looked up meanwhile.
+    let (public_node_addr, public_proxy_addr) = (args.public_node_addr, args.public_proxy_addr);
+    let given = public_node_addr.is_some() && public_proxy_addr.is_some();
+    let asked = [PublicIp::Asked, PublicIp::Unknown][given as usize];
+    let (told, public_ip) = watch::channel(asked);
+    if !given {
+        tokio::spawn(address::find(told, address::ask));
     }
 
     // The token printed at startup: the one supplied, else one already stored.
@@ -1947,30 +2013,20 @@ pub async fn run(mut args: HubArgs) -> Result<()> {
     // Reject unsupported probe endpoints before opening listeners.
     let probe_target = ProbeTarget::parse(&args.probe_url)?;
 
-    // Print startup banner with all the info
-    let (admin_addr, admin_token_for_banner) = admin
-        .as_ref()
-        .map(|(addr, token)| (Some(addr.as_str()), Some(token.as_str())))
-        .unwrap_or((None, None));
-    // The proxy password is shown in full only when it was just generated; after
-    // that, `--info` and the dashboard have it.
-    Banner {
-        proxy_addr: public_proxy_addr.as_deref(),
-        proxy_login: printed_login
-            .as_ref()
-            .map(|(u, p)| (u.as_str(), p.as_str())),
-        node_addr: public_node_addr.as_deref(),
-        token: &enroll_token,
-        tls_on,
-        fingerprint: fingerprint.as_deref(),
-        admin_addr,
-        admin_token: admin_token_for_banner,
-        dashboard_url: args.public_dashboard_url.as_deref(),
-        addr_inferred,
-        db_path: &db_path,
-        details: false,
-    }
-    .print();
+    // The startup banner needs the address, the rest of the hub doesn't wait for it.
+    let announcement = Announcement {
+        store: store.clone(),
+        node_addr: (public_node_addr.clone(), node_port),
+        proxy_addr: (public_proxy_addr.clone(), proxy_port),
+        printed_login,
+        enroll_token,
+        fingerprint: fingerprint.clone(),
+        admin: admin.clone(),
+        dashboard_url: args.public_dashboard_url.clone(),
+        db_path: db_path.clone(),
+    };
+    let (shown, announced) = oneshot::channel();
+    tokio::spawn(announcement.make(public_ip.clone(), shown));
 
     // UDP relay shares the proxy address (UDP namespace), so clients send UDP
     // datagrams to the same host:port they use for the proxy. Best-effort: if the
@@ -1997,13 +2053,119 @@ pub async fn run(mut args: HubArgs) -> Result<()> {
         geo_lookup: None,
         probe_target,
     };
-    run_with_listeners(node_listener, proxy_listener, cfg).await
+    files::allow_many();
+    serve(node_listener, proxy_listener, cfg, public_ip, announced).await
+}
+
+/// What the hub prints when it starts.
+struct Announcement {
+    store: Arc<Store>,
+    /// As far as they were given, with the ports.
+    node_addr: (Option<String>, u16),
+    proxy_addr: (Option<String>, u16),
+    /// The proxy password is shown in full only when it was just generated; after
+    /// that, `--info` and the dashboard have it.
+    printed_login: Option<(String, String)>,
+    enroll_token: String,
+    fingerprint: Option<String>,
+    admin: Option<(String, String)>,
+    dashboard_url: Option<String>,
+    db_path: String,
+}
+
+impl Announcement {
+    /// Print the banner once the public address is known, or without it if that
+    /// takes long. Then it's printed again when the address has arrived.
+    async fn make(self, mut public_ip: watch::Receiver<PublicIp>, shown: oneshot::Sender<()>) {
+        let ip = address::known(&public_ip).await;
+        self.show(ip);
+        let _ = shown.send(());
+        if ip.is_some() {
+            return;
+        }
+        // This fails if nobody asks because all was given.
+        let arrives = public_ip.wait_for(|ip| ip.get().is_some());
+        if arrives.await.is_ok() {
+            self.show(address::known(&public_ip).await);
+        }
+    }
+
+    fn show(&self, ip: Option<IpAddr>) {
+        let node_addr = public_addr(&self.node_addr.0, ip, self.node_addr.1);
+        let proxy_addr = public_addr(&self.proxy_addr.0, ip, self.proxy_addr.1);
+        if let Some(ip) = ip {
+            tracing::info!(%ip, "detected public IP");
+        }
+        // For `--info` and `warren enroll`.
+        if let Err(error) = self.keep(ip.is_some(), &node_addr, &proxy_addr) {
+            tracing::warn!(%error, "could not store the public address");
+        }
+        Banner {
+            proxy_addr: proxy_addr.as_deref(),
+            proxy_login: self
+                .printed_login
+                .as_ref()
+                .map(|(u, p)| (u.as_str(), p.as_str())),
+            node_addr: node_addr.as_deref(),
+            token: &self.enroll_token,
+            tls_on: self.fingerprint.is_some(),
+            fingerprint: self.fingerprint.as_deref(),
+            admin_addr: self.admin.as_ref().map(|(addr, _)| addr.as_str()),
+            admin_token: self.admin.as_ref().map(|(_, token)| token.as_str()),
+            dashboard_url: self.dashboard_url.as_deref(),
+            addr_inferred: ip.is_some(),
+            asking: ip.is_none(),
+            db_path: &self.db_path,
+            details: false,
+        }
+        .print();
+    }
+
+    fn keep(
+        &self,
+        inferred: bool,
+        node_addr: &Option<String>,
+        proxy_addr: &Option<String>,
+    ) -> Result<()> {
+        if inferred {
+            self.store.set_setting("addr_inferred", "true")?;
+        }
+        for (name, addr) in [
+            ("public_node_addr", node_addr),
+            ("public_proxy_addr", proxy_addr),
+        ] {
+            if let Some(addr) = addr {
+                self.store.set_setting(name, addr)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The address others use for `port`: the one that was `given`, else at the public
+/// address.
+fn public_addr(given: &Option<String>, ip: Option<IpAddr>, port: u16) -> Option<String> {
+    let found = || ip.map(|ip| SocketAddr::new(ip, port).to_string());
+    given.clone().or_else(found)
 }
 
 pub async fn run_with_listeners(
     node_listener: TcpListener,
     proxy_listener: TcpListener,
     cfg: HubConfig,
+) -> Result<()> {
+    let (_, public_ip) = watch::channel(PublicIp::Unknown);
+    let (_, announced) = oneshot::channel();
+    serve(node_listener, proxy_listener, cfg, public_ip, announced).await
+}
+
+/// `announced` when the banner is printed and what it says is kept.
+async fn serve(
+    node_listener: TcpListener,
+    proxy_listener: TcpListener,
+    cfg: HubConfig,
+    public_ip: watch::Receiver<PublicIp>,
+    announced: oneshot::Receiver<()>,
 ) -> Result<()> {
     // Derive actual bound ports from the listeners
     let node_port = node_listener.local_addr()?.port();
@@ -2035,6 +2197,7 @@ pub async fn run_with_listeners(
         tls,
         public_node_addr,
         public_proxy_addr,
+        public_ip,
         dashboard: (public_dashboard_url, dashboard_port),
         fingerprint,
         node_port,
@@ -2042,7 +2205,7 @@ pub async fn run_with_listeners(
         proxy_bind_addr,
         udp_relay: udp_relay.map(Arc::new),
         udp_assoc: Mutex::new(HashMap::new()),
-        nodes: Mutex::new(Vec::new()),
+        nodes: Mutex::default(),
         upstreams: Mutex::new(HashMap::new()),
         probe: probe.unwrap_or_else(|| {
             let target = probe_target.clone();
@@ -2052,8 +2215,7 @@ pub async fn run_with_listeners(
             })
         }),
         probe_target,
-        geo_lookup: geo_lookup
-            .unwrap_or_else(|| Arc::new(|ip| Box::pin(async move { geo_lookup_real(&ip).await }))),
+        geo_lookup: geo_lookup.unwrap_or_else(|| geo::lookup(|| TcpStream::connect(geo::SERVICE))),
         geo_cache: Mutex::new(HashMap::new()),
         probe_slots: Arc::new(tokio::sync::Semaphore::new(8)),
         bg_probe_gate: Mutex::new(()),
@@ -2066,9 +2228,26 @@ pub async fn run_with_listeners(
         node_stats: Mutex::new(HashMap::new()),
         node_conns: StdMutex::new(HashMap::new()),
         last_auth: StdMutex::new(HashMap::new()),
+        joins: joins::Joins::new(),
     });
     hub.reload_upstreams().await?;
-    if probe_results.is_none() {
+    let mut saved = hub.recall_checks().await.unwrap_or_else(|error| {
+        tracing::warn!(%error, "could not read which proxies worked");
+        HashMap::new()
+    });
+    let save_hub = hub.clone();
+    tokio::spawn(async move {
+        let mut turn = 0;
+        loop {
+            tokio::time::sleep(SAVE_CHECKS_EVERY).await;
+            turn = (turn + 1) % SAVE_CHANGES_EVERY;
+            if let Err(error) = save_hub.save_checks(&mut saved, turn == 0).await {
+                tracing::warn!(%error, "could not note which proxies work");
+            }
+        }
+    });
+    let checks = probe_results.is_none();
+    if checks {
         let probe_hub = hub.clone();
         tokio::spawn(async move {
             probe_hub.probe_due().await;
@@ -2088,17 +2267,7 @@ pub async fn run_with_listeners(
             }
         });
     }
-    let refresh_hub = hub.clone();
-    tokio::spawn(async move {
-        let mut interval = tokio::time::interval(Duration::from_secs(30));
-        interval.tick().await;
-        loop {
-            interval.tick().await;
-            if let Err(error) = refresh_hub.reload_upstreams().await {
-                tracing::warn!(%error, "failed to refresh upstreams from store");
-            }
-        }
-    });
+    tokio::spawn(hub.clone().follow_database(checks));
 
     // Central UDP demux: one socket, datagrams routed to an association by the
     // client's source IP (set when the association is created).
@@ -2151,14 +2320,24 @@ pub async fn run_with_listeners(
         });
     }
 
-    tracing::info!(
-        node_listen = ?node_listener.local_addr().ok(),
-        proxy_listen = ?proxy_listener.local_addr().ok(),
-        auth = hub.store.auth_required().unwrap_or(false),
-        tls = hub.tls.is_some(),
-        admin = admin.is_some(),
-        "warren hub up"
+    let listen = [&node_listener, &proxy_listener].map(|socket| socket.local_addr().ok());
+    let (auth, tls, admin_on) = (
+        hub.store.auth_required().unwrap_or(false),
+        hub.tls.is_some(),
+        admin.is_some(),
     );
+    tokio::spawn(async move {
+        // The installer waits for this line, and then shows what the banner said.
+        let _ = announced.await;
+        tracing::info!(
+            node_listen = ?listen[0],
+            proxy_listen = ?listen[1],
+            auth,
+            tls,
+            admin = admin_on,
+            "warren hub up"
+        );
+    });
 
     if let Some((listen, token)) = admin {
         let h = hub.clone();
@@ -2174,7 +2353,7 @@ pub async fn run_with_listeners(
         loop {
             match node_listener.accept().await {
                 Ok((stream, peer)) => {
-                    let _ = stream.set_nodelay(true); // proxied splice: no Nagle stalls
+                    prepare_link(&stream);
                     let h = h1.clone();
                     tokio::spawn(async move {
                         if let Err(e) = handle_node_conn(stream, peer.ip(), h).await {
@@ -2194,8 +2373,17 @@ pub async fn run_with_listeners(
 
     let h2 = hub.clone();
     let proxy_task = tokio::spawn(async move {
+        let mut warned = None::<Instant>;
         loop {
             match proxy_listener.accept().await {
+                // Hanging up is an answer; a client that isn't let in waits for one.
+                // Devices and the dashboard need what is left.
+                Ok((stream, _)) if files::few_left(&stream) => {
+                    if warned.is_none_or(|at| at.elapsed() > Duration::from_secs(60)) {
+                        warned = Some(Instant::now());
+                        tracing::warn!("too many files open: turning proxy clients away");
+                    }
+                }
                 Ok((stream, peer)) => {
                     let _ = stream.set_nodelay(true); // proxied splice: no Nagle stalls
                     let h = h2.clone();
@@ -2339,11 +2527,11 @@ async fn handle_node_conn(stream: TcpStream, peer_ip: IpAddr, hub: Arc<Hub>) -> 
     });
     // Newer devices say so themselves in a moment (`Prefs`).
     let share = Arc::new(AtomicBool::new(hello.protocol_version < CLIENT_MIN_VERSION));
-    let caller = Arc::new(mesh::Caller {
-        pubkey: pubkey.clone(),
-        id: node_id.clone(),
-        name: hello.node_name.clone(),
-    });
+    let caller = Arc::new(mesh::Caller::new(
+        pubkey.clone(),
+        node_id.clone(),
+        hello.node_name.clone(),
+    ));
     // Unique per-connection sequence so a reconnect (same id) and the dead-peer
     // reap of its stale predecessor cannot evict each other.
     let conn_seq = hub.next_conn_id();
@@ -2380,13 +2568,12 @@ async fn handle_node_conn(stream: TcpStream, peer_ip: IpAddr, hub: Arc<Hub>) -> 
     // Geo-locate the node's IP from the hub (which has reliable connectivity),
     // rather than relying on the node to do it. Best-effort.
     let geo_info = info.clone();
-    let lookup = hub.geo_lookup.clone();
-    tokio::spawn(async move {
-        if let Some((country, city)) = lookup(peer_ip.to_string()).await {
-            let mut r = geo_info.lock().unwrap();
-            r.country = country;
-            r.city = city;
-        }
+    let geo_hub = hub.clone();
+    let locating = tokio::spawn(async move {
+        let (country, city) = geo_hub.place(&peer_ip.to_string()).await;
+        let mut r = geo_info.lock().unwrap();
+        r.country = country;
+        r.city = city;
     });
 
     let (mut rd, mut wr) = split(ctrl);
@@ -2474,6 +2661,7 @@ async fn handle_node_conn(stream: TcpStream, peer_ip: IpAddr, hub: Arc<Hub>) -> 
     };
 
     hub.remove_node(&node_id, conn_seq).await;
+    locating.abort();
     pinger.abort();
     writer.abort();
     ctrl_loop.abort();
@@ -2596,15 +2784,44 @@ async fn enroll_node(
         return Ok(None);
     }
 
-    // 1b. Names disambiguate routing (`user+name`), so a device may not claim a
-    //     name already approved for a DIFFERENT key (its own key is excluded, so
-    //     reconnects are fine). A store error rejects (fail closed) rather than
-    //     letting a duplicate name through.
-    if hub
-        .store
-        .node_name_taken_by_other(&hello.node_name, &pk_hex)
-        .unwrap_or(true)
-    {
+    // 1b. Enrollment: an already-approved key, or a valid token (auto-approve),
+    //    otherwise record as pending and ask for admin approval.
+    let code = identity::short_code(&hello.pubkey);
+    let token = hello
+        .token
+        .as_deref()
+        .filter(|t| hub.store.token_valid(t).unwrap_or(false));
+    let approved = hub.store.is_node_approved(&pk_hex).unwrap_or(false);
+
+    // 2. Names disambiguate routing (`user+name`), so a device may not claim a
+    //    name already approved for a DIFFERENT key (its own key is excluded, so
+    //    reconnects are fine). A store error rejects (fail closed) rather than
+    //    letting a duplicate name through.
+    let mut taken = false;
+    let mut joined = false;
+    if let (false, Some(with)) = (approved, token) {
+        // Checked and written in one go: closes the race where two nodes with the
+        // same name enroll concurrently, both find it free, both get approved, and
+        // then permanently reject each other on reconnect.
+        let device = Joining {
+            pubkey: pk_hex.clone(),
+            name: hello.node_name.clone(),
+            token: with.to_string(),
+        };
+        match hub.joins.join(&hub.store, device).await {
+            Some(Joined::Yes) => joined = true,
+            Some(Joined::NameTaken) | None => taken = true,
+            // It has to ask, like one without a code.
+            Some(Joined::CodeGone) => {}
+        }
+    }
+    if !joined && !taken {
+        taken = hub
+            .store
+            .node_name_taken_by_other(&hello.node_name, &pk_hex)
+            .unwrap_or(true);
+    }
+    if taken {
         let _ = write_msg(
             conn,
             &HelloReply::Reject {
@@ -2617,68 +2834,34 @@ async fn enroll_node(
         .await;
         return Ok(None);
     }
-
-    // 2. Enrollment: an already-approved key, or a valid token (auto-approve),
-    //    otherwise record as pending and ask for admin approval.
-    let code = identity::short_code(&hello.pubkey);
-    let token = hello
-        .token
-        .as_deref()
-        .filter(|t| hub.store.token_valid(t).unwrap_or(false));
-    if hub.store.is_node_approved(&pk_hex).unwrap_or(false) {
-        // The name was free a moment ago (1b), so a refusal is a lost race; the
+    if joined {
+        tracing::info!(%code, name = %hello.node_name, "node approved via token");
+    } else if approved {
+        // The name was free a moment ago (2), so a refusal is a lost race; the
         // stale name only matters until the next reconnect.
         let _ = hub.store.rename_node(&pk_hex, &hello.node_name);
         if let Some(token) = token {
             let _ = hub.store.grant_access_if_undecided(&pk_hex, token);
         }
     } else {
-        if let Some(token) = token {
-            // Atomic check-and-approve: closes the race where two nodes with the
-            // same name enroll concurrently, both pass the 1b check, both get
-            // approved, and then permanently reject each other on reconnect.
-            match hub.store.approve_node_if_name_free(
-                &pk_hex,
-                &hello.node_name,
-                hub.store.token_access(token).unwrap_or(false),
-            ) {
-                Ok(true) => {
-                    tracing::info!(%code, name = %hello.node_name, "node approved via token");
-                }
-                _ => {
-                    let _ = write_msg(
-                        conn,
-                        &HelloReply::Reject {
-                            reason: format!(
-                                "node name '{}' is already in use by another device; pass a unique --name",
-                                hello.node_name
-                            ),
-                        },
-                    )
-                    .await;
-                    return Ok(None);
-                }
-            }
+        let waiting = hub
+            .store
+            .list_pending()
+            .is_ok_and(|rows| rows.iter().any(|(pk, ..)| *pk == pk_hex));
+        let _ = hub.store.add_pending(&pk_hex, &hello.node_name, &code);
+        let reply = if nv >= CLIENT_MIN_VERSION {
+            let (url, port) = hub.dashboard.clone();
+            HelloReply::PendingAt { url, port }
         } else {
-            let waiting = hub
-                .store
-                .list_pending()
-                .is_ok_and(|rows| rows.iter().any(|(pk, ..)| *pk == pk_hex));
-            let _ = hub.store.add_pending(&pk_hex, &hello.node_name, &code);
-            let reply = if nv >= CLIENT_MIN_VERSION {
-                let (url, port) = hub.dashboard.clone();
-                HelloReply::PendingAt { url, port }
-            } else {
-                HelloReply::Pending { code: code.clone() }
-            };
-            let _ = write_msg(conn, &reply).await;
-            // A waiting device asks again every few seconds; log it once.
-            if !waiting {
-                let code = identity::approve_code(&hello.pubkey, hub.fingerprint.as_deref());
-                tracing::info!(%code, name = %hello.node_name, "device is waiting for approval");
-            }
-            return Ok(None);
+            HelloReply::Pending { code: code.clone() }
+        };
+        let _ = write_msg(conn, &reply).await;
+        // A waiting device asks again every few seconds; log it once.
+        if !waiting {
+            let code = identity::approve_code(&hello.pubkey, hub.fingerprint.as_deref());
+            tracing::info!(%code, name = %hello.node_name, "device is waiting for approval");
         }
+        return Ok(None);
     }
 
     let node_id = NodeId(format!("{}-{}", hello.node_name, code));
@@ -2717,11 +2900,11 @@ fn host_fail_count(m: &StdMutex<HashMap<String, u32>>, host: &str) -> u32 {
 /// least in-flight, then fewest host failures, then fewest global failures. So a
 /// recovered/healthy idle node is preferred and an unhealthy one is tried only as
 /// a last resort. Pure (the booleans gate the tiers) so the ordering is testable.
-fn route_rank(eff_fails: u32, host_fails: u32, in_flight: u32) -> (bool, bool, u32, u32, u32) {
+fn route_rank(eff_fails: u32, host_fails: u32, load: (bool, u32)) -> pool::Rank {
     (
         eff_fails >= UNHEALTHY_AT,
         host_fails >= UNHEALTHY_AT,
-        in_flight,
+        load,
         host_fails,
         eff_fails,
     )
@@ -2899,17 +3082,17 @@ async fn handle_client(mut client: TcpStream, hub: Arc<Hub>) -> Result<()> {
     // `NAME.warren` reaches that device itself, whatever the username says. Like
     // external proxies, only for clients that logged in.
     let device = peers::device_ref(&host).filter(|_| allow_upstreams);
-    let (exits, session_key, host) = match device {
+    let (from, session_key, host) = match device {
         Some(device) => match mesh::find_device(&hub, &device).await {
-            Ok(device) => (vec![device], None, SELF_HOST.to_string()),
-            Err(_) => (Vec::new(), None, host),
+            Ok(device) => (pool::Through::This(device), None, SELF_HOST.to_string()),
+            Err(_) => return Ok(reject(&mut client, &mode).await?),
         },
         None => {
-            let (exits, key) = hub.route_exits_with_policy(route, allow_upstreams).await;
-            (exits, key, host)
+            let (wanted, key) = hub.wanted(route, allow_upstreams).await;
+            (pool::Through::Best(wanted), key, host)
         }
     };
-    let Ok(mut connected) = hub.connect_via(exits, &host, port, For::Client).await else {
+    let Ok(mut connected) = hub.connect_via(from, &host, port, For::Client).await else {
         reject(&mut client, &mode).await?;
         return Ok(());
     };
@@ -2922,7 +3105,7 @@ async fn handle_client(mut client: TcpStream, hub: Arc<Hub>) -> Result<()> {
         Mode::Socks5 => socks5::write_reply(&mut client, socks5::REP_SUCCESS).await?,
         Mode::Http(head) => stream.write_all(head).await?,
     }
-    if let Ok((a, b)) = copy_bidirectional(&mut client, stream).await {
+    if let Ok((a, b)) = splice::ask(&mut client, stream).await {
         hub.add_exit_bytes(&connected.exit, &base_user, a + b).await;
     }
     Ok(())
@@ -2969,52 +3152,17 @@ async fn handle_udp_associate(
     // Sticky sessions over UDP pin to the device that served the session, same as
     // TCP, falling back to the full pool if that device is gone. Without this,
     // `user-session-KEY` would silently spread datagrams across the pool.
-    let session_key = if let Route::Session(k) = &route {
-        Some(k.clone())
-    } else {
-        None
-    };
-    let exits = match &route {
-        Route::Device(name) => hub.snapshot_named(name).await,
-        Route::Region(country) => hub.snapshot_region(country).await,
-        Route::Group(group) => hub.snapshot_group(group).await,
-        Route::Session(key) => {
-            let pool = hub.snapshot().await;
-            match hub.session_node(key).await {
-                Some(name)
-                    if pool
-                        .iter()
-                        .any(|exit| exit.name.eq_ignore_ascii_case(&name)) =>
-                {
-                    pool.into_iter()
-                        .filter(|exit| exit.name.eq_ignore_ascii_case(&name))
-                        .collect()
-                }
-                _ => pool,
-            }
+    let (mut wanted, session_key) = hub.wanted(route, true).await;
+    if session_key.is_some() {
+        let external = |exits: Vec<Live>| exits.iter().any(|e| matches!(e, Live::External(_)));
+        if hub.live(&wanted, external).await {
+            socks5::write_reply(&mut client, socks5::REP_CMD_NOT_SUPPORTED).await?;
+            return Ok(());
         }
-        Route::Pool => hub.snapshot().await,
-        Route::ExitType(false) => hub
-            .snapshot()
-            .await
-            .into_iter()
-            .filter(|exit| matches!(exit.id, ExitId::Node(_)))
-            .collect(),
-        Route::ExitType(true) => Vec::new(),
-    };
-    if matches!(route, Route::Session(_))
-        && exits
-            .iter()
-            .any(|exit| matches!(exit.id, ExitId::Upstream(_)))
-    {
-        socks5::write_reply(&mut client, socks5::REP_CMD_NOT_SUPPORTED).await?;
-        return Ok(());
     }
-    let exits: Vec<_> = exits
-        .into_iter()
-        .filter(|exit| matches!(exit.id, ExitId::Node(_)))
-        .collect();
-    let opened = match hub.open_udp(&exits, For::Client).await {
+    wanted.external = false;
+    let from = pool::Through::Best(wanted);
+    let opened = match hub.open_udp(from, For::Client).await {
         Ok(opened) => opened,
         Err(reason) => {
             tracing::debug!(%reason, "udp associate failed");
@@ -3039,6 +3187,7 @@ async fn handle_udp_associate(
     // so a failed reply write cannot leak a map entry (the client only sends
     // datagrams after this reply, a full round trip away).
     let client_ip = client.peer_addr()?.ip();
+    address::known(&hub.public_ip).await;
     let bnd = udp_bnd_addr(&hub, &relay, &client);
     socks5::write_reply_addr(&mut client, socks5::REP_SUCCESS, bnd).await?;
 
@@ -3115,7 +3264,7 @@ async fn handle_udp_associate(
 /// proxy address if it parses (the relay is reachable there), else the local
 /// address the client connected to with the relay socket's port.
 fn udp_bnd_addr(hub: &Hub, relay: &UdpSocket, client: &TcpStream) -> SocketAddr {
-    if let Some(pa) = &hub.public_proxy_addr {
+    if let Some(pa) = hub.proxy_addr() {
         if let Ok(sa) = pa.parse::<SocketAddr>() {
             return sa;
         }
@@ -3183,36 +3332,6 @@ async fn probe_stream<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
         latency_ms: Some(started.elapsed().as_millis().min(u32::MAX as u128) as u32),
         ..ProbeOk::default()
     })
-}
-
-/// Best-effort geo lookup from the hub through the existing ip-api service.
-async fn geo_lookup_real(ip: &str) -> Option<(Option<String>, Option<String>)> {
-    let connect = TcpStream::connect("ip-api.com:80");
-    let mut s = timeout(Duration::from_secs(8), connect).await.ok()?.ok()?;
-    let req = format!(
-        "GET /line/{ip}?fields=status,country,city HTTP/1.1\r\nHost: ip-api.com\r\nConnection: close\r\nUser-Agent: warren\r\n\r\n"
-    );
-    s.write_all(req.as_bytes()).await.ok()?;
-    // Bounded read: this is plaintext HTTP, so an on-path attacker controls the
-    // body; a tiny geo answer must not become an unbounded allocation.
-    let mut buf = Vec::new();
-    timeout(
-        Duration::from_secs(8),
-        s.take(64 * 1024).read_to_end(&mut buf),
-    )
-    .await
-    .ok()?
-    .ok()?;
-    let text = String::from_utf8_lossy(&buf);
-    let body = text.split("\r\n\r\n").nth(1)?;
-    let mut lines = body.lines().map(str::trim).filter(|l| !l.is_empty());
-    // fields=status,country,city -> first line is "success" or "fail".
-    if lines.next()? != "success" {
-        return None;
-    }
-    let country = lines.next().map(str::to_string).filter(|s| !s.is_empty());
-    let city = lines.next().map(str::to_string).filter(|s| !s.is_empty());
-    Some((country, city))
 }
 
 /// The certificate fingerprint of the hub that keeps its database at `db`.
@@ -3482,11 +3601,10 @@ fn admin_mutate_ok(headers: &HeaderMap, token: &str) -> Result<(), StatusCode> {
 
 /// The dashboard, or the sign-in page for anyone who isn't signed in.
 async fn dashboard(State(ctx): State<AdminCtx>, headers: HeaderMap) -> axum::response::Response {
-    use axum::response::IntoResponse;
     if !authed(&headers, &ctx.token) {
         return session::sign_in_page();
     }
-    Html(crate::admin_ui::DASHBOARD).into_response()
+    gzip::page(&headers).await
 }
 
 /// Admin API error serialized as JSON `{"error": "..."}` with the exact HTTP
@@ -3530,6 +3648,19 @@ async fn no_store(request: axum::http::Request<axum::body::Body>, next: Next) ->
         axum::http::HeaderValue::from_static("no-store"),
     );
     response
+}
+
+/// Join codes, commands and proxy URLs carry the hub's address, so nothing is said
+/// while it may be known any moment. That lasts a few seconds after the start at most.
+async fn address_first(
+    State(ctx): State<AdminCtx>,
+    request: axum::http::Request<axum::body::Body>,
+    next: Next,
+) -> Response {
+    if request.uri().path().starts_with("/api/") {
+        address::known(&ctx.hub.public_ip).await;
+    }
+    next.run(request).await
 }
 
 async fn run_admin(listen: String, hub: Arc<Hub>, token: String) -> Result<()> {
@@ -3597,6 +3728,8 @@ fn admin_router(ctx: AdminCtx) -> Router {
         )
         .route("/metrics", get(api_metrics))
         .route("/api/logs", get(api_logs))
+        .layer(middleware::from_fn_with_state(ctx.clone(), address_first))
+        .layer(middleware::from_fn(gzip::answers))
         .layer(middleware::from_fn(no_store))
         .with_state(ctx)
 }
@@ -3630,7 +3763,7 @@ struct InfoJson {
 }
 
 fn proxy_address(hub: &Hub) -> Option<String> {
-    Some(hub.public_proxy_addr.clone().unwrap_or_else(|| {
+    Some(hub.proxy_addr().unwrap_or_else(|| {
         let bind = hub.proxy_bind_addr;
         let address = if bind.ip().is_unspecified() {
             SocketAddr::new(IpAddr::from([127, 0, 0, 1]), bind.port())
@@ -3753,11 +3886,11 @@ async fn api_import_upstreams(
         })?;
     let parsed = upstream::parse_list(&req.text, scheme);
     let existing = ctx.hub.store.list_upstreams().map_err(ise)?;
-    let mut reserved_names: std::collections::HashSet<String> = existing
-        .iter()
-        .map(|row| row.name.to_ascii_lowercase())
-        .collect();
-    let mut seen_specs = Vec::<UpstreamSpec>::new();
+    let mut known = HashMap::new();
+    for row in &existing {
+        known.entry(row.spec.endpoint()).or_insert(Some(row));
+    }
+    let mut taken = ctx.hub.store.names().map_err(ise)?;
     let mut results = Vec::with_capacity(parsed.len());
     let mut batch = Vec::<(usize, String, UpstreamSpec, Option<String>)>::new();
     let mut imported = 0;
@@ -3781,44 +3914,25 @@ async fn api_import_upstreams(
                 continue;
             }
         };
-        let matches_spec = |candidate: &UpstreamSpec| {
-            candidate.scheme == spec.scheme
-                && candidate.host.eq_ignore_ascii_case(&spec.host)
-                && candidate.port == spec.port
-                && candidate.username == spec.username
-        };
-        if let Some(row) = existing.iter().find(|row| matches_spec(&row.spec)) {
+        // Known already, or from an earlier line.
+        if let Some(row) = known.get(&spec.endpoint()) {
             duplicates += 1;
             results.push(ImportResult {
                 line,
                 status: "duplicate".into(),
                 endpoint: Some(spec.to_url(true)),
-                id: Some(row.id),
-                name: Some(row.name.clone()),
+                id: row.map(|row| row.id),
+                name: row.map(|row| row.name.clone()),
                 error: None,
             });
             continue;
         }
-        if seen_specs.iter().any(matches_spec) {
-            duplicates += 1;
-            results.push(ImportResult {
-                line,
-                status: "duplicate".into(),
-                endpoint: Some(spec.to_url(true)),
-                id: None,
-                name: None,
-                error: None,
-            });
-            continue;
-        }
-        seen_specs.push(spec.clone());
+        known.insert(spec.endpoint(), None);
 
         let base_name = spec.default_name();
         let mut name = base_name.clone();
         let mut suffix = 2;
-        while reserved_names.contains(&name.to_ascii_lowercase())
-            || ctx.hub.store.name_taken(&name).map_err(ise)?
-        {
+        while taken.contains(&name.to_ascii_lowercase()) {
             let ending = format!("-{suffix}");
             name = format!(
                 "{}{}",
@@ -3827,7 +3941,7 @@ async fn api_import_upstreams(
             );
             suffix += 1;
         }
-        reserved_names.insert(name.to_ascii_lowercase());
+        taken.insert(name.to_ascii_lowercase());
         let endpoint = Some(spec.to_url(true));
         if dry_run {
             results.push(ImportResult {
@@ -4058,19 +4172,35 @@ async fn api_delete_upstream(
     Ok(StatusCode::NO_CONTENT)
 }
 
-async fn api_pool(
-    State(ctx): State<AdminCtx>,
-    headers: HeaderMap,
-) -> Result<Json<serde_json::Value>, ApiError> {
+async fn api_pool(State(ctx): State<AdminCtx>, headers: HeaderMap) -> Result<Response, ApiError> {
     if !authed(&headers, &ctx.token) {
         return Err(StatusCode::UNAUTHORIZED.into());
     }
+    // With thousands of exits the answer takes tens of milliseconds to build. A thread
+    // that carries traffic can hold up everyone for that long, since it may be the one
+    // that waits for the network, so this goes elsewhere. Nothing stays locked
+    // meanwhile either: every new connection needs these to choose its exit.
+    let nodes = ctx.hub.nodes.lock().await.clone();
+    let bytes = ctx.hub.node_bytes.lock().await.clone();
+    let stats = ctx.hub.node_stats.lock().await.clone();
+    let external = ctx.hub.upstreams.lock().await.values().cloned().collect();
+    let build = move || {
+        let exits = pool_exits(&ctx.hub, &nodes, &bytes, &stats, external);
+        axum::response::IntoResponse::into_response(Json(exits))
+    };
+    tokio::task::spawn_blocking(build).await.map_err(ise)
+}
+
+fn pool_exits(
+    hub: &Hub,
+    nodes: &[Arc<NodeEntry>],
+    bytes: &HashMap<String, u64>,
+    stats: &NodeStats,
+    external: Vec<Arc<UpstreamRuntime>>,
+) -> serde_json::Value {
     let mut exits = Vec::new();
-    let nodes = ctx.hub.nodes.lock().await;
-    let bytes = ctx.hub.node_bytes.lock().await;
-    let stats = ctx.hub.node_stats.lock().await;
-    let proxy_url = proxy_address(&ctx.hub);
-    let creds = ctx.hub.store.first_user().ok().flatten();
+    let proxy_url = proxy_address(hub);
+    let creds = hub.store.first_user().ok().flatten();
     for node in nodes.iter() {
         let report = node.info.lock().unwrap().clone();
         let (ok, total, error) = stats.get(&node.id.0).cloned().unwrap_or_default();
@@ -4125,11 +4255,8 @@ async fn api_pool(
             share: node.share.load(Ordering::Relaxed),
         });
     }
-    drop(stats);
-    drop(bytes);
-    drop(nodes);
     let mut upstream_exits: Vec<(i64, PoolExit)> = Vec::new();
-    for runtime in ctx.hub.upstreams.lock().await.values() {
+    for runtime in &external {
         let stored = runtime.stored.lock().unwrap().clone();
         let report = runtime.exit.lock().unwrap().clone();
         let mut endpoint = stored.spec.clone();
@@ -4194,7 +4321,7 @@ async fn api_pool(
     }
     upstream_exits.sort_by_key(|(id, _)| *id);
     exits.extend(upstream_exits.into_iter().map(|(_, exit)| exit));
-    Ok(Json(serde_json::json!({"exits": exits})))
+    serde_json::json!({"exits": exits})
 }
 
 async fn api_test_route(
@@ -4308,17 +4435,15 @@ async fn api_info(
     };
     let auth_required = ctx.hub.store.auth_required().unwrap_or(false);
     let pending_count = ctx.hub.store.list_pending().unwrap_or_default().len();
-    let addr_inferred = ctx
-        .hub
-        .store
-        .get_setting("addr_inferred")
-        .unwrap_or(None)
-        .map(|s| s == "true")
-        .unwrap_or(false);
+    let node_addr = ctx.hub.node_addr();
+    let join_code = node_addr.as_deref().map(|addr| {
+        let tls = ctx.hub.tls.is_some();
+        crate::joincode::encode(addr, tls, ctx.hub.fingerprint.as_deref(), None)
+    });
 
     Ok(Json(InfoJson {
-        node_addr: ctx.hub.public_node_addr.clone(),
-        proxy_addr: ctx.hub.public_proxy_addr.clone(),
+        node_addr,
+        proxy_addr: ctx.hub.proxy_addr(),
         fingerprint: ctx.hub.fingerprint.clone(),
         tls: ctx.hub.tls.is_some(),
         proxy_user,
@@ -4330,11 +4455,8 @@ async fn api_info(
         admin_port: ctx.admin_port,
         auth_required,
         pending_count,
-        addr_inferred,
-        join_code: ctx.hub.public_node_addr.as_deref().map(|addr| {
-            let tls = ctx.hub.tls.is_some();
-            crate::joincode::encode(addr, tls, ctx.hub.fingerprint.as_deref(), None)
-        }),
+        addr_inferred: ctx.hub.public_ip.borrow().get().is_some(),
+        join_code,
     }))
 }
 
@@ -4517,7 +4639,7 @@ async fn api_list_tokens(
         return Err(StatusCode::UNAUTHORIZED.into());
     }
     let rows = ctx.hub.store.list_tokens().map_err(ise)?;
-    let node_addr = ctx.hub.public_node_addr.clone();
+    let node_addr = ctx.hub.node_addr();
     let tls = ctx.hub.tls.is_some();
     let fp = ctx.hub.fingerprint.clone();
     Ok(Json(
@@ -4873,8 +4995,8 @@ async fn api_delete_node_key(
 /// A node holds exactly one live link; when it reconnects (same id, fresh
 /// conn_seq) the new connection supersedes the old, so a half-open duplicate
 /// never lingers in the routable set waiting to be reaped alongside the live one.
-fn displace_and_push(nodes: &mut Vec<NodeEntry>, e: NodeEntry) {
-    nodes.retain(|n| n.id != e.id);
+fn displace_and_push<N: Borrow<NodeEntry>>(nodes: &mut Vec<N>, e: N) {
+    nodes.retain(|n| n.borrow().id != e.borrow().id);
     nodes.push(e);
 }
 
@@ -4882,18 +5004,18 @@ fn displace_and_push(nodes: &mut Vec<NodeEntry>, e: NodeEntry) {
 /// entry for the same id is still present, so the caller keeps that node's per-id
 /// counters. Matching on conn_seq (not id alone) is what stops a stale connection
 /// reap from evicting a live reconnected connection that shares the id.
-fn remove_conn(nodes: &mut Vec<NodeEntry>, id: &NodeId, conn_seq: u64) -> bool {
-    nodes.retain(|n| !(n.id == *id && n.conn_seq == conn_seq));
-    nodes.iter().any(|n| n.id == *id)
+fn remove_conn<N: Borrow<NodeEntry>>(nodes: &mut Vec<N>, id: &NodeId, conn_seq: u64) -> bool {
+    nodes.retain(|n| !(n.borrow().id == *id && n.borrow().conn_seq == conn_seq));
+    nodes.iter().any(|n| n.borrow().id == *id)
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
         admin_mutate_ok, admin_router, ct_eq, displace_and_push, effective_fails, parse_route,
-        proxy_pin_url, remove_conn, route_rank, success_pct, unix_now, AdminCtx, Hub, Load,
-        NodeEntry, NodeId, NodeReport, ProbeFn, ProbeOk, ProbeTarget, Route, HEALTH_WINDOW_SECS,
-        UNHEALTHY_AT,
+        proxy_pin_url, remove_conn, route_rank, success_pct, unix_now, watch, AdminCtx, Hub, Load,
+        NodeEntry, NodeId, NodeReport, ProbeFn, ProbeOk, ProbeTarget, PublicIp, Route,
+        HEALTH_WINDOW_SECS, UNHEALTHY_AT,
     };
     use axum::http::{HeaderMap, HeaderValue, StatusCode};
     use base64::Engine as _;
@@ -4902,7 +5024,7 @@ mod tests {
     use std::sync::{Arc, Mutex};
     use tokio::sync::{mpsc, Notify};
 
-    async fn start_admin(hub: Arc<Hub>) -> std::net::SocketAddr {
+    pub(super) async fn start_admin(hub: Arc<Hub>) -> std::net::SocketAddr {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let app = admin_router(AdminCtx {
@@ -4914,12 +5036,13 @@ mod tests {
         address
     }
 
-    fn test_hub(store: Arc<crate::store::Store>, probe: ProbeFn) -> Arc<Hub> {
+    pub(super) fn test_hub(store: Arc<crate::store::Store>, probe: ProbeFn) -> Arc<Hub> {
         Arc::new(Hub {
             store,
             tls: None,
             public_node_addr: None,
             public_proxy_addr: None,
+            public_ip: watch::channel(PublicIp::Unknown).1,
             dashboard: (None, None),
             fingerprint: None,
             node_port: 0,
@@ -4927,7 +5050,7 @@ mod tests {
             proxy_bind_addr: "127.0.0.1:18080".parse().unwrap(),
             udp_relay: None,
             udp_assoc: tokio::sync::Mutex::new(HashMap::new()),
-            nodes: tokio::sync::Mutex::new(Vec::new()),
+            nodes: tokio::sync::Mutex::default(),
             upstreams: tokio::sync::Mutex::new(HashMap::new()),
             probe,
             probe_target: super::ProbeTarget::parse(super::DEFAULT_PROBE_URL).unwrap(),
@@ -4944,10 +5067,11 @@ mod tests {
             node_stats: tokio::sync::Mutex::new(HashMap::new()),
             node_conns: Mutex::new(HashMap::new()),
             last_auth: Mutex::new(HashMap::new()),
+            joins: super::joins::Joins::new(),
         })
     }
 
-    async fn admin_request(
+    pub(super) async fn admin_request(
         address: std::net::SocketAddr,
         method: &str,
         path: &str,
@@ -5545,7 +5669,7 @@ mod tests {
         assert_eq!(runtime.bytes.load(Ordering::Relaxed), 0);
     }
 
-    fn add_test_upstream(store: &crate::store::Store, name: &str, port: u16) -> i64 {
+    pub(super) fn add_test_upstream(store: &crate::store::Store, name: &str, port: u16) -> i64 {
         let spec = crate::upstream::parse_line(
             &format!("127.0.0.1:{port}"),
             crate::upstream::Scheme::Http,
@@ -5591,6 +5715,13 @@ mod tests {
             .await;
         assert_eq!(*dead_runtime.status.lock().unwrap(), "down");
         assert_eq!(dead_runtime.probe_fails.load(Ordering::Relaxed), 1);
+
+        // The hub's own lack of files says nothing about a proxy.
+        hub.record_probe(id, Err(crate::upstream::FULL.into()))
+            .await;
+        assert_eq!(*runtime.status.lock().unwrap(), "pending");
+        assert_eq!(runtime.probe_fails.load(Ordering::Relaxed), 0);
+        assert_eq!(runtime.next_probe_at.load(Ordering::Relaxed), 0);
         let address = start_admin(hub.clone()).await;
         let (status, _, body) =
             admin_request(address, "POST", "/api/upstreams/prune", "", true, true).await;
@@ -5866,6 +5997,240 @@ mod tests {
         );
     }
 
+    /// A hub that starts with the proxies in `store`, all of which leave from
+    /// 198.51.100.1. Where that is, takes a minute to find out: `land`.
+    async fn restarted_hub(store: &Arc<crate::store::Store>, land: &'static str) -> Arc<Hub> {
+        let mut hub = test_hub(
+            store.clone(),
+            Arc::new(|_| Box::pin(async { Err("unused".into()) })),
+        );
+        Arc::get_mut(&mut hub).unwrap().geo_lookup = Arc::new(move |_| {
+            Box::pin(async move {
+                tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+                Some((Some(land.into()), None))
+            })
+        });
+        hub.reload_upstreams().await.unwrap();
+        hub
+    }
+
+    fn passed() -> Result<ProbeOk, String> {
+        Ok(ProbeOk {
+            exit_ip: Some("198.51.100.1".into()),
+            ..ProbeOk::default()
+        })
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn proxies_that_worked_are_used_right_after_a_restart() {
+        let store = Arc::new(crate::store::Store::open(":memory:").unwrap());
+        store.add_user("u", "p").unwrap();
+        let names = [
+            "works",
+            "dead",
+            "unchecked",
+            "edited",
+            "off",
+            "old",
+            "future",
+        ];
+        let ids: Vec<_> = (0..names.len())
+            .map(|i| add_test_upstream(&store, names[i], 8080 + i as u16))
+            .collect();
+        let hub = restarted_hub(&store, "Oldland").await;
+        for (i, name) in names.iter().enumerate() {
+            match *name {
+                "unchecked" => {}
+                "dead" => hub.record_probe(ids[i], Err("refused".into())).await,
+                _ => hub.record_probe(ids[i], passed()).await,
+            }
+        }
+        tokio::time::sleep(std::time::Duration::from_secs(61)).await;
+        let mut saved = HashMap::new();
+        hub.save_checks(&mut saved, true).await.unwrap();
+        assert_eq!(saved, store.upstream_checks().unwrap());
+        assert_eq!(saved.len(), 5);
+        let spec = crate::upstream::parse_line("127.0.0.1:9", crate::upstream::Scheme::Http);
+        let edits = [
+            (ids[3], Some(spec.unwrap()), None),
+            (ids[4], None, Some(false)),
+        ];
+        for (id, spec, enabled) in &edits {
+            let update = crate::store::UpstreamUpdate {
+                spec: spec.as_ref(),
+                enabled: *enabled,
+                ..Default::default()
+            };
+            assert!(store.update_upstream(*id, update).unwrap());
+        }
+        for (id, age) in [(ids[5], super::RECENT_CHECK + 1), (ids[6], -60)] {
+            let row = store.get_upstream(id).unwrap().unwrap();
+            let mut check = saved[&id].clone();
+            check.checked = unix_now() - age;
+            store.save_upstream_checks(&[(row, Some(check))]).unwrap();
+        }
+
+        let hub = restarted_hub(&store, "Newland").await;
+        assert!(hub.snapshot().await.is_empty());
+        hub.recall_checks().await.unwrap();
+        let used =
+            |exits: Vec<super::ExitSnap>| exits.into_iter().map(|e| e.name).collect::<Vec<_>>();
+        assert_eq!(used(hub.snapshot().await), ["works"]);
+        assert_eq!(used(hub.snapshot_region("oldland").await), ["works"]);
+        // A check follows. The country is asked for again as well, and kept until
+        // there is an answer.
+        hub.record_probe(ids[0], passed()).await;
+        assert_eq!(used(hub.snapshot_region("oldland").await), ["works"]);
+        tokio::time::sleep(std::time::Duration::from_secs(61)).await;
+        assert!(hub.snapshot_region("oldland").await.is_empty());
+        assert_eq!(used(hub.snapshot_region("newland").await), ["works"]);
+        // From now on it takes three failures again. Until then the note about the
+        // last check it passed stays as it is.
+        hub.save_checks(&mut saved, true).await.unwrap();
+        let note = store.upstream_checks().unwrap()[&ids[0]].clone();
+        assert_eq!(note.country.as_deref(), Some("Newland"));
+        let runtime = hub.upstreams.lock().await[&ids[0]].clone();
+        for left in [1, 1, 0] {
+            hub.record_probe(ids[0], Err("refused".into())).await;
+            assert_eq!(hub.snapshot().await.len(), left);
+            if left == 1 {
+                let later = unix_now() + 2 * super::CHECK_NOTE_AGE;
+                runtime.last_checked.store(later, Ordering::Relaxed);
+                hub.save_checks(&mut saved, true).await.unwrap();
+                assert_eq!(store.upstream_checks().unwrap()[&ids[0]], note);
+            }
+        }
+
+        // One that no longer passes is not in use after the next start.
+        hub.save_checks(&mut saved, true).await.unwrap();
+        assert!(store.upstream_checks().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_proxy_that_worked_before_the_start_and_fails_now_is_down() {
+        let store = Arc::new(crate::store::Store::open(":memory:").unwrap());
+        store.add_user("u", "p").unwrap();
+        let id = add_test_upstream(&store, "exit", 8080);
+        let hub = restarted_hub(&store, "Land").await;
+        hub.record_probe(id, passed()).await;
+        hub.save_checks(&mut HashMap::new(), false).await.unwrap();
+        let hub = restarted_hub(&store, "Land").await;
+        hub.recall_checks().await.unwrap();
+        assert_eq!(hub.snapshot().await.len(), 1);
+        hub.record_probe(id, Err("refused".into())).await;
+        assert!(hub.snapshot().await.is_empty());
+    }
+
+    /// Try to connect through the only exit there is.
+    async fn dial_the_exit(hub: &Hub) -> bool {
+        let exit = hub.snapshot().await.remove(0);
+        let wait = std::time::Duration::from_secs(15);
+        let connected = hub.dial_exit(&exit, "shop.test", 443, wait).await.is_ok();
+        let reason = (!connected).then_some("no answer");
+        hub.record_exit_dial(&exit, connected, reason).await;
+        connected
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_proxy_that_died_during_the_restart_costs_one_short_wait() {
+        let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = silent.local_addr().unwrap().port();
+        let store = Arc::new(crate::store::Store::open(":memory:").unwrap());
+        store.add_user("u", "p").unwrap();
+        let id = add_test_upstream(&store, "exit", port);
+        let hub = restarted_hub(&store, "Land").await;
+        for (latency, wait) in [(200, 3), (2500, 5), (9000, 10)] {
+            hub.record_probe(id, passed()).await;
+            let runtime = hub.upstreams.lock().await[&id].clone();
+            runtime.exit.lock().unwrap().latency_ms = Some(latency);
+            hub.save_checks(&mut HashMap::new(), false).await.unwrap();
+            let hub = restarted_hub(&store, "Land").await;
+            hub.recall_checks().await.unwrap();
+            let started = tokio::time::Instant::now();
+            assert!(!dial_the_exit(&hub).await);
+            assert_eq!(started.elapsed().as_secs(), wait);
+            // Nobody else has to find out.
+            assert!(hub.snapshot().await.is_empty());
+            // Once it has passed a check it's one like the others.
+            hub.record_probe(id, passed()).await;
+            let started = tokio::time::Instant::now();
+            assert!(!dial_the_exit(&hub).await);
+            assert_eq!(started.elapsed().as_secs(), 10);
+            assert_eq!(hub.snapshot().await.len(), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn checks_are_written_only_when_they_say_something_new() {
+        let store = Arc::new(crate::store::Store::open(":memory:").unwrap());
+        store.add_user("u", "p").unwrap();
+        let id = add_test_upstream(&store, "exit", 8080);
+        let hub = restarted_hub(&store, "Land").await;
+        let runtime = hub.upstreams.lock().await[&id].clone();
+        let mut saved = HashMap::new();
+        hub.record_probe(id, passed()).await;
+        let seen = [
+            (0, false, true),
+            (300, true, false),
+            (900, false, false),
+            (900, true, true),
+        ];
+        for (later, changes, written) in seen {
+            hub.record_probe(id, passed()).await;
+            let checked = unix_now() + later;
+            runtime.last_checked.store(checked, Ordering::Relaxed);
+            hub.save_checks(&mut saved, changes).await.unwrap();
+            let note = &store.upstream_checks().unwrap()[&id];
+            assert_eq!(note.checked == checked, written, "{later}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_exit_is_used_at_once_and_for_its_country_once_that_is_known() {
+        let store = Arc::new(crate::store::Store::open(":memory:").unwrap());
+        store.add_user("u", "p").unwrap();
+        let id = add_test_upstream(&store, "exit", 8080);
+        let mut hub = test_hub(
+            store,
+            Arc::new(|_| Box::pin(async { Err("unused".into()) })),
+        );
+        let asked = Arc::new(AtomicUsize::new(0));
+        let count = asked.clone();
+        // The service needs a minute.
+        Arc::get_mut(&mut hub).unwrap().geo_lookup = Arc::new(move |ip| {
+            count.fetch_add(1, Ordering::Relaxed);
+            Box::pin(async move {
+                tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+                Some((Some(format!("Land {ip}")), Some("City".into())))
+            })
+        });
+        hub.reload_upstreams().await.unwrap();
+        let checked = |ip: &str| {
+            Ok(ProbeOk {
+                exit_ip: Some(ip.into()),
+                ..ProbeOk::default()
+            })
+        };
+        hub.record_probe(id, checked("198.51.100.1")).await;
+        assert_eq!(hub.snapshot().await.len(), 1);
+        assert!(hub.snapshot_region("Land 198.51.100.1").await.is_empty());
+        tokio::time::sleep(std::time::Duration::from_secs(61)).await;
+        assert_eq!(hub.snapshot_region("Land 198.51.100.1").await.len(), 1);
+        // It leaves from elsewhere now, and before that is known, from elsewhere again.
+        for ip in ["198.51.100.2", "198.51.100.3"] {
+            hub.record_probe(id, checked(ip)).await;
+            assert!(hub.snapshot_region("Land 198.51.100.1").await.is_empty());
+        }
+        tokio::time::sleep(std::time::Duration::from_secs(120)).await;
+        assert!(hub.snapshot_region("Land 198.51.100.2").await.is_empty());
+        assert_eq!(hub.snapshot_region("Land 198.51.100.3").await.len(), 1);
+        // Back at the first one, which is known.
+        let before = asked.load(Ordering::Relaxed);
+        hub.record_probe(id, checked("198.51.100.1")).await;
+        assert_eq!(hub.snapshot_region("Land 198.51.100.1").await.len(), 1);
+        assert_eq!(asked.load(Ordering::Relaxed), before);
+    }
+
     #[tokio::test(start_paused = true)]
     async fn upstream_probe_timeout_updates_health_and_bounds_queue_wait() {
         let store = Arc::new(crate::store::Store::open(":memory:").unwrap());
@@ -5897,6 +6262,45 @@ mod tests {
             3,
             "waiting on another probe is not a failed network probe"
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn dead_proxies_do_not_hold_up_the_checks_of_the_others() {
+        let store = Arc::new(crate::store::Store::open(":memory:").unwrap());
+        store.add_user("u", "p").unwrap();
+        for i in 0..200 {
+            add_test_upstream(&store, &format!("exit-{i}"), 8000 + i);
+        }
+        let running = Arc::new(AtomicUsize::new(0));
+        let most = Arc::new(AtomicUsize::new(0));
+        let (now, max) = (running.clone(), most.clone());
+        // Every other one never answers.
+        let hub = test_hub(
+            store,
+            Arc::new(move |spec| {
+                let (now, max) = (now.clone(), max.clone());
+                Box::pin(async move {
+                    max.fetch_max(now.fetch_add(1, Ordering::Relaxed) + 1, Ordering::Relaxed);
+                    let answer = if spec.port % 2 == 0 { 1 } else { 13 };
+                    tokio::time::sleep(std::time::Duration::from_secs(answer)).await;
+                    now.fetch_sub(1, Ordering::Relaxed);
+                    if answer == 1 {
+                        Ok(ProbeOk::default())
+                    } else {
+                        Err("timed out".into())
+                    }
+                })
+            }),
+        );
+        hub.reload_upstreams().await.unwrap();
+        hub.probe_due().await;
+        // Eight at a time without exception, this would take 175 s.
+        tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+        assert_eq!(hub.snapshot().await.len(), 100);
+        assert_eq!(running.load(Ordering::Relaxed), 0);
+        let most = most.load(Ordering::Relaxed);
+        assert!((16..=68).contains(&most), "{most}");
+        assert_eq!(hub.probe_slots.available_permits(), 8);
     }
 
     #[tokio::test]
@@ -6114,6 +6518,64 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn no_code_or_command_is_shown_while_the_address_may_still_come() {
+        let store = Arc::new(crate::store::Store::open(":memory:").unwrap());
+        store.add_user("u", "p").unwrap();
+        store.add_token("tok", "laptop").unwrap();
+        let mut hub = test_hub(
+            store,
+            Arc::new(|_| Box::pin(async { Err("unused".into()) })),
+        );
+        let (told, public_ip) = watch::channel(PublicIp::Asked);
+        let inner = Arc::get_mut(&mut hub).unwrap();
+        (inner.public_ip, inner.node_port) = (public_ip, 7000);
+        let address = start_admin(hub.clone()).await;
+        let ask = |path: &'static str| async move {
+            let (status, _, body) = admin_request(address, "GET", path, "", true, false).await;
+            assert_eq!(status, 200);
+            serde_json::from_str::<serde_json::Value>(&body).unwrap()
+        };
+
+        // The page itself is there at once. What it asks for waits.
+        let (status, _, _) = admin_request(address, "GET", "/", "", true, false).await;
+        assert_eq!(status, 200);
+        let mut info = tokio::spawn(ask("/api/info"));
+        let mut tokens = tokio::spawn(ask("/api/tokens"));
+        for _ in 0..20 {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            assert!(!info.is_finished() && !tokens.is_finished());
+        }
+
+        // It takes too long: no code, and no address.
+        told.send_replace(PublicIp::Unknown);
+        let info = (&mut info).await.unwrap();
+        assert!(info["node_addr"].is_null() && info["proxy_addr"].is_null());
+        assert!(info["join_code"].is_null() && info["addr_inferred"] == false);
+        assert!((&mut tokens).await.unwrap()[0]["join_code"].is_null());
+
+        // It arrives later, and is right from then on.
+        for (ip, node, proxy) in [
+            ("198.51.100.7", "198.51.100.7:7000", "198.51.100.7:18080"),
+            ("2001:db8::7", "[2001:db8::7]:7000", "[2001:db8::7]:18080"),
+        ] {
+            told.send_replace(PublicIp::Is(ip.parse().unwrap()));
+            let info = ask("/api/info").await;
+            assert_eq!(info["node_addr"], node);
+            assert_eq!(info["proxy_addr"], proxy);
+            assert_eq!(info["addr_inferred"], true);
+            let tokens = ask("/api/tokens").await;
+            for (code, token) in [
+                (&info["join_code"], None),
+                (&tokens[0]["join_code"], Some("tok")),
+            ] {
+                let join = crate::joincode::decode(code.as_str().unwrap()).unwrap();
+                assert_eq!(join.hub, node);
+                assert_eq!(join.token.as_deref(), token);
+            }
+        }
+    }
+
     #[test]
     fn proxy_urls_use_public_or_actual_bound_address() {
         let store = Arc::new(crate::store::Store::open(":memory:").unwrap());
@@ -6185,6 +6647,63 @@ mod tests {
             map.contains_key(&added),
             "reload must observe rows committed while waiting for the lock"
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_proxy_added_by_another_program_is_checked_within_seconds() {
+        let second = std::time::Duration::from_secs(1);
+        let dir = std::env::temp_dir().join(format!("warren-follow-{}", rand::random::<u64>()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("warren.db");
+        let open = || crate::store::Store::open(path.to_str().unwrap()).unwrap();
+        let (store, elsewhere) = (Arc::new(open()), open());
+        store.add_user("u", "p").unwrap();
+        let hub = test_hub(store, Arc::new(|_| Box::pin(async { Err("dead".into()) })));
+        let follow = tokio::spawn(hub.clone().follow_database(true));
+        tokio::time::sleep(second * 5).await;
+        let known = |hub: Arc<Hub>, id: i64| async move {
+            let current = hub.upstreams.lock().await;
+            let status = |runtime: &Arc<super::UpstreamRuntime>| {
+                let status = runtime.status.lock().unwrap();
+                status.clone()
+            };
+            current.get(&id).map(status)
+        };
+
+        let id = add_test_upstream(&elsewhere, "added", 8080);
+        tokio::time::sleep(second * 3).await;
+        assert_eq!(known(hub.clone(), id).await.as_deref(), Some("down"));
+
+        // Whoever writes all the time doesn't make the hub read all the time.
+        let first = add_test_upstream(&elsewhere, "first", 9000);
+        for port in 9001..9020 {
+            tokio::time::sleep(second).await;
+            add_test_upstream(&elsewhere, &format!("more-{port}"), port);
+            assert_eq!(known(hub.clone(), first).await, None);
+        }
+        // But not for longer than before either.
+        for port in 9020..9040 {
+            tokio::time::sleep(second).await;
+            add_test_upstream(&elsewhere, &format!("more-{port}"), port);
+        }
+        assert!(known(hub.clone(), first).await.is_some());
+
+        assert!(elsewhere.delete_upstream(id).unwrap());
+        tokio::time::sleep(second * 3).await;
+        assert_eq!(known(hub.clone(), id).await, None);
+        assert_eq!(hub.upstreams.lock().await.len(), 40);
+
+        // What the hub writes itself is no news.
+        let before = hub.store.writes_elsewhere().unwrap();
+        hub.store.add_user("v", "p").unwrap();
+        assert_eq!(hub.store.writes_elsewhere().unwrap(), before);
+        elsewhere.add_user("w", "p").unwrap();
+        assert_ne!(hub.store.writes_elsewhere().unwrap(), before);
+        follow.abort();
+        let _ = follow.await;
+        // Windows deletes no file that is still open.
+        drop((hub, elsewhere));
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[tokio::test]
@@ -6563,6 +7082,31 @@ mod tests {
         assert!(!cache.contains_key("198.51.100.0"));
     }
 
+    /// The dashboard asks this way when it opens: it wants proxies added from the
+    /// command line to show up, but not the list.
+    #[tokio::test]
+    async fn head_of_api_upstreams_reloads_without_sending_the_list() {
+        let store = Arc::new(crate::store::Store::open(":memory:").unwrap());
+        store.add_user("u", "p").unwrap();
+        let hub = test_hub(
+            store.clone(),
+            Arc::new(|_| Box::pin(async { Err("unused".into()) })),
+        );
+        let address = start_admin(hub.clone()).await;
+        let id = add_test_upstream(&store, "added-elsewhere", 8300);
+
+        let (status, _, _) =
+            admin_request(address, "HEAD", "/api/upstreams", "", false, false).await;
+        assert_eq!(status, 401);
+        assert!(hub.upstreams.lock().await.is_empty());
+
+        let (status, _, body) =
+            admin_request(address, "HEAD", "/api/upstreams", "", true, false).await;
+        assert_eq!(status, 200);
+        assert_eq!(body, "");
+        assert!(hub.upstreams.lock().await.contains_key(&id));
+    }
+
     #[tokio::test]
     async fn api_upstreams_and_api_pool_return_deterministic_order() {
         let store = Arc::new(crate::store::Store::open(":memory:").unwrap());
@@ -6613,6 +7157,180 @@ mod tests {
         let mut expected_pool = vec!["node:dev-b-id".to_string(), "node:dev-a-id".to_string()];
         expected_pool.extend(expected_ids.iter().map(|id| format!("up:{id}")));
         assert_eq!(pool_ids, expected_pool);
+    }
+
+    /// Ask with exactly these headers. The head in lower case without its date, and
+    /// the body as it came.
+    async fn raw_request(
+        address: std::net::SocketAddr,
+        request: &str,
+        headers: &[&str],
+        body: &str,
+    ) -> (String, Vec<u8>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut stream = tokio::net::TcpStream::connect(address).await.unwrap();
+        let headers = headers.join("\r\n");
+        let length = body.len();
+        let request = format!(
+            "{request} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\n\
+             Content-Length: {length}\r\nConnection: close\r\n{headers}\r\n\r\n{body}"
+        );
+        stream.write_all(request.as_bytes()).await.unwrap();
+        let mut answer = Vec::new();
+        stream.read_to_end(&mut answer).await.unwrap();
+        let end = answer.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+        let head = String::from_utf8(answer[..end].to_vec()).unwrap();
+        let head = head.to_ascii_lowercase();
+        let head: Vec<&str> = head.lines().filter(|l| !l.starts_with("date:")).collect();
+        (head.join("\n"), answer[end + 4..].to_vec())
+    }
+
+    fn gunzip(data: &[u8]) -> Vec<u8> {
+        use std::io::Read;
+        let mut plain = Vec::new();
+        flate2::read::GzDecoder::new(data)
+            .read_to_end(&mut plain)
+            .unwrap();
+        plain
+    }
+
+    #[tokio::test]
+    async fn only_the_dashboard_gets_compressed_answers() {
+        let store = Arc::new(crate::store::Store::open(":memory:").unwrap());
+        store.add_user("u", "p").unwrap();
+        for i in 0..20 {
+            add_test_upstream(&store, &format!("proxy-{i}"), 8300 + i);
+        }
+        let hub = test_hub(
+            store,
+            Arc::new(|_| Box::pin(async { Err("unused".into()) })),
+        );
+        hub.reload_upstreams().await.unwrap();
+        let address = start_admin(hub).await;
+        let token = base64::engine::general_purpose::STANDARD.encode("admin:secret");
+        let auth = format!("Authorization: Basic {token}");
+        let auth = auth.as_str();
+        let (admin, gzip) = ("X-Warren-Admin: 1", "Accept-Encoding: gzip, deflate");
+        let zipped = |head: &str| head.contains("\ncontent-encoding: gzip");
+
+        // Scripts get what they always got, to the byte, when either header is missing.
+        let (script, plain) = raw_request(address, "GET /api/pool", &[auth], "").await;
+        assert!(script.starts_with("http/1.1 200"));
+        assert!(!script.contains("vary") && !zipped(&script));
+        assert!(plain.starts_with(b"{\"exits\":["));
+        let curl = raw_request(address, "GET /api/pool", &[auth, gzip], "").await;
+        assert_eq!(curl, (script.clone(), plain.clone()));
+        for refusal in ["Accept-Encoding: br", "Accept-Encoding: gzip;q=0"] {
+            let (head, body) =
+                raw_request(address, "GET /api/pool", &[auth, admin, refusal], "").await;
+            assert_eq!(body, plain);
+            assert_eq!(head.replace("vary: accept-encoding\n", ""), script);
+            assert!(!zipped(&head));
+        }
+
+        // The dashboard gets the same, smaller.
+        let (head, body) = raw_request(address, "GET /api/pool", &[auth, admin, gzip], "").await;
+        assert!(head.starts_with("http/1.1 200") && zipped(&head));
+        assert!(head.contains("\nvary: accept-encoding"));
+        assert!(head.contains("\ncache-control: no-store"));
+        assert!(head.contains(&format!("\ncontent-length: {}", body.len())));
+        assert!(body.len() * 3 < plain.len());
+        assert_eq!(gunzip(&body), plain);
+
+        // Short answers, changes, and refusals stay as they are.
+        let (head, body) = raw_request(address, "GET /api/users", &[auth, admin, gzip], "").await;
+        assert!(!head.contains("vary") && !zipped(&head) && body.starts_with(b"["));
+        let list: String = (0..40)
+            .map(|i| format!("127.0.0.1:{}\n", 9000 + i))
+            .collect();
+        let import = serde_json::json!({"text": list, "dry_run": true}).to_string();
+        let post = "POST /api/upstreams/import";
+        let (head, body) = raw_request(address, post, &[auth, admin, gzip], &import).await;
+        assert!(head.starts_with("http/1.1 200") && body.len() > 1024);
+        assert!(!head.contains("vary") && !zipped(&head));
+        let refused = raw_request(address, "GET /api/pool", &[], "").await;
+        assert!(refused.0.starts_with("http/1.1 401"));
+        let same = raw_request(address, "GET /api/pool", &[admin, gzip], "").await;
+        assert_eq!(same, refused);
+    }
+
+    #[tokio::test]
+    async fn the_page_is_compressed_for_who_is_signed_in() {
+        let store = Arc::new(crate::store::Store::open(":memory:").unwrap());
+        let hub = test_hub(
+            store,
+            Arc::new(|_| Box::pin(async { Err("unused".into()) })),
+        );
+        let address = start_admin(hub).await;
+        let token = base64::engine::general_purpose::STANDARD.encode("admin:secret");
+        let auth = format!("Authorization: Basic {token}");
+        let gzip = "Accept-Encoding: gzip, deflate, br";
+        let page = crate::admin_ui::DASHBOARD.as_bytes();
+
+        let (head, body) = raw_request(address, "GET /", &[&auth], "").await;
+        assert!(head.contains("\nvary: accept-encoding") && !head.contains("content-encoding"));
+        assert!(body == page);
+        for _ in 0..2 {
+            let (head, body) = raw_request(address, "GET /", &[&auth, gzip], "").await;
+            assert!(head.contains("\nvary: accept-encoding"));
+            assert!(head.contains("\ncontent-encoding: gzip"));
+            assert!(head.contains("\ncontent-type: text/html; charset=utf-8"));
+            assert!(body.len() * 3 < page.len());
+            assert!(gunzip(&body) == page);
+        }
+
+        // The sign-in page is as it was, whatever was asked for.
+        let sign_in = raw_request(address, "GET /", &[], "").await;
+        assert!(sign_in.0.starts_with("http/1.1 401"));
+        assert_eq!(sign_in.1, crate::admin_ui::SIGN_IN.as_bytes());
+        assert_eq!(raw_request(address, "GET /", &[gzip], "").await, sign_in);
+    }
+
+    /// On one thread, so an answer that is built on it stops everything else.
+    #[tokio::test]
+    async fn the_hub_goes_on_while_the_dashboard_is_answered() {
+        let store = Arc::new(crate::store::Store::open(":memory:").unwrap());
+        store.add_user("u", "p").unwrap();
+        let id = add_test_upstream(&store, "slow-row", 8300);
+        let hub = test_hub(
+            store,
+            Arc::new(|_| Box::pin(async { Err("unused".into()) })),
+        );
+        hub.reload_upstreams().await.unwrap();
+        let runtime = hub.upstreams.lock().await[&id].clone();
+        let address = start_admin(hub.clone()).await;
+
+        // The answer can't get past this row until everything else was done, or for 10 s.
+        let (let_go, done) = std::sync::mpsc::channel();
+        let (held, holding) = std::sync::mpsc::channel();
+        let row = runtime.clone();
+        let holder = std::thread::spawn(move || {
+            let _row = row.last_error.lock().unwrap();
+            held.send(()).unwrap();
+            done.recv_timeout(std::time::Duration::from_secs(10))
+        });
+        holding.recv().unwrap();
+        let answer = tokio::spawn(async move {
+            admin_request(address, "GET", "/api/pool", "", true, false).await
+        });
+        // The hub, this test and the holder know the row, and then the answer does.
+        while Arc::strong_count(&runtime) < 4 && !holder.is_finished() {
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
+        drop(hub.nodes.lock().await);
+        drop(hub.upstreams.lock().await);
+        let (status, _, _) = admin_request(address, "GET", "/api/info", "", true, false).await;
+        assert_eq!(status, 200);
+        let _ = let_go.send(());
+        assert_eq!(
+            holder.join().unwrap(),
+            Ok(()),
+            "everything waited for the answer"
+        );
+
+        let (status, _, body) = answer.await.unwrap();
+        assert_eq!(status, 200);
+        assert!(body.contains("slow-row"));
     }
 
     #[tokio::test]
@@ -6675,6 +7393,99 @@ mod tests {
         assert_eq!(asking.await.unwrap().as_deref(), Some("no route"));
     }
 
+    /// A device can wait for many answers, but not for so many that its exit has
+    /// no room left for others. One more is refused, and never waits.
+    #[tokio::test]
+    async fn a_device_may_wait_for_many_answers_but_not_for_any_number() {
+        use crate::{conn::Conn, mux, wire};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use warren_proto::{ClientReply, ClientReq, Exit, HubToNode, NodeId};
+        let store = Arc::new(crate::store::Store::open(":memory:").unwrap());
+        assert!(store.approve_node_if_name_free("pk", "me", true).unwrap());
+        let hub = test_hub(
+            store,
+            Arc::new(|_| Box::pin(async { Err("unused".into()) })),
+        );
+        let (exit, mut dials) = mpsc::unbounded_channel();
+        let mut node = entry("exit", 1);
+        node.tx = exit.clone();
+        node.protocol_version = super::CLIENT_MIN_VERSION;
+        hub.add_node(node).await;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let near = tokio::net::TcpStream::connect(listener.local_addr().unwrap());
+        let (near, far) = tokio::join!(near, listener.accept());
+        let (near, far) = (near.unwrap(), far.unwrap().0);
+        near.set_nodelay(true).unwrap();
+        far.set_nodelay(true).unwrap();
+        let (opener, _near) = mux::client(Conn::Plain(near));
+        let (mut streams, _far) = mux::server(Conn::Plain(far));
+        let me = super::mesh::Caller::new("pk".into(), NodeId("me".into()), "me".into());
+        let me = Arc::new(me);
+        // Ask for a connection, as the device does.
+        let mut ask = async || {
+            let mut near = mux::open(&opener).await.unwrap();
+            near.write_all(b"?").await.unwrap();
+            let mut far = streams.recv().await.unwrap();
+            far.read_u8().await.unwrap();
+            let request = ClientReq::Tcp {
+                host: "198.51.100.1".into(),
+                port: 80,
+                exit: Exit::Any,
+            };
+            let (hub, me) = (hub.clone(), me.clone());
+            tokio::spawn(async move { super::mesh::serve(request, far, &me, &hub).await });
+            near
+        };
+        let mut waiting = Vec::new();
+        let mut conn = 0;
+        for _ in 0..super::mesh::MAX_DIALS {
+            waiting.push(ask().await);
+            let Some(HubToNode::Dial { conn_id, .. }) = dials.recv().await else {
+                panic!("not tried");
+            };
+            conn = conn_id;
+        }
+        let soon = std::time::Duration::from_secs(5);
+        let mut more = ask().await;
+        let answer = wire::read_msg::<_, ClientReply>(&mut more);
+        let answer = tokio::time::timeout(soon, answer).await.unwrap().unwrap();
+        assert!(matches!(answer, ClientReply::Err { .. }), "{answer:?}");
+        assert!(dials.try_recv().is_err(), "the exit was asked all the same");
+
+        // With one answer less to wait for, there is room again.
+        hub.dial_failed(&exit, conn, "no route".into()).await;
+        let mut last = waiting.pop().unwrap();
+        let answer = wire::read_msg::<_, ClientReply>(&mut last).await.unwrap();
+        assert!(matches!(answer, ClientReply::Err { .. }), "{answer:?}");
+        waiting.push(ask().await);
+        let dial = tokio::time::timeout(soon, dials.recv()).await.unwrap();
+        assert!(matches!(dial, Some(HubToNode::Dial { .. })));
+    }
+
+    /// A device can be a busy exit and use the network itself as much as it may, and
+    /// some of what it gave up is still under way at the hub.
+    #[tokio::test]
+    async fn a_link_carries_all_that_may_be_on_it_at_once() {
+        use super::mux;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let own = mux::MAX_CLIENT_STREAMS + super::mesh::MAX_DIALS;
+        let all = own + (super::MAX_FOR_DEVICES + super::MAX_FOR_CLIENTS) as usize;
+        let (opener, mut streams, _link) = mux::tests::link().await;
+        let mut open = Vec::new();
+        while open.len() < all {
+            let Ok(mut near) = mux::open(&opener).await else {
+                panic!("the link broke with {} of {all}", open.len());
+            };
+            near.write_all(b"?").await.unwrap();
+            open.push((near, streams.recv().await.unwrap()));
+        }
+        let (near, far) = &mut open[0];
+        far.write_all(b"!").await.unwrap();
+        assert_eq!(near.read_u8().await.unwrap(), b'!');
+    }
+
     #[test]
     fn a_computer_does_not_take_the_places_of_proxy_clients() {
         let exit = entry("home", 1).snap();
@@ -6685,6 +7496,30 @@ mod tests {
         assert_eq!(exit.load.total() as usize, laptop.len() + clients.len());
         drop(laptop);
         assert_eq!(exit.load.total(), super::MAX_FOR_CLIENTS);
+    }
+
+    #[test]
+    fn proxy_clients_get_more_of_an_exit_but_leave_room_for_devices() {
+        for (version, most) in [
+            (super::CLIENT_MIN_VERSION, super::MAX_FOR_DEVICES),
+            (super::CLIENT_MIN_VERSION - 1, super::MAX_FOR_DEVICES_OLD),
+        ] {
+            let mut exit = entry("home", 1);
+            exit.protocol_version = version;
+            let exit = exit.snap();
+            let all = |whom| std::iter::from_fn(|| exit.slot(whom)).collect::<Vec<_>>();
+            let clients = all(super::For::Client);
+            assert_eq!(clients.len() as u32, most / 2);
+            // Together no more than the link carried before: beyond that it breaks.
+            let laptop = all(super::For::Device);
+            assert_eq!(exit.load.total(), most + super::MAX_FOR_CLIENTS);
+            assert!(laptop.len() as u32 > most / 2);
+
+            // Clients take from the free places only, except for their own ones.
+            drop(clients);
+            let clients = all(super::For::Client);
+            assert_eq!(clients.len() as u32, super::MAX_FOR_CLIENTS);
+        }
     }
 
     #[tokio::test]
@@ -6990,7 +7825,7 @@ mod tests {
         );
     }
 
-    fn entry(id: &str, conn_seq: u64) -> NodeEntry {
+    pub(super) fn entry(id: &str, conn_seq: u64) -> NodeEntry {
         let (tx, _rx) = mpsc::unbounded_channel();
         NodeEntry {
             id: NodeId(id.to_string()),
@@ -7016,10 +7851,10 @@ mod tests {
     #[test]
     fn route_rank_orders_healthy_least_loaded_first() {
         // (eff_fails, host_fails, in_flight)
-        let healthy_idle = route_rank(0, 0, 0);
-        let healthy_busy = route_rank(0, 0, 5);
-        let host_unhealthy = route_rank(0, UNHEALTHY_AT, 0);
-        let globally_unhealthy = route_rank(UNHEALTHY_AT, 0, 0);
+        let healthy_idle = route_rank(0, 0, (false, 0));
+        let healthy_busy = route_rank(0, 0, (false, 5));
+        let host_unhealthy = route_rank(0, UNHEALTHY_AT, (false, 0));
+        let globally_unhealthy = route_rank(UNHEALTHY_AT, 0, (false, 0));
         // Healthy idle beats healthy-but-busy (least in-flight wins within a tier).
         assert!(healthy_idle < healthy_busy);
         // Any healthy node beats one that is unhealthy on this host.
