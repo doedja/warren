@@ -26,7 +26,7 @@ use tokio::time::timeout;
 use tokio_util::compat::{Compat, FuturesAsyncReadCompatExt, TokioAsyncReadCompatExt};
 use yamux::{Config, Connection, Mode};
 
-use crate::conn::Conn;
+use crate::conn::{Conn, LinkConn};
 use crate::outbox::Outbox;
 
 /// A logical stream over the multiplexed connection, exposed with tokio's
@@ -154,7 +154,7 @@ impl Drop for DriverHandle {
 }
 
 /// Send what waits in `yconn`, and end it when the other end has all of it.
-async fn finish(mut yconn: Connection<Compat<Outbox<Conn>>>, mut outbox: Outbox<Conn>) {
+async fn finish(mut yconn: Connection<Compat<Outbox<LinkConn>>>, mut outbox: Outbox<LinkConn>) {
     let mut sent = outbox.sent();
     while timeout(STUCK, poll_fn(|cx| yconn.poll_close(cx)))
         .await
@@ -193,7 +193,7 @@ pub async fn open(opener: &Opener) -> Result<MuxStream> {
 /// gets no answer, or a client that hasn't spoken yet, can take long, and 256 of
 /// those would hold up everything else on the device.
 pub fn server(conn: Conn) -> (mpsc::Receiver<MuxStream>, DriverHandle) {
-    let outbox = Outbox::new(conn);
+    let outbox = Outbox::new(LinkConn::new(conn));
     let mut yconn = Connection::new(outbox.clone().compat(), config(), Mode::Server);
     let (tx, rx) = mpsc::channel::<MuxStream>(STREAM_CHANNEL_CAP);
     let task = tokio::spawn(async move {
@@ -217,7 +217,7 @@ pub fn server(conn: Conn) -> (mpsc::Receiver<MuxStream>, DriverHandle) {
 /// that serves outbound-open requests. Returns the [`Opener`] plus a
 /// [`DriverHandle`] that aborts the driver when dropped.
 pub fn client(conn: Conn) -> (Opener, DriverHandle) {
-    let outbox = Outbox::new(conn);
+    let outbox = Outbox::new(LinkConn::new(conn));
     let mut yconn = Connection::new(outbox.clone().compat(), config(), Mode::Client);
     let (ask, mut asked) = oneshot::channel();
     let (open_tx, mut open_rx) = mpsc::channel::<oneshot::Sender<MuxStream>>(STREAM_CHANNEL_CAP);

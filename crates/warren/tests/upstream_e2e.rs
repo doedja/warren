@@ -526,6 +526,7 @@ async fn no_user_hub_never_routes_external_proxies_while_devices_keep_optional_s
         "-group-vendor",
         "-type-external",
         "-region-United States",
+        "-region-US",
     ] {
         assert!(
             !round_trip(proxy, target, username).await,
@@ -615,6 +616,14 @@ async fn pool_pin_group_failover_and_proxy_auth_stripping() {
     assert!(
         round_trip(proxy, target, "u-region-United States").await,
         "region route should use the probed country"
+    );
+    assert!(
+        round_trip(proxy, target, "u-region-US").await,
+        "a country's code should do as well"
+    );
+    assert!(
+        !round_trip(proxy, target, "u-region-CA").await,
+        "another country's shouldn't"
     );
     assert!(
         auth_seen.load(Ordering::Relaxed),

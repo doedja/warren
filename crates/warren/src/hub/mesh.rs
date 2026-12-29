@@ -20,6 +20,7 @@ use super::pool::{Through, Wanted, Which};
 use super::{
     upstream_routing_status, ExitDialer, ExitId, ExitSnap, For, Hub, NodeEntry, UDP_MIN_VERSION,
 };
+use crate::countries::Country;
 use crate::mux::{MuxStream, Places};
 use crate::peers::{self, addr_ip, device_ref, DeviceRef, Me, Network, Peer};
 use crate::splice;
@@ -169,7 +170,7 @@ fn exits(exit: &Exit, caller: &Caller) -> Result<Wanted, String> {
         Exit::Any => (Which::Any, "no other device is online".to_string()),
         Exit::Name(name) => (Which::Named(name.clone()), format!("{name} is offline")),
         Exit::Region(c) => (
-            Which::Region(c.clone()),
+            Which::Region(Country::new(c)),
             format!("no device in {c} is online"),
         ),
         Exit::Group(g) => (
